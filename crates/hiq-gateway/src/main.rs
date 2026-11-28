@@ -9,6 +9,8 @@
 //! The server is Rust + axum; the phone UI is a static PWA served by the same
 //! process. No Node service is involved.
 
+mod relay;
+
 use std::{
     env, fs,
     net::{IpAddr, SocketAddr},
@@ -40,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, mpsc, RwLock};
 use uuid::Uuid;
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -79,6 +81,7 @@ struct PairingInfo {
     secret: String,
     pairing_url: String,
     public_url: String,
+    port: u16,
     started_at: u64,
     pid: u32,
 }
@@ -180,6 +183,7 @@ async fn main() -> Result<()> {
         secret: secret.clone(),
         pairing_url: pairing_url.clone(),
         public_url: public_url.clone(),
+        port: actual_port,
         started_at: now_secs(),
         pid: std::process::id(),
     };
@@ -205,6 +209,19 @@ async fn main() -> Result<()> {
         public_url,
     });
     let app = router(state.clone());
+    let relay_config_path = gateway_home.join("config.json");
+    match relay::load_config(&relay_config_path) {
+        Ok(Some(config)) => {
+            let runtime = relay::spawn(config, state.clone(), app.clone(), &gateway_home);
+            if let Err(error) =
+                relay::spawn_control_socket(gateway_home.join("control.sock"), runtime).await
+            {
+                eprintln!("[hiq-gateway] relay control socket: {error:#}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("[hiq-gateway] relay config: {error:#}"),
+    }
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -384,33 +401,63 @@ fn websocket_token(value: &str) -> Option<&str> {
 
 async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>, peer: String) {
     let (mut sender, mut receiver) = socket.split();
+    let (in_tx, in_rx) = mpsc::channel::<String>(128);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+    let writer = tokio::spawn(async move {
+        while let Some(text) = out_rx.recv().await {
+            if sender.send(Message::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(message)) = receiver.next().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            if in_tx.send(text.to_string()).await.is_err() {
+                break;
+            }
+        }
+    });
+    run_client(state, in_rx, out_tx, peer).await;
+    reader.abort();
+    let _ = writer.await;
+}
+
+/// One mobile session, independent of the transport that carries it.
+///
+/// The LAN WebSocket and the relay's `mobile.ws.open` bridge both feed this
+/// function. Keeping command dispatch here is what makes the phone's protocol
+/// identical on both paths; the relay only forwards opaque text frames.
+pub(crate) async fn run_client(
+    state: Arc<GatewayState>,
+    mut incoming: mpsc::Receiver<String>,
+    outgoing: mpsc::Sender<String>,
+    peer: String,
+) {
     let mut events = state.events.subscribe();
     let hello = json!({
         "type": "hello",
         "protocol": PROTOCOL_VERSION,
         "peer": peer,
     });
-    if sender
-        .send(Message::Text(hello.to_string().into()))
-        .await
-        .is_err()
-    {
+    if outgoing.send(hello.to_string()).await.is_err() {
         return;
     }
     loop {
         tokio::select! {
-            message = receiver.next() => {
-                let Some(Ok(message)) = message else { break };
-                let Message::Text(text) = message else { continue };
+            text = incoming.recv() => {
+                let Some(text) = text else { break };
                 let Ok(command) = serde_json::from_str::<ClientCommand>(&text) else {
-                    let _ = sender.send(Message::Text(json!({
+                    let _ = outgoing.send(json!({
                         "type":"error",
                         "error":"invalid command"
-                    }).to_string().into())).await;
+                    }).to_string()).await;
                     continue;
                 };
                 let response = command_response(&state, command).await;
-                if sender.send(Message::Text(response.to_string().into())).await.is_err() {
+                if outgoing.send(response.to_string()).await.is_err() {
                     break;
                 }
             }
@@ -424,16 +471,16 @@ async fn handle_socket(socket: WebSocket, state: Arc<GatewayState>, peer: String
                             );
                         }
                         let envelope = json!({"type":"event","notification":value});
-                        if sender.send(Message::Text(envelope.to_string().into())).await.is_err() {
+                        if outgoing.send(envelope.to_string()).await.is_err() {
                             eprintln!("[hiq-gateway] ws event send failed");
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = sender.send(Message::Text(json!({
+                        let _ = outgoing.send(json!({
                             "type":"resync",
                             "reason":"event stream lagged"
-                        }).to_string().into())).await;
+                        }).to_string()).await;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }

@@ -14,8 +14,9 @@ use std::{
     collections::HashMap,
     env,
     fs::{self, OpenOptions},
-    io::{Read as _, Write as _},
+    io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _},
     net::{SocketAddr, TcpStream},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -132,6 +133,7 @@ struct SessionBinding {
     id: String,
     cwd: PathBuf,
     file: PathBuf,
+    persona_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +159,9 @@ struct Bridge {
     pending_approvals: HashMap<String, PendingApproval>,
     mcp_binding: Option<mcp_setup::McpBinding>,
     mcp_renew: Option<tokio::task::JoinHandle<()>>,
+    /// The role the next `session.create` should bind. `None` means the
+    /// persisted default; Dima cannot change a live session's prompt or tools.
+    persona_override: Option<String>,
 }
 
 impl Bridge {
@@ -184,6 +189,7 @@ impl Bridge {
             pending_approvals: HashMap::new(),
             mcp_binding: None,
             mcp_renew: None,
+            persona_override: None,
         }
     }
 
@@ -192,10 +198,16 @@ impl Bridge {
             return Ok(());
         }
         let cwd = env::current_dir()?;
-        self.create_session(&cwd, None).await
+        let persona_id = self.persona_override.clone();
+        self.create_session(&cwd, None, persona_id.as_deref()).await
     }
 
-    async fn create_session(&mut self, cwd: &Path, existing_file: Option<PathBuf>) -> Result<()> {
+    async fn create_session(
+        &mut self,
+        cwd: &Path,
+        existing_file: Option<PathBuf>,
+        persona_id: Option<&str>,
+    ) -> Result<()> {
         self.release_mcp().await;
         let cwd_text = cwd
             .canonicalize()
@@ -206,8 +218,9 @@ impl Bridge {
             eprintln!("[orbit-dim-bridge] legacy MCP cleanup failed: {error:#}");
         }
         let access = AccessMode::load();
-        let context = session_context::load(cwd)?;
+        let context = session_context::load_with_persona(cwd, persona_id)?;
         let persona = context.persona;
+        let bound_persona_id = persona.as_ref().map(|persona| persona.id.clone());
         let append_system_prompt = context.append_system_prompt;
         if let Some(persona) = &persona {
             if let Some(model) = &persona.model {
@@ -256,15 +269,18 @@ impl Bridge {
         .await;
         let file = match existing_file {
             Some(path) => {
-                session_store::rewrite_header_id(&path, &session_id)?;
+                session_store::rewrite_header(&path, &session_id, bound_persona_id.as_deref())?;
                 path
             }
-            None => session_store::create_session_file(cwd, &session_id)?,
+            None => {
+                session_store::create_session_file(cwd, &session_id, bound_persona_id.as_deref())?
+            }
         };
         self.session = Some(SessionBinding {
             id: session_id,
             cwd: cwd.to_path_buf(),
             file,
+            persona_id: bound_persona_id,
         });
         self.messages.clear();
         self.usage = UsageTotals::default();
@@ -341,9 +357,38 @@ impl Bridge {
             .as_ref()
             .map(|session| session.cwd.clone())
             .unwrap_or(env::current_dir()?);
-        self.create_session(&cwd, None).await?;
+        let persona_id = self.persona_override.clone();
+        self.create_session(&cwd, None, persona_id.as_deref())
+            .await?;
         Ok(json!({
             "cancelled": false,
+            "sessionId": self.session.as_ref().map(|session| session.id.clone()),
+            "sessionFile": self.session_file_string(),
+        }))
+    }
+
+    /// Record the role for the next session. The actual `session.create` stays
+    /// deferred until `new_session` or the first prompt, so a `set_persona`
+    /// followed by `new_session` cannot mint and immediately discard a session.
+    /// Dima fixes the prompt at creation (`dim-agent-runtime/src/config.rs:39`)
+    /// and does not reload `dim/session` on prompt refresh
+    /// (`dim-agent-capabilities/src/prompt_sources.rs:120`).
+    async fn set_persona(&mut self, persona_id: Option<String>) -> Result<Value> {
+        let cwd = self
+            .session
+            .as_ref()
+            .map(|session| session.cwd.clone())
+            .unwrap_or(env::current_dir()?);
+        if let Some(id) = persona_id.as_deref() {
+            if PersonaStore::from_env().get(id, Some(&cwd))?.is_none() {
+                return Err(anyhow!("角色不存在：{id}"));
+            }
+        }
+        self.persona_override = persona_id.clone();
+        Ok(json!({
+            "personaId": persona_id,
+            "applied": false,
+            "sessionId": self.session.as_ref().map(|session| session.id.clone()),
             "sessionFile": self.session_file_string(),
         }))
     }
@@ -363,19 +408,27 @@ impl Bridge {
                     id: header.id.clone(),
                     cwd: header.cwd.clone(),
                     file: path.to_path_buf(),
+                    persona_id: header.persona_id.clone(),
                 });
                 self.apply_attached_model(&attached);
+                self.persona_override = header.persona_id.clone();
             }
             Err(_) => {
                 // The dim daemon may have been replaced while the Orbit file
                 // survived. Keep the transcript, but mint a new Dim session and
                 // rewrite the Orbit header so both stores name the same id.
-                self.create_session(&header.cwd, Some(path.to_path_buf()))
-                    .await?;
+                self.persona_override = header.persona_id.clone();
+                self.create_session(
+                    &header.cwd,
+                    Some(path.to_path_buf()),
+                    header.persona_id.as_deref(),
+                )
+                .await?;
                 return self.finish_switch(path);
             }
         }
-        let context = session_context::load(&header.cwd)?;
+        let context =
+            session_context::load_with_persona(&header.cwd, header.persona_id.as_deref())?;
         self.release_mcp().await;
         self.bind_mcp(
             &header.id,
@@ -498,6 +551,10 @@ impl Bridge {
             "autoCompactionEnabled": true,
             "sessionId": self.session.as_ref().map(|session| session.id.clone()),
             "sessionFile": self.session_file_string(),
+            "personaId": self
+                .session
+                .as_ref()
+                .and_then(|session| session.persona_id.clone()),
             "sessionName": self.session_name,
             "messageCount": self.messages.len(),
             "pendingMessageCount": 0,
@@ -544,6 +601,26 @@ impl Bridge {
 
     async fn prompt(&mut self, text: &str, mode: Option<&str>) -> Result<Value> {
         self.ensure_session().await?;
+        if let Some(requested) = self.persona_override.clone() {
+            let session = self.session.as_ref().expect("session ensured");
+            let desired = session_context::load_with_persona(&session.cwd, Some(&requested))?
+                .persona
+                .map(|persona| persona.id);
+            if desired != session.persona_id {
+                if !self.messages.is_empty() {
+                    return Err(anyhow!(
+                        "当前会话已经开始，角色只能用于新任务；请新建任务后再发送"
+                    ));
+                }
+                // The session is still empty, so Dima can throw it away and
+                // create the same transcript file with the selected prompt and
+                // tool mount. Doing it here — not in `set_persona` — means a
+                // following `new_session` never creates an unused session.
+                let (cwd, file) = (session.cwd.clone(), session.file.clone());
+                self.create_session(&cwd, Some(file), Some(&requested))
+                    .await?;
+            }
+        }
         self.sync_access_policy().await?;
         let session = self.session.as_ref().expect("session ensured");
         let session_id = session.id.clone();
@@ -579,7 +656,11 @@ impl Bridge {
             params["mode"] = Value::String(mode.into());
         }
         self.dim.rpc("session.submit", params).await?;
-        Ok(json!({"disposition": "started"}))
+        Ok(json!({
+            "disposition": "started",
+            "sessionId": self.session.as_ref().map(|session| session.id.clone()),
+            "sessionFile": self.session_file_string(),
+        }))
     }
 
     async fn abort(&mut self) -> Result<Value> {
@@ -2052,6 +2133,8 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
         "mobile.status" => mobile_status(),
         "mobile.start" => mobile_start(&params),
         "mobile.stop" => mobile_stop(),
+        "mobile.refresh_join" => mobile_refresh_join(),
+        "mobile.decide" => mobile_decide(&params),
         other => Err(anyhow!("unsupported HIQ capability: {other}")),
     }
 }
@@ -2328,19 +2411,48 @@ fn mobile_status() -> Result<Value> {
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .unwrap_or(Value::Null);
+    let relay_state = fs::read_to_string(hiq_home().join("gateway").join("relay-state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    let mut relay = if relay_state.is_object() {
+        relay_state
+    } else {
+        json!({})
+    };
+    // `relay-state.json` only exists while the gateway is running. The saved
+    // config is the source of truth for the URL, so a stopped gateway does not
+    // make the settings page look like relay mode was never configured.
+    let relay_config = fs::read_to_string(hiq_home().join("gateway").join("config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    if let Some(url) = relay_config
+        .pointer("/relay/url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
+    {
+        relay["url"] = Value::String(url.to_string());
+        relay["configured"] = Value::Bool(true);
+    }
     Ok(json!({
         "running": running,
         "pid": pid,
         "state": state,
         "pairing": session.get("pairingUrl"),
         "publicUrl": session.get("publicUrl"),
+        "relay": relay,
     }))
 }
 
 fn mobile_start(params: &Value) -> Result<Value> {
+    let config_changed = apply_relay_config(params)?;
     let current = mobile_status()?;
     if current.get("running").and_then(Value::as_bool) == Some(true) {
-        return Ok(current);
+        if !config_changed {
+            return Ok(current);
+        }
+        mobile_stop()?;
     }
     let executable_dir = env::current_exe()?
         .parent()
@@ -2417,7 +2529,144 @@ fn mobile_stop() -> Result<Value> {
         }
     }
     let _ = fs::remove_file(gateway_state_path());
+    let home = hiq_home().join("gateway");
+    let _ = fs::remove_file(home.join("control.sock"));
+    let _ = fs::remove_file(home.join("relay-state.json"));
     Ok(json!({"stopped": pid}))
+}
+
+fn mobile_refresh_join() -> Result<Value> {
+    relay_control(json!({"action": "refresh_join"}))
+}
+
+fn mobile_decide(params: &Value) -> Result<Value> {
+    let request_id = params
+        .get("requestId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("缺少 requestId"))?;
+    let approve = params
+        .get("approve")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    relay_control(json!({
+        "action": "decide",
+        "requestId": request_id,
+        "approve": approve,
+    }))
+}
+
+/// The gateway owns the relay socket. The bridge stays a thin synchronous
+/// process, so it asks through the 0600 control socket instead of duplicating
+/// the connector state machine or opening a second owner connection.
+fn relay_control(mut request: Value) -> Result<Value> {
+    let path = hiq_home().join("gateway").join("control.sock");
+    let stream = UnixStream::connect(&path)
+        .with_context(|| format!("连接手机网关控制通道：{}", path.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(25)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut writer = stream.try_clone()?;
+    if !request.is_object() {
+        request = json!({"action": request});
+    }
+    writeln!(writer, "{request}")?;
+    writer.flush()?;
+    let mut reader = StdBufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Err(anyhow!("手机网关没有响应"));
+    }
+    let reply: Value = serde_json::from_str(line.trim())?;
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(anyhow!(
+            "{}",
+            reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("手机网关返回错误")
+        ));
+    }
+    Ok(reply.get("value").cloned().unwrap_or(Value::Null))
+}
+
+/// Write or clear the relay block before the gateway starts.
+///
+/// Presence of `relayUrl`/`relayCredential` in the command means the UI owns
+/// the value. Both empty removes the file (LAN-only mode); both absent keeps
+/// whatever the user configured earlier. An empty credential is allowed only
+/// when the URL is unchanged: the UI never echoes the stored secret, so this
+/// is how "leave the credential field blank" keeps working.
+fn apply_relay_config(params: &Value) -> Result<bool> {
+    let has_url = params.get("relayUrl").is_some();
+    let has_credential = params.get("relayCredential").is_some();
+    if !has_url && !has_credential {
+        return Ok(false);
+    }
+    let url = params
+        .get("relayUrl")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mut credential = params
+        .get("relayCredential")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let path = hiq_home().join("gateway").join("config.json");
+    if url.is_empty() && credential.is_empty() {
+        if path.exists() {
+            fs::remove_file(&path)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if url.is_empty() {
+        return Err(anyhow!("填写中继地址，或者把地址和凭证都留空以切回局域网"));
+    }
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(anyhow!("中继地址必须以 http:// 或 https:// 开头"));
+    }
+    let url = url.trim_end_matches('/').to_string();
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    if credential.is_empty() {
+        let existing_url = existing
+            .pointer("/relay/url")
+            .and_then(Value::as_str)
+            .map(|value| value.trim_end_matches('/'))
+            .unwrap_or_default();
+        let existing_credential = existing
+            .pointer("/relay/credential")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if existing_url != url || existing_credential.is_empty() {
+            return Err(anyhow!(
+                "第一次连接这个中继必须填写主人凭证；凭证只在同一地址重连时可以留空"
+            ));
+        }
+        credential = existing_credential.to_string();
+    }
+    let next = json!({"relay": {"url": url, "credential": credential}});
+    let next_text = serde_json::to_string_pretty(&next)?;
+    let changed = existing != next;
+    if changed {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, next_text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(temporary, path)?;
+    }
+    Ok(changed)
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -2994,6 +3243,13 @@ async fn dispatch(bridge: &mut Bridge, command: &str, value: &Value) -> Result<V
         "set_session_name" => {
             let name = value.get("name").and_then(Value::as_str).unwrap_or("");
             bridge.set_session_name(name)
+        }
+        "set_persona" => {
+            let persona_id = value
+                .get("personaId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            bridge.set_persona(persona_id).await
         }
         "auth.list" => Ok(json!({"providers": []})),
         "auth.status" => {

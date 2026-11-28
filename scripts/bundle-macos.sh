@@ -41,6 +41,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
       -p hiq-memory-mcp \
       -p hiq-tools-mcp \
       -p hiq-gateway \
+      -p hiq-relay \
       -p hiq-proxy \
       -p hiq-external-runner )
 fi
@@ -50,11 +51,12 @@ BRIDGE_BIN="$ROOT/target/$TARGET_DIR/orbit-dim-bridge"
 MEMORY_MCP_BIN="$ROOT/target/$TARGET_DIR/hiq-memory-mcp"
 TOOLS_MCP_BIN="$ROOT/target/$TARGET_DIR/hiq-tools-mcp"
 GATEWAY_BIN="$ROOT/target/$TARGET_DIR/hiq-gateway"
+RELAY_BIN="$ROOT/target/$TARGET_DIR/hiq-relay"
 PROXY_BIN="$ROOT/target/$TARGET_DIR/hiq-proxy"
 EXTERNAL_RUNNER_BIN="$ROOT/target/$TARGET_DIR/hiq-external-runner"
 [ -x "$UI_BIN" ] || { echo "构建后找不到 $UI_BIN"; exit 1; }
 [ -x "$BRIDGE_BIN" ] || { echo "构建后找不到 $BRIDGE_BIN"; exit 1; }
-for binary in "$MEMORY_MCP_BIN" "$TOOLS_MCP_BIN" "$GATEWAY_BIN" "$PROXY_BIN" "$EXTERNAL_RUNNER_BIN"; do
+for binary in "$MEMORY_MCP_BIN" "$TOOLS_MCP_BIN" "$GATEWAY_BIN" "$RELAY_BIN" "$PROXY_BIN" "$EXTERNAL_RUNNER_BIN"; do
   [ -x "$binary" ] || { echo "构建后找不到 $binary"; exit 1; }
 done
 
@@ -120,6 +122,7 @@ cp "$DIMCODE_BIN" "$APP/Contents/Resources/bin/dimcode"
 cp "$MEMORY_MCP_BIN" "$APP/Contents/Resources/bin/hiq-memory-mcp"
 cp "$TOOLS_MCP_BIN" "$APP/Contents/Resources/bin/hiq-tools-mcp"
 cp "$GATEWAY_BIN" "$APP/Contents/Resources/bin/hiq-gateway"
+cp "$RELAY_BIN" "$APP/Contents/Resources/bin/hiq-relay"
 cp "$PROXY_BIN" "$APP/Contents/Resources/bin/hiq-proxy"
 cp "$EXTERNAL_RUNNER_BIN" "$APP/Contents/Resources/bin/hiq-external-runner"
 cp "$AGENT_DESKTOP_BIN" "$APP/Contents/Resources/bin/agent-desktop"
@@ -167,6 +170,7 @@ chmod +x "$APP/Contents/MacOS/$EXEC_NAME" \
   "$APP/Contents/Resources/bin/hiq-memory-mcp" \
   "$APP/Contents/Resources/bin/hiq-tools-mcp" \
   "$APP/Contents/Resources/bin/hiq-gateway" \
+  "$APP/Contents/Resources/bin/hiq-relay" \
   "$APP/Contents/Resources/bin/hiq-proxy" \
   "$APP/Contents/Resources/bin/hiq-external-runner" \
   "$APP/Contents/Resources/bin/agent-desktop" \
@@ -228,7 +232,7 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "$APP/Contents/Resources/bin/dima-bridge" 2>/dev/null || true
   codesign --force --sign - "$APP/Contents/Resources/bin/dimcode" 2>/dev/null || true
   for binary in \
-    hiq-memory-mcp hiq-tools-mcp hiq-gateway hiq-external-runner \
+    hiq-memory-mcp hiq-tools-mcp hiq-gateway hiq-relay hiq-external-runner \
     agent-desktop-macos-helper agent-desktop; do
     codesign --force --sign - "$APP/Contents/Resources/bin/$binary" 2>/dev/null || true
   done

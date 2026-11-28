@@ -1133,6 +1133,14 @@ impl OrbitApp {
             // surface could not help because there was nothing to settle.
             // `started` and `queued` both mean a run is coming or continuing.
             "prompt" => {
+                if let Some(data) = data.as_ref() {
+                    if let Some(id) = data.get("sessionId").and_then(Value::as_str) {
+                        self.session_id = Some(id.to_string());
+                    }
+                    if let Some(file) = data.get("sessionFile").and_then(Value::as_str) {
+                        self.adopt_session_file(PathBuf::from(file));
+                    }
+                }
                 let handled = data
                     .as_ref()
                     .and_then(|data| data.get("disposition"))

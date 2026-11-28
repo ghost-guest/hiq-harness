@@ -3258,7 +3258,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "futures",
+ "harness-core",
  "hiq-capabilities",
  "local-ip-address",
  "orbit-dim-bridge",
@@ -3269,6 +3271,9 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tokio",
+ "tokio-tungstenite 0.29.0",
+ "tower",
+ "url",
  "uuid",
 ]
 
@@ -3297,6 +3302,24 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "hiq-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "futures",
+ "harness-core",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -7141,8 +7164,12 @@ checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
 dependencies = [
  "futures-util",
  "log",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tungstenite 0.29.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -7435,6 +7462,8 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
+ "rustls",
+ "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",
 ]

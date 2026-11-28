@@ -1,9 +1,10 @@
-//! Settings → Capabilities: the six HIQ extensions in one operable surface.
+//! Settings → capabilities: one page per HIQ extension.
 //!
-//! The page is deliberately a controller, not a second source of truth:
+//! The pages are deliberately controllers, not a second source of truth:
 //! `orbit-dim-bridge capability` owns memory/persona files, external process
-//! lifecycle, the mobile gateway and the two computer-use probes. Plugins stay
-//! on their existing Dima-backed page.
+//! lifecycle, the mobile gateway and the two computer-use probes. They share
+//! one snapshot, but each settings entry renders only its own capability.
+//! Plugins stay on their existing Dima-backed page.
 //!
 //! Visual vocabulary is reused from Settings: boards, rows, fields and
 //! buttons. No new CSS or ad-hoc components.
@@ -171,6 +172,21 @@ pub(super) struct MobileView {
     pub pid: u32,
     pub pairing_url: Option<String>,
     pub public_url: Option<String>,
+    pub relay_configured: bool,
+    pub relay_url: Option<String>,
+    pub relay_connected: bool,
+    pub relay_error: Option<String>,
+    pub join_code: Option<String>,
+    pub join_url: Option<String>,
+    pub pending: Vec<RelayRequestView>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct RelayRequestView {
+    pub request_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub verify_code: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -345,6 +361,38 @@ fn parse_mobile(value: Option<&Value>) -> MobileView {
     let Some(value) = value else {
         return MobileView::default();
     };
+    let relay = value.get("relay");
+    let pending = relay
+        .and_then(|relay| relay.get("pending"))
+        .and_then(Value::as_array)
+        .map(|requests| {
+            requests
+                .iter()
+                .map(|request| RelayRequestView {
+                    request_id: request
+                        .get("requestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    device_name: request
+                        .get("deviceName")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    platform: request
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    verify_code: request
+                        .get("verifyCode")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     MobileView {
         running: value
             .get("running")
@@ -359,13 +407,42 @@ fn parse_mobile(value: Option<&Value>) -> MobileView {
             .get("publicUrl")
             .and_then(Value::as_str)
             .map(str::to_string),
+        relay_url: relay
+            .and_then(|relay| relay.get("url"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        relay_configured: relay
+            .and_then(|relay| relay.get("configured"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                relay
+                    .and_then(|relay| relay.get("url"))
+                    .and_then(Value::as_str)
+                    .is_some()
+            }),
+        relay_connected: relay
+            .and_then(|relay| relay.get("connected"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        relay_error: relay
+            .and_then(|relay| relay.get("error"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        join_code: relay
+            .and_then(|relay| relay.get("joinCode"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        join_url: relay
+            .and_then(|relay| relay.get("joinUrl"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        pending,
     }
 }
 
 #[derive(Clone)]
 pub(super) enum CapabilityAction {
     Refresh,
-    OpenPlugins,
     PersonaToggle { id: String, enabled: bool },
     PersonaDefault { id: String },
     PersonaDelete { id: String },
@@ -379,7 +456,10 @@ pub(super) enum CapabilityAction {
     MemoryPagePrev,
     MemoryPageNext,
     MobileStart,
+    MobileApply,
     MobileStop,
+    MobileRefreshJoin,
+    MobileDecide { request_id: String, approve: bool },
     CopyPairing,
     OpenPairing,
     OpenPermissions,
@@ -407,6 +487,8 @@ pub(super) struct CapabilitiesUi {
     pub memory_title: Entity<ComposerInput>,
     pub memory_body: Entity<ComposerInput>,
     pub external_prompt: Entity<ComposerInput>,
+    pub relay_url: Entity<ComposerInput>,
+    pub relay_credential: Entity<ComposerInput>,
     _subs: Vec<Subscription>,
 }
 
@@ -437,6 +519,18 @@ impl CapabilitiesUi {
         let memory_title = field(cx, "capability-memory-title", 1, "一句话标题");
         let memory_body = field(cx, "capability-memory-body", 6, "记忆正文（最多 1500 字）");
         let external_prompt = field(cx, "capability-external-prompt", 5, "交给外部 Agent 的任务");
+        let relay_url = field(
+            cx,
+            "capability-relay-url",
+            1,
+            "https://relay.example.com（留空=局域网）",
+        );
+        let relay_credential = field(
+            cx,
+            "capability-relay-credential",
+            1,
+            "中继首次启动时显示的主人凭证",
+        );
         let mut subs = Vec::new();
         for input in [
             &persona_name,
@@ -446,6 +540,8 @@ impl CapabilitiesUi {
             &memory_title,
             &memory_body,
             &external_prompt,
+            &relay_url,
+            &relay_credential,
         ] {
             subs.push(cx.observe(input, |_, _, cx| cx.notify()));
         }
@@ -466,6 +562,8 @@ impl CapabilitiesUi {
             memory_title,
             memory_body,
             external_prompt,
+            relay_url,
+            relay_credential,
             _subs: subs,
         }
     }
@@ -542,7 +640,66 @@ fn snapshot_call(cwd: &Path) -> Result<Value, String> {
     }
 }
 
+fn persona_choices_from_value(value: &Value) -> Vec<crate::mentions::PersonaChoice> {
+    array(value, "personas")
+        .iter()
+        .filter(|persona| {
+            persona
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
+        .filter_map(|persona| {
+            let id = text(Some(persona), "id");
+            let name = text(Some(persona), "name");
+            if id.is_empty() || name.is_empty() {
+                return None;
+            }
+            Some(crate::mentions::PersonaChoice {
+                id,
+                name,
+                description: text(Some(persona), "description"),
+            })
+        })
+        .collect()
+}
+
 impl OrbitApp {
+    /// Load the `@` menu's role catalog once per workspace. `persona.list` is a
+    /// single bridge process; the full capability snapshot would also probe
+    /// memory, external agents and computer use on the first keystroke.
+    pub(super) fn ensure_persona_choices(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.workspace_dir();
+        if self.persona_choices_workspace.as_ref() == Some(&cwd) || self.persona_choices_loading {
+            return;
+        }
+        self.persona_choices_loading = true;
+        cx.spawn(async move |this, cx| {
+            let probe_cwd = cwd.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge_call("persona.list", json!({"cwd": probe_cwd})) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.persona_choices_loading = false;
+                // A workspace switch while the probe was in flight leaves the
+                // new folder unloaded rather than stamping the old roles on it.
+                if app.workspace_dir() != cwd {
+                    return;
+                }
+                app.persona_choices = result
+                    .map(|value| persona_choices_from_value(&value))
+                    .unwrap_or_default();
+                app.persona_choices_workspace = Some(cwd);
+                // The trigger may still be open; let the menu adopt the new
+                // count without requiring another keystroke.
+                app.sync_autocomplete(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_capabilities(&mut self, cx: &mut Context<Self>) {
         if self.capabilities.loading {
             return;
@@ -561,6 +718,7 @@ impl OrbitApp {
                 match result {
                     Ok(value) => {
                         app.capabilities.snapshot = Some(CapabilitySnapshot::parse(&value));
+                        app.sync_mobile_fields(cx);
                         app.capabilities.error = None;
                     }
                     Err(error) => app.capabilities.error = Some(error),
@@ -569,6 +727,32 @@ impl OrbitApp {
             });
         })
         .detach();
+    }
+
+    /// The saved relay URL is visible; the credential is deliberately not.
+    /// Filling only an empty field keeps an in-progress edit from being
+    /// overwritten when another capability action refreshes the snapshot.
+    fn sync_mobile_fields(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self
+            .capabilities
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.mobile.relay_url.clone())
+        else {
+            return;
+        };
+        if self
+            .capabilities
+            .relay_url
+            .read(cx)
+            .text()
+            .trim()
+            .is_empty()
+        {
+            self.capabilities
+                .relay_url
+                .update(cx, |input, cx| input.set_text(url, cx));
+        }
     }
 
     fn capability_run(
@@ -593,6 +777,10 @@ impl OrbitApp {
                     Ok(_) => app.toast_success(label),
                     Err(error) => app.toast_error(error),
                 }
+                if method.starts_with("persona.") {
+                    app.persona_choices.clear();
+                    app.persona_choices_workspace = None;
+                }
                 app.refresh_capabilities(cx);
                 cx.notify();
             });
@@ -607,9 +795,6 @@ impl OrbitApp {
     ) {
         match action {
             CapabilityAction::Refresh => self.refresh_capabilities(cx),
-            CapabilityAction::OpenPlugins => {
-                self.set_settings_section(SettingsSection::Plugins, cx);
-            }
             CapabilityAction::PersonaToggle { id, enabled } => self.capability_run(
                 if enabled {
                     tr!("capabilities.role_enabled")
@@ -819,36 +1004,75 @@ impl OrbitApp {
                 self.capabilities.memory_page = (self.capabilities.memory_page + 1).min(pages - 1);
                 cx.notify();
             }
-            CapabilityAction::MobileStart => self.capability_run(
-                tr!("capabilities.mobile_started"),
-                "mobile.start",
-                json!({"cwd": self.workspace_dir()}),
-                cx,
-            ),
+            CapabilityAction::MobileStart => {
+                // Starting must not rewrite relay config. The separate Apply
+                // action is the only one that owns the URL/credential fields.
+                self.capability_run(
+                    tr!("capabilities.mobile_started"),
+                    "mobile.start",
+                    json!({"cwd": self.workspace_dir()}),
+                    cx,
+                );
+            }
+            CapabilityAction::MobileApply => {
+                let params = json!({
+                    "cwd": self.workspace_dir(),
+                    "relayUrl": self.capabilities.relay_url.read(cx).text().trim().to_string(),
+                    "relayCredential": self
+                        .capabilities
+                        .relay_credential
+                        .read(cx)
+                        .text()
+                        .trim()
+                        .to_string(),
+                });
+                self.capability_run(tr!("capabilities.mobile_apply"), "mobile.start", params, cx);
+            }
             CapabilityAction::MobileStop => self.capability_run(
                 tr!("capabilities.mobile_stop_success"),
                 "mobile.stop",
                 json!({}),
                 cx,
             ),
+            CapabilityAction::MobileRefreshJoin => self.capability_run(
+                tr!("capabilities.mobile_join_refreshed"),
+                "mobile.refresh_join",
+                json!({}),
+                cx,
+            ),
+            CapabilityAction::MobileDecide {
+                request_id,
+                approve,
+            } => self.capability_run(
+                if approve {
+                    tr!("capabilities.mobile_approved")
+                } else {
+                    tr!("capabilities.mobile_rejected")
+                },
+                "mobile.decide",
+                json!({"requestId": request_id, "approve": approve}),
+                cx,
+            ),
             CapabilityAction::CopyPairing => {
-                if let Some(url) = self
-                    .capabilities
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.mobile.pairing_url.clone())
-                {
+                if let Some(url) = self.capabilities.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .mobile
+                        .join_url
+                        .clone()
+                        .or_else(|| snapshot.mobile.pairing_url.clone())
+                }) {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
                     self.toast_success(tr!("capabilities.copied"));
                 }
             }
             CapabilityAction::OpenPairing => {
-                if let Some(url) = self
-                    .capabilities
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.mobile.pairing_url.clone())
-                {
+                if let Some(url) = self.capabilities.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .mobile
+                        .join_url
+                        .clone()
+                        .or_else(|| snapshot.mobile.pairing_url.clone())
+                }) {
                     cx.open_url(&url);
                 }
             }
@@ -902,31 +1126,81 @@ impl OrbitApp {
         }
     }
 
-    pub(super) fn capabilities_rows(
-        &self,
+    fn capability_snapshot<'a>(
+        &'a self,
         theme: Theme,
-        this: Entity<OrbitApp>,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
-        let mut rows = Vec::new();
-        let Some(snapshot) = &self.capabilities.snapshot else {
-            rows.push(self.empty_resource_card(
-                theme,
-                "icons/spark.svg",
-                &tr!("capabilities.loading"),
-                &tr!("capabilities.loading_hint"),
-            ));
-            return rows;
-        };
+        rows: &mut Vec<AnyElement>,
+    ) -> Option<&'a CapabilitySnapshot> {
         if let Some(error) = &self.capabilities.error {
             rows.push(self.provider_error_card(theme, &tr!("capabilities.refresh_failed"), error));
         }
-        rows.push(self.capability_overview(snapshot, theme, this.clone(), cx));
-        rows.push(self.persona_section(snapshot, theme, this.clone()));
-        rows.push(self.memory_section(snapshot, theme, this.clone()));
-        rows.push(self.mobile_section(snapshot, theme, this.clone()));
-        rows.push(self.computer_section(snapshot, theme, this.clone()));
-        rows.push(self.external_section(snapshot, theme, this));
+        let Some(snapshot) = &self.capabilities.snapshot else {
+            if self.capabilities.error.is_none() {
+                rows.push(self.empty_resource_card(
+                    theme,
+                    "icons/spark.svg",
+                    &tr!("capabilities.loading"),
+                    &tr!("capabilities.loading_hint"),
+                ));
+            }
+            return None;
+        };
+        Some(snapshot)
+    }
+
+    pub(super) fn roles_rows(&self, theme: Theme, this: Entity<OrbitApp>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if let Some(snapshot) = self.capability_snapshot(theme, &mut rows) {
+            rows.push(self.persona_section(snapshot, theme, this));
+        }
+        rows
+    }
+
+    pub(super) fn memory_rows(&self, theme: Theme, this: Entity<OrbitApp>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if let Some(snapshot) = self.capability_snapshot(theme, &mut rows) {
+            rows.push(self.memory_section(snapshot, theme, this));
+        }
+        rows
+    }
+
+    pub(super) fn mobile_rows(&self, theme: Theme, this: Entity<OrbitApp>) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if let Some(snapshot) = self.capability_snapshot(theme, &mut rows) {
+            rows.push(self.mobile_section(snapshot, theme, this));
+        }
+        rows
+    }
+
+    pub(super) fn computer_use_rows(
+        &self,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if let Some(snapshot) = self.capability_snapshot(theme, &mut rows) {
+            rows.push(self.computer_use_section(snapshot, theme, this));
+        }
+        rows
+    }
+
+    pub(super) fn browser_rows(&self, theme: Theme) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if let Some(snapshot) = self.capability_snapshot(theme, &mut rows) {
+            rows.push(self.browser_section(snapshot, theme));
+        }
+        rows
+    }
+
+    pub(super) fn external_agent_rows(
+        &self,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        if let Some(snapshot) = self.capability_snapshot(theme, &mut rows) {
+            rows.push(self.external_section(snapshot, theme, this));
+        }
         rows
     }
 
@@ -953,107 +1227,6 @@ impl OrbitApp {
                 });
             })
             .into_any_element()
-    }
-
-    fn capability_overview(
-        &self,
-        snapshot: &CapabilitySnapshot,
-        theme: Theme,
-        this: Entity<OrbitApp>,
-        _cx: &Context<Self>,
-    ) -> AnyElement {
-        let status = |ready: bool| {
-            self.provider_badge(
-                if ready { "ready" } else { "not installed" },
-                if ready {
-                    theme.text_secondary
-                } else {
-                    theme.warning
-                },
-                theme.overlay_strong,
-                theme,
-            )
-        };
-        let plugins = self.plugins.len();
-        let rows = vec![
-            self.setting_row(
-                theme,
-                &tr!("capabilities.plugins"),
-                Some(&tr!("capabilities.plugins_desc")),
-                Some(&tr!("capabilities.plugin_count", count = plugins)),
-                Some(self.capability_action_button(
-                    "cap-open-plugins",
-                    tr!("capabilities.open_plugins"),
-                    false,
-                    theme,
-                    this.clone(),
-                    CapabilityAction::OpenPlugins,
-                )),
-            ),
-            self.setting_row(
-                theme,
-                &tr!("capabilities.roles"),
-                Some(&tr!("capabilities.roles_desc")),
-                Some(&tr!(
-                    "capabilities.role_count",
-                    count = snapshot.personas.len()
-                )),
-                Some(status(!snapshot.personas.is_empty())),
-            ),
-            self.setting_row(
-                theme,
-                &tr!("capabilities.memory"),
-                Some(&tr!("capabilities.memory_desc")),
-                Some(&tr!(
-                    "capabilities.memory_count",
-                    count = snapshot.memory_global.len()
-                        + snapshot.memory_role.len()
-                        + snapshot.memory_project.len()
-                )),
-                Some(status(
-                    !(snapshot.memory_global.is_empty()
-                        && snapshot.memory_role.is_empty()
-                        && snapshot.memory_project.is_empty()),
-                )),
-            ),
-            self.setting_row(
-                theme,
-                &tr!("capabilities.mobile"),
-                Some(&tr!("capabilities.mobile_desc")),
-                Some(&if snapshot.mobile.running {
-                    tr!("capabilities.mobile_running", pid = snapshot.mobile.pid)
-                } else {
-                    tr!("capabilities.mobile_stopped")
-                }),
-                Some(status(snapshot.mobile.running)),
-            ),
-            self.setting_row(
-                theme,
-                &tr!("capabilities.computer"),
-                Some(&tr!("capabilities.computer_desc")),
-                Some(&if snapshot.computer.available {
-                    tr!("capabilities.computer_ready")
-                } else {
-                    tr!("capabilities.computer_missing")
-                }),
-                Some(status(snapshot.computer.available)),
-            ),
-            self.setting_row(
-                theme,
-                &tr!("capabilities.external"),
-                Some(&tr!("capabilities.external_desc")),
-                Some(&tr!(
-                    "capabilities.external_count",
-                    count = snapshot
-                        .agents
-                        .iter()
-                        .filter(|agent| agent.available)
-                        .count()
-                )),
-                Some(status(snapshot.agents.iter().any(|agent| agent.available))),
-            ),
-        ];
-        self.settings_section(theme, &tr!("capabilities.overview"), rows)
     }
 
     fn persona_section(
@@ -1194,7 +1367,11 @@ impl OrbitApp {
             )
             .into_any_element();
         rows.push(form);
-        self.settings_section(theme, &tr!("capabilities.roles"), rows)
+        self.settings_section(
+            theme,
+            &tr!("capabilities.role_count", count = snapshot.personas.len()),
+            rows,
+        )
     }
 
     fn memory_section(
@@ -1409,7 +1586,16 @@ impl OrbitApp {
             )
             .into_any_element();
         rows.push(form);
-        self.settings_section(theme, &tr!("capabilities.memory"), rows)
+        self.settings_section(
+            theme,
+            &tr!(
+                "capabilities.memory_count",
+                count = snapshot.memory_global.len()
+                    + snapshot.memory_role.len()
+                    + snapshot.memory_project.len()
+            ),
+            rows,
+        )
     }
 
     fn mobile_section(
@@ -1418,6 +1604,7 @@ impl OrbitApp {
         theme: Theme,
         this: Entity<OrbitApp>,
     ) -> AnyElement {
+        let mut rows = Vec::new();
         let mut actions = div()
             .flex()
             .items_center()
@@ -1438,7 +1625,7 @@ impl OrbitApp {
                 CapabilityAction::MobileStart
             },
         ));
-        if let Some(url) = &snapshot.mobile.pairing_url {
+        if snapshot.mobile.pairing_url.is_some() || snapshot.mobile.join_url.is_some() {
             actions = actions
                 .child(self.capability_action_button(
                     "cap-mobile-copy",
@@ -1453,36 +1640,191 @@ impl OrbitApp {
                     tr!("capabilities.open"),
                     false,
                     theme,
-                    this,
+                    this.clone(),
                     CapabilityAction::OpenPairing,
                 ));
-            let _ = url;
         }
         let detail = snapshot
             .mobile
             .pairing_url
             .clone()
             .or_else(|| snapshot.mobile.public_url.clone())
+            .or_else(|| snapshot.mobile.relay_url.clone())
             .unwrap_or_else(|| tr!("capabilities.mobile_stopped"));
         let mobile_title = if snapshot.mobile.running {
             tr!("capabilities.mobile_running", pid = snapshot.mobile.pid)
         } else {
             tr!("capabilities.mobile_stopped")
         };
-        self.settings_section(
+        rows.push(self.setting_row(
             theme,
             &tr!("capabilities.mobile"),
-            vec![self.setting_row(
+            Some(&tr!("capabilities.mobile_desc")),
+            Some(&detail),
+            Some(actions.into_any_element()),
+        ));
+
+        let relay_status = if snapshot.mobile.relay_connected {
+            tr!("capabilities.mobile_connected")
+        } else if let Some(error) = snapshot.mobile.relay_error.as_deref() {
+            error.to_string()
+        } else if snapshot.mobile.relay_configured {
+            tr!("capabilities.mobile_disconnected")
+        } else {
+            tr!("capabilities.mobile_relay_hint")
+        };
+        let relay_form = div()
+            .w_full()
+            .px(DynamicSpacing::Base16.px(&theme))
+            .py(DynamicSpacing::Base12.px(&theme))
+            .flex()
+            .flex_col()
+            .gap(DynamicSpacing::Base12.px(&theme))
+            .child(
+                FormRow::new(
+                    tr!("capabilities.mobile_relay_url"),
+                    TextField::new(self.capabilities.relay_url.clone(), theme.background)
+                        .render(&theme),
+                )
+                .hint(tr!("capabilities.mobile_relay_url_hint"))
+                .render(&theme),
+            )
+            .child(
+                FormRow::new(
+                    tr!("capabilities.mobile_relay_credential"),
+                    TextField::new(self.capabilities.relay_credential.clone(), theme.background)
+                        .render(&theme),
+                )
+                .hint(tr!("capabilities.mobile_relay_credential_hint"))
+                .render(&theme),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(DynamicSpacing::Base08.px(&theme))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(if snapshot.mobile.relay_error.is_some() {
+                                theme.error
+                            } else {
+                                theme.text_muted
+                            })
+                            .child(relay_status),
+                    )
+                    .child(self.capability_action_button(
+                        "cap-mobile-apply",
+                        tr!("capabilities.mobile_apply"),
+                        true,
+                        theme,
+                        this.clone(),
+                        CapabilityAction::MobileApply,
+                    )),
+            )
+            .into_any_element();
+        rows.push(relay_form);
+
+        if snapshot.mobile.relay_configured {
+            let mut join_actions = div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme));
+            join_actions = join_actions.child(self.capability_action_button(
+                "cap-mobile-refresh-join",
+                tr!("capabilities.mobile_refresh_join"),
+                false,
                 theme,
-                &mobile_title,
-                Some(&tr!("capabilities.mobile_desc")),
-                Some(&detail),
-                Some(actions.into_any_element()),
-            )],
-        )
+                this.clone(),
+                CapabilityAction::MobileRefreshJoin,
+            ));
+            if snapshot.mobile.join_url.is_some() {
+                join_actions = join_actions
+                    .child(self.capability_action_button(
+                        "cap-mobile-copy-join",
+                        tr!("capabilities.copy"),
+                        false,
+                        theme,
+                        this.clone(),
+                        CapabilityAction::CopyPairing,
+                    ))
+                    .child(self.capability_action_button(
+                        "cap-mobile-open-join",
+                        tr!("capabilities.open"),
+                        false,
+                        theme,
+                        this.clone(),
+                        CapabilityAction::OpenPairing,
+                    ));
+            }
+            let join_detail = snapshot
+                .mobile
+                .join_url
+                .clone()
+                .unwrap_or_else(|| tr!("capabilities.mobile_join_expired"));
+            let join_title = snapshot
+                .mobile
+                .join_code
+                .clone()
+                .map(|code| format!("{} {code}", tr!("capabilities.mobile_join_code")))
+                .unwrap_or_else(|| tr!("capabilities.mobile_join_code"));
+            rows.push(self.setting_row(
+                theme,
+                &join_title,
+                Some(&join_detail),
+                Some(&tr!("capabilities.mobile_join_hint")),
+                Some(join_actions.into_any_element()),
+            ));
+        }
+
+        for request in &snapshot.mobile.pending {
+            let mut request_actions = div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme));
+            request_actions = request_actions
+                .child(self.capability_action_button(
+                    format!("cap-mobile-approve-{}", request.request_id),
+                    tr!("capabilities.mobile_approve"),
+                    true,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::MobileDecide {
+                        request_id: request.request_id.clone(),
+                        approve: true,
+                    },
+                ))
+                .child(self.capability_action_button(
+                    format!("cap-mobile-reject-{}", request.request_id),
+                    tr!("capabilities.mobile_reject"),
+                    false,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::MobileDecide {
+                        request_id: request.request_id.clone(),
+                        approve: false,
+                    },
+                ));
+            let meta = format!(
+                "{} {}",
+                tr!("capabilities.mobile_verify_code"),
+                request.verify_code
+            );
+            rows.push(self.setting_row(
+                theme,
+                &request.device_name,
+                Some(&request.platform),
+                Some(&meta),
+                Some(request_actions.into_any_element()),
+            ));
+        }
+
+        self.settings_section(theme, &mobile_title, rows)
     }
 
-    fn computer_section(
+    fn computer_use_section(
         &self,
         snapshot: &CapabilitySnapshot,
         theme: Theme,
@@ -1502,11 +1844,6 @@ impl OrbitApp {
                 CapabilityAction::OpenPermissions,
             ));
         }
-        let browser = if snapshot.browser.available {
-            tr!("capabilities.browser_ready")
-        } else {
-            tr!("capabilities.browser_missing")
-        };
         let computer_detail = if snapshot.computer.available {
             snapshot.computer.detail.clone()
         } else {
@@ -1514,32 +1851,41 @@ impl OrbitApp {
         };
         self.settings_section(
             theme,
-            &tr!("capabilities.computer"),
-            vec![
-                self.setting_row(
-                    theme,
-                    &tr!("capabilities.desktop_access"),
-                    Some(&tr!("capabilities.computer_desc")),
-                    Some(&computer_detail),
-                    Some(permissions.into_any_element()),
-                ),
-                self.setting_row(
-                    theme,
-                    &tr!("capabilities.browser"),
-                    Some(&tr!("capabilities.browser_desc")),
-                    None,
-                    Some(self.provider_badge(
-                        &browser,
-                        if snapshot.browser.available {
-                            theme.text_secondary
-                        } else {
-                            theme.warning
-                        },
-                        theme.overlay_strong,
-                        theme,
-                    )),
-                ),
-            ],
+            &if snapshot.computer.available {
+                tr!("capabilities.computer_ready")
+            } else {
+                tr!("capabilities.computer_missing")
+            },
+            vec![self.setting_row(
+                theme,
+                &tr!("capabilities.desktop_access"),
+                Some(&tr!("capabilities.computer_desc")),
+                Some(&computer_detail),
+                Some(permissions.into_any_element()),
+            )],
+        )
+    }
+
+    fn browser_section(&self, snapshot: &CapabilitySnapshot, theme: Theme) -> AnyElement {
+        let detail = if snapshot.browser.detail.is_empty() {
+            None
+        } else {
+            Some(snapshot.browser.detail.as_str())
+        };
+        self.settings_section(
+            theme,
+            &if snapshot.browser.available {
+                tr!("capabilities.browser_ready")
+            } else {
+                tr!("capabilities.browser_missing")
+            },
+            vec![self.setting_row(
+                theme,
+                &tr!("capabilities.browser"),
+                Some(&tr!("capabilities.browser_desc")),
+                detail,
+                None,
+            )],
         )
     }
 
@@ -1648,6 +1994,17 @@ impl OrbitApp {
             )
             .into_any_element();
         rows.push(form);
-        self.settings_section(theme, &tr!("capabilities.external"), rows)
+        self.settings_section(
+            theme,
+            &tr!(
+                "capabilities.external_count",
+                count = snapshot
+                    .agents
+                    .iter()
+                    .filter(|agent| agent.available)
+                    .count()
+            ),
+            rows,
+        )
     }
 }

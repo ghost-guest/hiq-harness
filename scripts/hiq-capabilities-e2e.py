@@ -608,6 +608,55 @@ def main() -> int:
         print("PASS project default persona injected into a new session")
         result["passes"].append("persona.new_session_prompt")
 
+        explicit_persona = one_shot(
+            bridge_binary,
+            env,
+            workspace,
+            "capability",
+            "call",
+            "persona.save",
+            json.dumps(
+                {
+                    "cwd": str(workspace),
+                    "enabled": True,
+                    "default": False,
+                    "persona": {
+                        "id": "architect",
+                        "name": "HIQ Architect",
+                        "description": "explicit @-selected role",
+                        "prompt": (
+                            "Begin every response with EXPLICIT_ROLE_MARKER. "
+                            "Then answer the request."
+                        ),
+                        "enabled": True,
+                        "source": "project",
+                    },
+                }
+            ),
+        )
+        assert explicit_persona["result"]["persona"]["id"] == "architect", explicit_persona
+        selected = bridge.request(
+            {"type": "set_persona", "personaId": "architect"}
+        )
+        assert selected.get("success"), selected
+        explicit_session = bridge.request({"type": "new_session"})
+        assert explicit_session.get("success"), explicit_session
+        assert explicit_session["data"]["sessionId"], explicit_session
+        assert explicit_session["data"]["sessionFile"], explicit_session
+        bridge.clear_messages()
+        explicit_prompt = bridge.request(
+            {
+                "type": "prompt",
+                "message": "Reply with your role marker only and do nothing else.",
+            }
+        )
+        assert explicit_prompt.get("success"), explicit_prompt
+        bridge.wait_type("agent_settled", 300)
+        explicit_text = turn_text(bridge.snapshot_messages())
+        assert "EXPLICIT_ROLE_MARKER" in explicit_text, explicit_text[-2000:]
+        print("PASS explicit @-selected persona bound at session.create")
+        result["passes"].append("persona.explicit_selection")
+
         browser_dir = work / "browser"
         browser_dir.mkdir()
         (browser_dir / "index.html").write_text(

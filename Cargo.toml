@@ -17,6 +17,7 @@ members = [
     "crates/hiq-memory-mcp",
     "crates/hiq-tools-mcp",
     "crates/hiq-gateway",
+    "crates/hiq-relay",
     "crates/orbit-dim-bridge",
     "crates/hiq-external-runner",
 ]

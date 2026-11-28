@@ -1032,6 +1032,20 @@ pub struct OrbitApp {
     /// again while rendering, so the same query is scored several times per
     /// keystroke.
     mention_query_memo: Option<(u64, String, Vec<String>)>,
+    /// Personas the `@` menu can bind to the next Dima session. Loaded through
+    /// the bridge one workspace at a time; project roles differ per folder.
+    persona_choices: Vec<mentions::PersonaChoice>,
+    /// The workspace `persona_choices` were read for. `Some` also means the
+    /// probe finished, even when the result was empty.
+    persona_choices_workspace: Option<PathBuf>,
+    persona_choices_loading: bool,
+    /// The role picked from `@` but not yet bound to a session.
+    selected_persona: Option<mentions::PersonaChoice>,
+    /// The selection arrived while an existing session was open. The next send
+    /// must start a new task before it can use the role.
+    persona_needs_new_task: bool,
+    /// `set_persona` still has to reach the bridge before the next prompt.
+    persona_sync_needed: bool,
     /// Images queued to ride along with the next prompt (pasted or picked).
     attachments: Vec<Attachment>,
     /// Non-image files queued for the next prompt. They travel to pi as
@@ -1358,8 +1372,9 @@ pub struct OrbitApp {
     models_refreshing: bool,
     /// Skills discovered for the current workspace (project + user scope).
     skills: Vec<Skill>,
-    /// Settings → Capabilities: personas, memory, mobile, computer use and
-    /// external agents, all through the Dima bridge.
+    /// Settings → capabilities: one page each for personas, memory, mobile,
+    /// computer use, browser control and external agents. The pages share
+    /// this snapshot and all mutations go through the Dima bridge.
     capabilities: capabilities_ui::CapabilitiesUi,
     /// Installed Dima plugins (third-party candidates only).
     plugins: Vec<PluginPackage>,
@@ -1662,6 +1677,7 @@ struct ComposerDraft {
     attachments: Vec<Attachment>,
     files: Vec<AttachedFile>,
     pasted_texts: Vec<PastedText>,
+    persona: Option<mentions::PersonaChoice>,
 }
 
 impl ComposerDraft {
@@ -1670,6 +1686,7 @@ impl ComposerDraft {
             && self.attachments.is_empty()
             && self.files.is_empty()
             && self.pasted_texts.is_empty()
+            && self.persona.is_none()
     }
 }
 
@@ -2770,6 +2787,12 @@ impl OrbitApp {
             mention_index_due: None,
             mention_rebuild_scheduled: false,
             mention_query_memo: None,
+            persona_choices: Vec::new(),
+            persona_choices_workspace: None,
+            persona_choices_loading: false,
+            selected_persona: None,
+            persona_needs_new_task: false,
+            persona_sync_needed: false,
             attachments: Vec::new(),
             files: Vec::new(),
             pasted_texts: Vec::new(),
@@ -3335,6 +3358,10 @@ impl OrbitApp {
         self.worktree_repo_root = None;
         self.worktree_fetch = self.worktree_fetch.wrapping_add(1);
         self.current_workspace = Some(cwd.clone());
+        // Project personas are part of the folder. The next `@` re-reads them
+        // instead of offering the previous workspace's roles.
+        self.persona_choices.clear();
+        self.persona_choices_workspace = None;
         if self.settings_open && self.settings_section == SettingsSection::GitAccounts {
             self.refresh_git_accounts_for_workspace(cx);
         }
@@ -4347,7 +4374,12 @@ pub(crate) enum SettingsSection {
     Subagents,
     Permissions,
     Plugins,
-    Capabilities,
+    Roles,
+    Memory,
+    Mobile,
+    ComputerUse,
+    Browser,
+    ExternalAgents,
     Mcp,
     RemoteHosts,
     About,
@@ -4859,6 +4891,8 @@ mod new_task_reconnect_tests;
 mod perf_sampler_tests;
 #[cfg(test)]
 mod permissions_ui_tests;
+#[cfg(test)]
+mod persona_tests;
 #[cfg(test)]
 mod popup_layout_tests;
 #[cfg(test)]

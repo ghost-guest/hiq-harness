@@ -228,9 +228,34 @@ const SETTINGS_SECTIONS: &[(SettingsSection, &str, &str)] = &[
         "settings.plugins",
     ),
     (
-        SettingsSection::Capabilities,
+        SettingsSection::Roles,
         "icons/spark.svg",
-        "settings.capabilities",
+        "capabilities.roles",
+    ),
+    (
+        SettingsSection::Memory,
+        "icons/archive.svg",
+        "capabilities.memory",
+    ),
+    (
+        SettingsSection::Mobile,
+        "icons/chat.svg",
+        "capabilities.mobile",
+    ),
+    (
+        SettingsSection::ComputerUse,
+        "icons/monitor.svg",
+        "capabilities.computer",
+    ),
+    (
+        SettingsSection::Browser,
+        "icons/tools/web.svg",
+        "capabilities.browser",
+    ),
+    (
+        SettingsSection::ExternalAgents,
+        "icons/git-fork.svg",
+        "capabilities.external",
     ),
     (SettingsSection::Mcp, "icons/tools/mcp.svg", "settings.mcp"),
     (
@@ -524,9 +549,34 @@ const SETTINGS_SEARCH_INDEX: &[(SettingsSection, &str, &str)] = &[
         "plugins packages extensions install npm git",
     ),
     (
-        SettingsSection::Capabilities,
-        "settings.capabilities",
-        "capabilities roles personas memory mobile phone computer use browser external agents codex claude pi",
+        SettingsSection::Roles,
+        "capabilities.roles",
+        "roles personas persona default tools model prompt 角色",
+    ),
+    (
+        SettingsSection::Memory,
+        "capabilities.memory",
+        "memory long term core index archive global role project 记忆",
+    ),
+    (
+        SettingsSection::Mobile,
+        "capabilities.mobile",
+        "mobile phone gateway pairing device pwa 手机 配对",
+    ),
+    (
+        SettingsSection::ComputerUse,
+        "capabilities.computer",
+        "computer use desktop accessibility agent-desktop permissions 桌面",
+    ),
+    (
+        SettingsSection::Browser,
+        "capabilities.browser",
+        "browser chrome chromium cdp chromiumoxide 浏览器",
+    ),
+    (
+        SettingsSection::ExternalAgents,
+        "capabilities.external",
+        "external agents codex claude code pi opencode collaboration 外部 agent 协同",
     ),
     (
         SettingsSection::Mcp,
@@ -1162,9 +1212,24 @@ impl OrbitApp {
             SettingsSection::Plugins => {
                 (tr!("settings.plugins"), tr!("settings.plugins_description"))
             }
-            SettingsSection::Capabilities => (
-                tr!("settings.capabilities"),
-                tr!("settings.capabilities_description"),
+            SettingsSection::Roles => (tr!("capabilities.roles"), tr!("capabilities.roles_desc")),
+            SettingsSection::Memory => {
+                (tr!("capabilities.memory"), tr!("capabilities.memory_desc"))
+            }
+            SettingsSection::Mobile => {
+                (tr!("capabilities.mobile"), tr!("capabilities.mobile_desc"))
+            }
+            SettingsSection::ComputerUse => (
+                tr!("capabilities.computer"),
+                tr!("capabilities.computer_desc"),
+            ),
+            SettingsSection::Browser => (
+                tr!("capabilities.browser"),
+                tr!("capabilities.browser_desc"),
+            ),
+            SettingsSection::ExternalAgents => (
+                tr!("capabilities.external"),
+                tr!("capabilities.external_desc"),
             ),
             SettingsSection::Mcp => (tr!("settings.mcp"), tr!("settings.mcp_description")),
             SettingsSection::RemoteHosts => (
@@ -1385,7 +1450,12 @@ impl OrbitApp {
             SettingsSection::Subagents => Vec::new(),
             SettingsSection::Permissions => self.permissions_rows(theme, this.clone(), cx),
             SettingsSection::Plugins => self.plugin_rows(theme, this.clone(), cx),
-            SettingsSection::Capabilities => self.capabilities_rows(theme, this.clone(), cx),
+            SettingsSection::Roles => self.roles_rows(theme, this.clone()),
+            SettingsSection::Memory => self.memory_rows(theme, this.clone()),
+            SettingsSection::Mobile => self.mobile_rows(theme, this.clone()),
+            SettingsSection::ComputerUse => self.computer_use_rows(theme, this.clone()),
+            SettingsSection::Browser => self.browser_rows(theme),
+            SettingsSection::ExternalAgents => self.external_agent_rows(theme, this.clone()),
             // The MCP page's rows are owned by `mcp_ui`; it needs the cursor
             // and filter state that lives beside the manager.
             SettingsSection::Mcp => self.mcp_rows(theme, this.clone(), cx),
@@ -8794,7 +8864,12 @@ impl OrbitApp {
             SettingsSection::Subagents => self.refresh_subagents(cx),
             SettingsSection::Permissions => self.refresh_permissions(cx),
             SettingsSection::Plugins => self.refresh_plugins(cx),
-            SettingsSection::Capabilities => self.refresh_capabilities(cx),
+            SettingsSection::Roles
+            | SettingsSection::Memory
+            | SettingsSection::Mobile
+            | SettingsSection::ComputerUse
+            | SettingsSection::Browser
+            | SettingsSection::ExternalAgents => self.refresh_capabilities(cx),
             SettingsSection::Mcp => self.mcp_section_opened(cx),
             SettingsSection::RemoteHosts => self.remote_hosts_section_opened(cx),
             _ => {}
@@ -10337,7 +10412,7 @@ mod about_banner_tests {
 
 #[cfg(test)]
 mod settings_search_tests {
-    use super::{settings_search_hits, SettingsSection};
+    use super::{settings_search_hits, SettingsSection, SETTINGS_SECTIONS};
 
     #[test]
     fn empty_query_matches_nothing() {
@@ -10369,6 +10444,46 @@ mod settings_search_tests {
     #[test]
     fn no_match_is_empty() {
         assert!(settings_search_hits("zzzzzz").is_empty());
+    }
+
+    #[test]
+    fn every_hiq_capability_has_its_own_navigation_entry() {
+        for section in [
+            SettingsSection::Roles,
+            SettingsSection::Memory,
+            SettingsSection::Mobile,
+            SettingsSection::ComputerUse,
+            SettingsSection::Browser,
+            SettingsSection::ExternalAgents,
+        ] {
+            assert_eq!(
+                SETTINGS_SECTIONS
+                    .iter()
+                    .filter(|(candidate, _, _)| *candidate == section)
+                    .count(),
+                1,
+                "{section:?} should have exactly one settings entry"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_search_terms_reach_their_own_pages() {
+        for (query, section) in [
+            ("persona", SettingsSection::Roles),
+            ("archive", SettingsSection::Memory),
+            ("pairing", SettingsSection::Mobile),
+            ("accessibility", SettingsSection::ComputerUse),
+            ("chromiumoxide", SettingsSection::Browser),
+            ("collaboration", SettingsSection::ExternalAgents),
+        ] {
+            assert!(
+                settings_search_hits(query)
+                    .iter()
+                    .any(|(candidate, _, _)| *candidate == section),
+                "{query:?} should reach {section:?}"
+            );
+        }
     }
 }
 

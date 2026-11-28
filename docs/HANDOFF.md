@@ -89,6 +89,29 @@ Magpie，2026-11-28 12:35）：
 ≥99.5%，上下文需要约 **25.6K token 以上**（`128 / 0.005`）。这不是代理没
 生效，是块对齐。`docs/CACHE-HIT-RATE-LAW.md` 已补这一条。
 
+### 2.1 输出预算：8192 导致“推理吃满、正文为空”
+
+2026-11-28 16:22:35 的真实失败（Magpie `usage.jsonl`，session
+`hiq-b3a1e434…`）：`in=13`、`cache_read=63104`、`out=8192`、
+`reasoning=8192`、`ms=56163`、`status=502`。OpenCode Go 返回
+“an empty reply … cut at its length, the whole output spent on reasoning”。
+缓存命中率 99.98%，所以这不是前缀缓存问题。
+
+对照 Codex：`openai/codex` 的 `codex-rs/codex-api/src/common.rs:408`
+`ResponsesApiRequest` 没有 `max_output_tokens` 字段，Codex 不设输出上限，
+由 provider 按模型预算决定。HIQ 的 `resources/dima-models.json` 当时声明
+`maxOutputTokens: 16384`，却在 `config.maxTokens` 写死 `8192`，Dima 把它
+原样发成 Chat Completions 的 `max_tokens`（见上一节的真实 wire）。
+
+HIQ 不采用固定超大输出预算，也不在 harness 自己的请求构造里注入
+`max_output_tokens`。`resources/dima-models.json` 保留 Dima 的模型声明
+`maxOutputTokens: 16384` 与 `config.maxTokens: 8192`，实际输出上限由 Dima /
+provider 依据模型与当前输入预算决定。桌面主路径不手写 `max_output_tokens`；
+如果第三方 provider 产生这个扩展字段，它不属于 HIQ 的请求契约，不能拿它当
+缓存或输出预算的实现手段。
+
+`max_tokens` 不参与前缀字节，proxy 预热仍只改这一字段为 1，因此缓存键不变。
+
 ### 3. 11 轮真实会话复核
 
 12:44–12:46 用安装版的同一条桌面后端链路

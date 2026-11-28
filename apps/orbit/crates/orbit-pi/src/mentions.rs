@@ -284,6 +284,25 @@ pub enum AcEntry {
     },
     /// A workspace file — commit inserts `@path ` (pi expands @-mentions).
     File { path: String },
+    /// A runtime persona — commit selects it for the next session instead of
+    /// inserting text. Dima fixes its system prompt and tool mount at
+    /// `session.create` (`dim-agent-runtime/src/config.rs:39`), and
+    /// `session.prompt.refresh` does not reload `dim/session`
+    /// (`dim-agent-capabilities/src/prompt_sources.rs:120`). A role therefore
+    /// cannot be swapped into a live session.
+    Persona {
+        id: String,
+        name: String,
+        description: String,
+    },
+}
+
+/// One role available to the composer's `@` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonaChoice {
+    pub id: String,
+    pub name: String,
+    pub description: String,
 }
 
 /// Filter the catalog by `query` (case-insensitive substring; prefix
@@ -353,6 +372,34 @@ pub fn filter_entries(query: &str, commands: &[SlashCommand], limit: usize) -> V
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.truncate(limit);
+    scored.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// Rank selectable personas for `@`. Matches the display name, id and
+/// description, so both “小码酱” and `xiaomajiang` reach the same role.
+pub fn filter_personas(query: &str, personas: &[PersonaChoice], limit: usize) -> Vec<AcEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let q = query.to_lowercase();
+    let mut scored = Vec::new();
+    for (index, persona) in personas.iter().enumerate() {
+        let haystack =
+            format!("{} {} {}", persona.name, persona.id, persona.description).to_lowercase();
+        if let Some(score) = fuzzy_match(&q, &haystack) {
+            scored.push((
+                score,
+                index,
+                AcEntry::Persona {
+                    id: persona.id.clone(),
+                    name: persona.name.clone(),
+                    description: persona.description.clone(),
+                },
+            ));
+        }
+    }
+    scored.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
     scored.truncate(limit);
     scored.into_iter().map(|(_, _, entry)| entry).collect()
 }
@@ -942,5 +989,47 @@ mod tests {
         let (_, dark, light) = file_type_badge("x.html");
         assert_ne!(dark, 0);
         assert_ne!(light, 0);
+    }
+
+    #[test]
+    fn persona_filter_matches_name_id_and_description() {
+        let personas = vec![
+            PersonaChoice {
+                id: "xiaomajiang".into(),
+                name: "小码酱".into(),
+                description: "前端工程师，负责界面".into(),
+            },
+            PersonaChoice {
+                id: "reviewer".into(),
+                name: "Reviewer".into(),
+                description: "审查 Rust 代码".into(),
+            },
+        ];
+
+        let by_name = filter_personas("小码", &personas, 10);
+        assert_eq!(by_name.len(), 1);
+        assert!(matches!(
+            &by_name[0],
+            AcEntry::Persona { id, .. } if id == "xiaomajiang"
+        ));
+
+        let by_id = filter_personas("xmj", &personas, 10);
+        assert!(matches!(
+            &by_id[0],
+            AcEntry::Persona { id, .. } if id == "xiaomajiang"
+        ));
+
+        let by_description = filter_personas("rust", &personas, 10);
+        assert_eq!(by_description.len(), 1);
+        assert!(matches!(
+            &by_description[0],
+            AcEntry::Persona { id, .. } if id == "reviewer"
+        ));
+
+        // Empty query lists every role in store order; the cap is honoured.
+        assert_eq!(filter_personas("", &personas, 10).len(), 2);
+        assert_eq!(filter_personas("", &personas, 1).len(), 1);
+        assert!(filter_personas("zzzz", &personas, 10).is_empty());
+        assert!(filter_personas("", &personas, 0).is_empty());
     }
 }

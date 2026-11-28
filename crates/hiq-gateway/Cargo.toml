@@ -12,7 +12,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 futures = "0.3"
+harness-core = { path = "../core" }
 hiq-capabilities = { path = "../hiq-capabilities" }
 local-ip-address = "0.6"
 orbit-dim-bridge = { path = "../orbit-dim-bridge" }
@@ -23,4 +25,7 @@ serde_json.workspace = true
 sha2 = "0.10"
 subtle = "2"
 tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["connect", "rustls-tls-webpki-roots"] }
+tower = { version = "0.5", features = ["util"] }
+url = "2"
 uuid.workspace = true

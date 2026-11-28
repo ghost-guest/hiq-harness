@@ -116,6 +116,38 @@ impl OrbitApp {
             && self.provider_accounts.uses_defaults()
     }
 
+    /// Send the persona binding followed by `new_session`. Both ride the same
+    /// stdin writer, so the bridge sees them in order and creates the session
+    /// with the selected role; Dima freezes `SessionConfig.system_prompt` at
+    /// session creation (`dim-agent-runtime/src/config.rs:39`) and its refresh
+    /// path skips `dim/session`
+    /// (`dim-agent-capabilities/src/prompt_sources.rs:120`), so there is no
+    /// way to change the prompt later.
+    pub(super) fn send_new_session(&mut self) {
+        let persona_id = self
+            .selected_persona
+            .as_ref()
+            .map(|persona| persona.id.clone());
+        if !self.send(CommandBody::SetPersona { persona_id }, "set_persona") {
+            return;
+        }
+        self.persona_sync_needed = false;
+        self.send(CommandBody::NewSession, "new_session");
+    }
+
+    /// A role picked while an existing session was open cannot be applied to
+    /// that running Dima session. Start the new task before the prompt, moving
+    /// the composer's draft (text, files, images and role) with it.
+    pub(super) fn prepare_persona_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Enter on an otherwise empty composer must not navigate just because
+        // a role chip is present; `submit_as` will refuse the empty payload.
+        if !self.persona_needs_new_task || !self.send_has_payload(cx) {
+            return;
+        }
+        let cwd = self.workspace_dir();
+        self.begin_new_task_carrying_composer(cwd, window, cx);
+    }
+
     pub(super) fn submit(&mut self, text: String, cx: &mut Context<Self>) {
         self.submit_as(text, theme::get(cx).ui.composer_send_mode, cx);
     }
@@ -152,6 +184,7 @@ impl OrbitApp {
         if self.commit_autocomplete_if_open(CompletionIntent::Send, cx) {
             return;
         }
+        self.prepare_persona_send(window, cx);
         let text = self.input.read(cx).text();
         self.submit_as(text, mode, cx);
     }
@@ -269,6 +302,24 @@ impl OrbitApp {
         // attachments ride whatever we send.
         let attachments = std::mem::take(&mut self.attachments);
         let pasted_texts = std::mem::take(&mut self.pasted_texts);
+        // Dima binds the role when it creates the session. Send the selected
+        // persona immediately before the first prompt; the bridge recreates an
+        // empty default session with the new prompt/tools, and refuses to
+        // pretend-switch a session that already has messages.
+        if self.persona_sync_needed {
+            let persona_id = self
+                .selected_persona
+                .as_ref()
+                .map(|persona| persona.id.clone());
+            if !self.send(CommandBody::SetPersona { persona_id }, "set_persona") {
+                self.attachments = attachments;
+                self.files = files;
+                self.pasted_texts = pasted_texts;
+                cx.notify();
+                return;
+            }
+            self.persona_sync_needed = false;
+        }
         // While the agent is running, steer redirects the live turn and
         // follow-up waits for it to settle. pi emits the user message into the
         // transcript when it is actually delivered; until then the queue bar
@@ -285,6 +336,9 @@ impl OrbitApp {
         };
         // A sent task is now a session, even if pi has yet to report its file.
         self.composer_is_new_task = false;
+        if self.selected_persona.take().is_some() {
+            self.persona_needs_new_task = false;
+        }
         // Sent, so the prompt joins the ↑/↓ recall log.
         self.prompt_history.borrow_mut().record(&text);
         if running {
@@ -933,21 +987,22 @@ impl OrbitApp {
     pub(super) fn on_send_alternate_click(
         &mut self,
         _: &MouseUpEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.send_composer_alternate(cx);
+        self.send_composer_alternate(window, cx);
     }
 
     /// Send the composer's text in the lane the Enter preference does not
     /// pick (#131).
-    pub(super) fn send_composer_alternate(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn send_composer_alternate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.input.read(cx).is_composing() {
             return;
         }
         if self.commit_autocomplete_if_open(CompletionIntent::Send, cx) {
             return;
         }
+        self.prepare_persona_send(window, cx);
         let text = self.input.read(cx).text();
         let mode = theme::get(cx).ui.composer_send_mode.opposite();
         self.submit_as(text, mode, cx);
@@ -956,7 +1011,7 @@ impl OrbitApp {
     pub(super) fn on_send_click(
         &mut self,
         _: &MouseUpEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.input.read(cx).is_composing() {
@@ -965,6 +1020,7 @@ impl OrbitApp {
         if self.commit_autocomplete_if_open(CompletionIntent::Send, cx) {
             return;
         }
+        self.prepare_persona_send(window, cx);
         let text = self.input.read(cx).text();
         self.submit(text, cx);
     }
@@ -1402,7 +1458,7 @@ impl OrbitApp {
             self.close_surfaces_for_new_task(cx);
             self.swap_to_new_task_draft(cx);
             self.current_session_path = None;
-            self.send(CommandBody::NewSession, "new_session");
+            self.send_new_session();
             self.input.read(cx).focus(window);
             cx.notify();
             return;
@@ -1417,6 +1473,40 @@ impl OrbitApp {
     pub(super) fn begin_new_task(
         &mut self,
         cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_new_task_inner(cwd, None, window, cx);
+    }
+
+    /// Start the new task a role selection requires, carrying the composer's
+    /// current draft into it instead of parking that draft under the old
+    /// session. The role chip is part of the draft, so `send_new_session` sees
+    /// it when it binds the fresh Dima session.
+    pub(super) fn begin_new_task_carrying_composer(
+        &mut self,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rewind_transition_pending(cx) || self.account_switching {
+            return;
+        }
+        let carry = self.take_composer_draft(cx);
+        if let Some(path) = self.current_session_path.clone() {
+            if !self.composer_is_new_task {
+                // The text moved with the user, not into the session being
+                // left. Drop its stale parked copy.
+                self.drafts.remove(&path);
+            }
+        }
+        self.begin_new_task_inner(cwd, Some(carry), window, cx);
+    }
+
+    fn begin_new_task_inner(
+        &mut self,
+        cwd: PathBuf,
+        carry: Option<ComposerDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1437,7 +1527,9 @@ impl OrbitApp {
         // A live session is parked so a run in flight keeps going in the
         // background. A dead one holds nothing worth keeping: drop it (its
         // exit banner goes with it) instead of parking a corpse.
-        self.save_composer_draft(cx);
+        if carry.is_none() {
+            self.save_composer_draft(cx);
+        }
         if self.runtime_is_live() {
             self.park_active_session();
         } else {
@@ -1464,8 +1556,17 @@ impl OrbitApp {
         self.workflow_mode = WorkflowMode::default();
         self.add_workspace(cwd.clone(), cx);
         self.set_current_workspace(cwd.clone(), cx);
-        // The New Task page has no file — its draft lives in its own slot.
-        self.restore_composer_draft(None, cx);
+        // The New Task page has no file — its draft lives in its own slot. A
+        // role-triggered task replaces that slot with the draft the user was
+        // already writing, so no text or attachment is left behind.
+        match carry {
+            Some(draft) => {
+                self.new_task_draft = None;
+                self.composer_is_new_task = true;
+                self.install_composer_draft(draft, cx);
+            }
+            None => self.restore_composer_draft(None, cx),
+        }
 
         // A new task from ⌘N is local: remote tasks start from a host row in
         // the folder picker.
@@ -1475,7 +1576,7 @@ impl OrbitApp {
             Ok(client) => {
                 self.adopt_client(client);
                 self.mcp_stamp = self.mcp.fingerprint_for(Some(&cwd));
-                self.send(CommandBody::NewSession, "new_session");
+                self.send_new_session();
                 self.refresh_catalogs();
                 // Capability probes queue after the new-session request.
                 self.probe_auth();

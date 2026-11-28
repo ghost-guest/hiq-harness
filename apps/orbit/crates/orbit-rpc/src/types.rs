@@ -81,6 +81,13 @@ pub enum CommandBody {
     SetSessionName {
         name: String,
     },
+    /// Choose the HIQ persona the next Dima session binds. The bridge records
+    /// this until `session.create`; Dima fixes the system prompt and tool
+    /// mount at creation, so there is no in-place role switch.
+    SetPersona {
+        #[serde(rename = "personaId", skip_serializing_if = "Option::is_none")]
+        persona_id: Option<String>,
+    },
     /// Create a fresh session (new session id/file returned in the response).
     NewSession,
     /// Load a different session file.

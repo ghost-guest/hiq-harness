@@ -6,7 +6,7 @@
  * The cache key changes with the gateway release so an upgrade cannot leave a
  * phone running the previous client indefinitely.
  */
-const CACHE = "hiq-mobile-v1";
+const CACHE = "hiq-mobile-v2";
 const SHELL = [
   "/",
   "/app.css",
@@ -38,7 +38,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/admin/")) return;
-  if (url.pathname === "/ws") return;
+  if (url.pathname === "/ws" || url.pathname === "/mobile-ws") return;
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;

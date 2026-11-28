@@ -10,9 +10,11 @@
   "use strict";
 
   const TOKEN_KEY = "hiq.gateway.token";
+  const RELAY_KEY = "hiq.relay";
   const SESSION_KEY = "hiq.gateway.session";
   const state = {
     token: localStorage.getItem(TOKEN_KEY) || "",
+    relay: readRelay(),
     sessionId: localStorage.getItem(SESSION_KEY) || "",
     sessionTitle: "",
     sessions: [],
@@ -38,6 +40,21 @@
   const connectionDot = $("connection-dot");
   const sessionTitle = $("session-title");
   const sessionMeta = $("session-meta");
+
+  function readRelay() {
+    const raw = localStorage.getItem(RELAY_KEY);
+    if (!raw) return null;
+    try {
+      const relay = JSON.parse(raw);
+      if (!relay || typeof relay.credential !== "string" || !relay.credential) return null;
+      // A relay credential is scoped to the relay origin that issued it.
+      // Opening the LAN URL with a relay credential must not silently work.
+      if (relay.url !== location.origin) return null;
+      return relay;
+    } catch {
+      return null;
+    }
+  }
 
   function toast(message, ms = 3200) {
     const node = $("toast");
@@ -67,11 +84,18 @@
 
   function wsUrl() {
     const scheme = location.protocol === "https:" ? "wss:" : "ws:";
-    return `${scheme}//${location.host}/ws`;
+    return `${scheme}//${location.host}/${state.relay ? "mobile-ws" : "ws"}`;
+  }
+
+  function wsProtocols() {
+    if (state.relay) {
+      return [`hiq-relay.${state.relay.credential}`, "hiq-mobile"];
+    }
+    return [`hiq-token.${state.token}`, "hiq-mobile"];
   }
 
   function connect() {
-    if (!state.token) {
+    if (!state.token && !state.relay) {
       showSetup();
       return;
     }
@@ -81,10 +105,7 @@
       state.socket.close();
     }
     setConnected(false);
-    const socket = new WebSocket(wsUrl(), [
-      `hiq-token.${state.token}`,
-      "hiq-mobile",
-    ]);
+    const socket = new WebSocket(wsUrl(), wsProtocols());
     state.socket = socket;
 
     socket.addEventListener("open", () => {
@@ -540,7 +561,7 @@
     $("pair-secret").value = secret;
     $("device-name").value = navigator.platform || "Mobile browser";
     showSetup();
-  } else if (state.token) {
+  } else if (state.token || state.relay) {
     showChat();
     connect();
   } else {

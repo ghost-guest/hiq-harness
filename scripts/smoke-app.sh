@@ -41,6 +41,8 @@ python3 "$ROOT/scripts/hiq-capabilities-e2e.py" \
 if [ "${HIQ_E2E_GATEWAY:-0}" = "1" ]; then
   echo "==> mobile gateway E2E"
   python3 "$ROOT/scripts/hiq-gateway-e2e.py" --app "$APP"
+  echo "==> self-hosted relay E2E"
+  python3 "$ROOT/scripts/hiq-relay-e2e.py" --app "$APP"
 fi
 
 echo "PASS smoke-app: packaged HIQ.app runtime, plugins, capabilities and external agent"

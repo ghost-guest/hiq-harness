@@ -42,6 +42,7 @@ cargo test -q \
   -p hiq-capabilities \
   -p orbit-dim-bridge \
   -p hiq-gateway \
+  -p hiq-relay \
   -p hiq-external-runner \
   -p hiq-tools-mcp \
   -p hiq-memory-mcp
@@ -56,6 +57,10 @@ step "4/6 build release HIQ.app"
 PROFILE="$PROFILE" bash "$ROOT/scripts/bundle-macos.sh"
 [ -x "$BUILT/Contents/Resources/bin/dima-bridge" ] || {
   echo "FAIL 打包后缺少 dima-bridge"
+  exit 1
+}
+[ -x "$BUILT/Contents/Resources/bin/hiq-relay" ] || {
+  echo "FAIL 打包后缺少 hiq-relay"
   exit 1
 }
 

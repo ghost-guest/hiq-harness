@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 pub struct SessionHeader {
     pub id: String,
     pub cwd: PathBuf,
+    pub persona_id: Option<String>,
 }
 
 pub fn sessions_dir() -> PathBuf {
@@ -33,17 +34,20 @@ pub fn sessions_dir() -> PathBuf {
     agent_dir.join("sessions")
 }
 
-pub fn create_session_file(cwd: &Path, id: &str) -> Result<PathBuf> {
+pub fn create_session_file(cwd: &Path, id: &str, persona_id: Option<&str>) -> Result<PathBuf> {
     let dir = sessions_dir().join(workspace_slug(cwd));
     fs::create_dir_all(&dir)
         .with_context(|| format!("create Orbit session directory {}", dir.display()))?;
     let path = dir.join(format!("{}_{}.jsonl", now_millis(), id));
-    let header = json!({
+    let mut header = json!({
         "type": "session",
         "id": id,
         "cwd": cwd.to_string_lossy(),
         "timestamp": now_millis(),
     });
+    if let Some(persona_id) = persona_id {
+        header["personaId"] = Value::String(persona_id.to_string());
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -105,6 +109,10 @@ pub fn read_session(path: &Path) -> Result<SessionHeader> {
     Ok(SessionHeader {
         id,
         cwd: PathBuf::from(cwd),
+        persona_id: header
+            .get("personaId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -143,12 +151,22 @@ pub fn last_session_name(path: &Path) -> Result<Option<String>> {
     Ok(name)
 }
 
-pub fn rewrite_header_id(path: &Path, id: &str) -> Result<()> {
+pub fn rewrite_header(path: &Path, id: &str, persona_id: Option<&str>) -> Result<()> {
     let contents = fs::read_to_string(path)?;
     let mut lines = contents.lines();
     let first = lines.next().ok_or_else(|| anyhow!("empty session file"))?;
     let mut header: Value = serde_json::from_str(first)?;
     header["id"] = Value::String(id.to_string());
+    match persona_id {
+        Some(persona_id) => {
+            header["personaId"] = Value::String(persona_id.to_string());
+        }
+        None => {
+            header
+                .as_object_mut()
+                .map(|object| object.remove("personaId"));
+        }
+    }
     let rest: Vec<&str> = lines.collect();
     let mut next = format!("{header}\n");
     if !rest.is_empty() {
@@ -169,4 +187,57 @@ pub fn now_millis() -> u64 {
 fn workspace_slug(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
     format!("--{}--", raw.trim_matches('/').replace('/', "-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "orbit-session-{tag}-{}-{}.jsonl",
+            std::process::id(),
+            now_millis()
+        ))
+    }
+
+    #[test]
+    fn persona_is_read_from_the_session_header_and_can_be_cleared() {
+        let path = scratch_path("persona");
+        fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "session",
+                    "id": "session-1",
+                    "cwd": "/tmp/project",
+                    "personaId": "xiaomajiang"
+                })
+            ),
+        )
+        .expect("write session header");
+
+        let header = read_session(&path).expect("read session");
+        assert_eq!(header.id, "session-1");
+        assert_eq!(header.cwd, PathBuf::from("/tmp/project"));
+        assert_eq!(header.persona_id.as_deref(), Some("xiaomajiang"));
+
+        // `rewrite_header` keeps the transcript after the first line and
+        // removes the persona key when the new task has no role.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| writeln!(file, "{{\"type\":\"message\"}}"))
+            .expect("append message");
+        rewrite_header(&path, "session-2", None).expect("rewrite header");
+        let header = read_session(&path).expect("read rewritten session");
+        assert_eq!(header.id, "session-2");
+        assert!(header.persona_id.is_none());
+        assert_eq!(read_messages(&path).expect("messages").len(), 0);
+
+        let contents = fs::read_to_string(&path).expect("read file");
+        assert!(contents.lines().count() >= 2, "the transcript must remain");
+        let _ = fs::remove_file(path);
+    }
 }

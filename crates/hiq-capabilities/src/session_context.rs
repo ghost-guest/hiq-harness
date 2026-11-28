@@ -32,7 +32,19 @@ pub struct SessionContext {
 /// Resolve `HIQ_PERSONA_ID` (when set by a launcher) or the persisted default
 /// role, then join its prompt with the global/role/project memory index.
 pub fn load(cwd: &Path) -> Result<SessionContext, SessionContextError> {
-    let selected = env::var("HIQ_PERSONA_ID").ok();
+    load_with_persona(cwd, None)
+}
+
+/// Same as [`load`], but `persona_id` wins over `HIQ_PERSONA_ID`. `None` keeps
+/// the launcher/default resolution so an `@` role is an explicit override
+/// rather than a second, divergent default.
+pub fn load_with_persona(
+    cwd: &Path,
+    persona_id: Option<&str>,
+) -> Result<SessionContext, SessionContextError> {
+    let selected = persona_id
+        .map(str::to_string)
+        .or_else(|| env::var("HIQ_PERSONA_ID").ok());
     let persona = PersonaStore::from_env()
         .active(selected.as_deref(), Some(cwd))?
         .map(|persona| persona.runtime());

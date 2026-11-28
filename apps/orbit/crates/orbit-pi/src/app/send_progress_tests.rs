@@ -129,7 +129,8 @@ fn a_rejected_prompt_clears_the_run_state(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn the_alternate_send_takes_the_other_lane(cx: &mut gpui::TestAppContext) {
     let (app, _fake) = app_with_silent_pi(cx);
-    cx.update(|cx| {
+    let cx = cx.add_empty_window();
+    cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             assert_eq!(
                 theme::get(cx).ui.composer_send_mode,
@@ -140,7 +141,7 @@ fn the_alternate_send_takes_the_other_lane(cx: &mut gpui::TestAppContext) {
             app.input.update(cx, |input, cx| {
                 input.set_text("look at the tests first", cx)
             });
-            app.send_composer_alternate(cx);
+            app.send_composer_alternate(window, cx);
             assert_eq!(app.queue.steering, ["look at the tests first"]);
             assert!(app.queue.follow_up.is_empty(), "not queued behind the run");
             assert!(

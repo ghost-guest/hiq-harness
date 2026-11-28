@@ -88,12 +88,28 @@ impl OrbitApp {
         }
     }
 
-    /// `@` file rows, ranked from the workspace index.
+    /// `@` menu rows: personas first, then files. A persona is a session
+    /// binding, not text, so it never inserts an `@name` token.
     pub(super) fn at_entries(&mut self, query: &str, cx: &mut Context<Self>) -> Vec<AcEntry> {
-        self.at_paths(query, cx)
-            .into_iter()
-            .map(|path| AcEntry::File { path })
-            .collect()
+        #[cfg(not(test))]
+        self.ensure_persona_choices(cx);
+
+        let mut entries = if self.remote.is_none() {
+            mentions::filter_personas(query, &self.persona_choices, AUTOCOMPLETE_LIMIT)
+        } else {
+            Vec::new()
+        };
+        let remaining = AUTOCOMPLETE_LIMIT.saturating_sub(entries.len());
+        if remaining == 0 {
+            return entries;
+        }
+        entries.extend(
+            self.at_paths(query, cx)
+                .into_iter()
+                .take(remaining)
+                .map(|path| AcEntry::File { path }),
+        );
+        entries
     }
 
     /// The `@` hits for `query`, memoised per index generation.
@@ -228,15 +244,7 @@ impl OrbitApp {
     /// drops the draft instead of parking a blank one. Call before leaving a
     /// session for another.
     pub(super) fn save_composer_draft(&mut self, cx: &mut Context<Self>) {
-        self.drain_pasted_files(cx);
-        self.drain_pasted_images(cx);
-        self.drain_pasted_texts(cx);
-        let draft = ComposerDraft {
-            text: self.input.read(cx).text(),
-            attachments: std::mem::take(&mut self.attachments),
-            files: std::mem::take(&mut self.files),
-            pasted_texts: std::mem::take(&mut self.pasted_texts),
-        };
+        let draft = self.take_composer_draft(cx);
         let draft = (!draft.is_empty()).then_some(draft);
         match self
             .current_session_path
@@ -255,6 +263,22 @@ impl OrbitApp {
         }
     }
 
+    /// Take the composer's unsent state out of the widgets. The caller decides
+    /// which draft slot it belongs to; taking it here keeps the drain rules
+    /// (pastes and clipboard files) in one place.
+    pub(super) fn take_composer_draft(&mut self, cx: &mut Context<Self>) -> ComposerDraft {
+        self.drain_pasted_files(cx);
+        self.drain_pasted_images(cx);
+        self.drain_pasted_texts(cx);
+        ComposerDraft {
+            text: self.input.read(cx).text(),
+            attachments: std::mem::take(&mut self.attachments),
+            files: std::mem::take(&mut self.files),
+            pasted_texts: std::mem::take(&mut self.pasted_texts),
+            persona: self.selected_persona.take(),
+        }
+    }
+
     /// Restore the draft parked for `path` (or the New Task slot), clearing
     /// the composer when there is none. Call after a session (or a fresh
     /// task) becomes active.
@@ -266,20 +290,38 @@ impl OrbitApp {
         };
         match draft {
             Some(draft) => {
-                self.attachments = draft.attachments;
-                self.files = draft.files;
-                self.pasted_texts = draft.pasted_texts;
-                self.input
-                    .update(cx, |input, cx| input.set_text(draft.text, cx));
+                self.install_composer_draft(draft, cx);
             }
             None => {
                 self.attachments.clear();
                 self.files.clear();
                 self.pasted_texts.clear();
+                self.selected_persona = None;
+                self.persona_needs_new_task = false;
+                self.persona_sync_needed = false;
                 self.input.update(cx, |input, cx| input.clear(cx));
             }
         }
         cx.notify();
+    }
+
+    /// Put a draft back into the composer widgets. `composer_is_new_task` must
+    /// already describe the target; a role carried into an existing session
+    /// means the next send has to start a new task.
+    pub(super) fn install_composer_draft(&mut self, draft: ComposerDraft, cx: &mut Context<Self>) {
+        self.attachments = draft.attachments;
+        self.files = draft.files;
+        self.pasted_texts = draft.pasted_texts;
+        self.selected_persona = draft.persona;
+        self.persona_needs_new_task = self.selected_persona.is_some()
+            && self.current_session_path.is_some()
+            && !self.composer_is_new_task;
+        // A restored chip has not reached the bridge yet. Keep the binding
+        // request pending until the next send, otherwise a draft parked on New
+        // Task would come back with the chip visible but the role unbound.
+        self.persona_sync_needed = self.selected_persona.is_some();
+        self.input
+            .update(cx, |input, cx| input.set_text(draft.text, cx));
     }
 
     /// Hand the composer to the New Task page: park the active target's
@@ -370,6 +412,9 @@ impl OrbitApp {
         match entry {
             AcEntry::Command { name, .. } => format!("/{name} "),
             AcEntry::File { path } => format!("@{path} "),
+            // Personas are selected chips, not text. Returning an empty string
+            // also keeps the "already complete" guard from swallowing Send.
+            AcEntry::Persona { .. } => String::new(),
         }
     }
 
@@ -413,9 +458,41 @@ impl OrbitApp {
         let Some(trigger) = self.input.read(cx).active_trigger() else {
             return;
         };
+        if let AcEntry::Persona {
+            id,
+            name,
+            description,
+        } = entry
+        {
+            // Remove the `@query` token: the role lives in a chip, not in the
+            // prompt text. Dima binds it at session.create, so an existing
+            // session must yield to a new task on the next send.
+            self.input.update(cx, |input, cx| {
+                input.replace_range(trigger.start..trigger.end, "", cx)
+            });
+            self.selected_persona = Some(mentions::PersonaChoice {
+                id,
+                name: name.clone(),
+                description,
+            });
+            self.persona_needs_new_task =
+                self.current_session_path.is_some() && !self.composer_is_new_task;
+            self.persona_sync_needed = true;
+            self.autocomplete_dismissed = true;
+            self.last_ac_trigger = None;
+            self.autocomplete.borrow_mut().open = false;
+            if self.persona_needs_new_task {
+                self.toast_info(tr!("composer.persona_new_task", name = name));
+            } else {
+                self.toast_success(tr!("composer.persona_selected", name = name));
+            }
+            cx.notify();
+            return;
+        }
         let text = match &entry {
             AcEntry::Command { name, .. } => format!("/{name} "),
             AcEntry::File { path } => format!("@{path} "),
+            AcEntry::Persona { .. } => unreachable!("handled above"),
         };
         self.input.update(cx, |input, cx| {
             input.replace_range(trigger.start..trigger.end, &text, cx)
@@ -497,10 +574,17 @@ impl OrbitApp {
                     context_menu::ICON.px(&theme),
                     file_badge(path.as_str(), theme),
                 ),
+                AcEntry::Persona { .. } => icon(
+                    "icons/spark.svg",
+                    context_menu::ICON.px(&theme),
+                    theme.text_muted,
+                )
+                .into_any_element(),
             };
             let title = match &entry {
                 AcEntry::Command { name, .. } => format!("/{name}"),
                 AcEntry::File { path } => path.rsplit('/').next().unwrap_or(path).to_string(),
+                AcEntry::Persona { name, .. } => name.clone(),
             };
             let subtitle = match &entry {
                 AcEntry::Command { description, .. } => description.clone(),
@@ -509,12 +593,14 @@ impl OrbitApp {
                     Some((dir, _)) if !dir.is_empty() => format!("{dir}/"),
                     _ => String::new(),
                 },
+                AcEntry::Persona { description, .. } => description.clone(),
             };
             // Commands carry a scope badge on the right (skills, orbit,
             // custom, the project name…); files have no scope.
             let scope_badge: Option<String> = match &entry {
                 AcEntry::Command { scope, .. } => Some(scope.label()),
                 AcEntry::File { .. } => None,
+                AcEntry::Persona { .. } => Some(tr!("capabilities.roles")),
             };
             list = list.child(
                 picker_entry(
@@ -602,7 +688,7 @@ impl OrbitApp {
     /// and its own remove control says everything else.
     pub(super) fn attachments_row(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let total = self.attachment_slots_used();
-        if total == 0 {
+        if total == 0 && self.selected_persona.is_none() {
             return None;
         }
         let theme = *theme::get(cx);
@@ -656,6 +742,49 @@ impl OrbitApp {
             .flex()
             .flex_wrap()
             .gap(DynamicSpacing::Base06.px(&theme));
+
+        // A selected role leads the tray: it changes the whole session, not
+        // just one attachment. It reuses the same FileChip frame and gets its
+        // own remove control so clearing files never clears the role.
+        let persona = self.selected_persona.as_ref().map(|persona| {
+            let visual = div()
+                .size(theme.ui_px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(Radius::Small.px(&theme))
+                .bg(theme.overlay)
+                .child(icon(
+                    "icons/spark.svg",
+                    IconSize::Small.px(&theme),
+                    theme.text_secondary,
+                ))
+                .into_any_element();
+            let tip = if persona.description.trim().is_empty() {
+                format!("@{}", persona.id)
+            } else {
+                format!("@{} · {}", persona.id, persona.description)
+            };
+            Self::attachment_chip(
+                &theme,
+                ElementId::Name("selected-persona".into()),
+                "selected-persona".into(),
+                visual,
+                ChipContent {
+                    name: persona.name.clone(),
+                    meta: tr!("capabilities.roles"),
+                    tip: tip.into(),
+                },
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.selected_persona = None;
+                    this.persona_needs_new_task = false;
+                    this.persona_sync_needed = false;
+                    cx.notify();
+                }),
+                None,
+            )
+        });
 
         // Pasted text leads: it is content the user meant to send, and the
         // images and files sit beside it as attachments.
@@ -779,8 +908,13 @@ impl OrbitApp {
         });
 
         Some(
-            tray.child(row.children(pasted).children(images).children(files))
-                .into_any_element(),
+            tray.child(
+                row.children(persona)
+                    .children(pasted)
+                    .children(images)
+                    .children(files),
+            )
+            .into_any_element(),
         )
     }
 

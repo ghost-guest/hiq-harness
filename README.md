@@ -1,273 +1,144 @@
-# hiq-harness
+# HIQ
 
-自研 agent harness。Rust 核心 + Go 插件层。
-基于 69 个开源 harness 项目的源码调研（见 `IMPLEMENTATION.md`）。
+HIQ 是一个个人使用的桌面 Agent Harness：macOS 原生桌面层，Rust 内核，Go 插件。
 
-核心原则：**日志是事实，其余都是投影。**
+它把「能长期工作的 Agent」需要的几件事放在同一个进程边界里：
 
-> **接手先读 [`docs/HANDOFF.md`](docs/HANDOFF.md)** —— 方案全文、已验证的证据、
-> 四条事故规则、已知缺口与优先级都在那一份里。
+- 事件日志是事实，模型上下文只是可重建的投影
+- 多轮工具调用、守卫、压缩、记忆、持久化和编排
+- 通过 MCP 接入 Rust / Go 插件，不在 Harness 内引入第三种运行时
+- 手机作为同一会话的远程客户端；局域网直连，或通过自建中继公网访问
 
-## 状态：七层库已实现；orbit 桌面接入中
-
-> 七层机制在库和 CLI 路径有测试证据；桌面主路径的接入进度与验收以
-> [`docs/ROADMAP.md`](docs/ROADMAP.md) 为准，不要把下表当成"app 里已全部生效"。
-
-| 层 | 内容 | 测试 |
-|---|---|---|
-| L0 事件日志 | append-only + seq、组提交、投影、uncertain 阻塞 | 6 |
-| L1 主循环 | 不设硬上限、末轮禁工具留定义、真实工具调用 | — |
-| L2 守卫 | 失败熔断、三级阶梯、只读螺旋 | 13 |
-| L3 上下文 | 预算校准、三段式降级、摘要校验、**缓存优化** | 47 |
-| L4 记忆 | 准入、封口、配额棘轮、睡眠整合、RRF 检索 | 18 |
-| L5 持久化 | 收据、检查点、租约围栏、拒绝交出失效状态 | 15 |
-| L6 编排 | SOP 五节点 DAG、人工网关、前置能力 | 21 |
-| L7 扩展 | 策略链、作用域覆盖规则、系统提示只追加 | 24 |
-| Go 插件 | JSON-RPC over stdio | — |
-
-**433 个测试全部通过。**
-
-## 桌面（orbit 主线）
-
-UI 主线是 `apps/orbit`（GPUI，以 orbit 为根基二开）；`crates/desktop`
-已冻结，不再作为产品入口。计划与验收见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
-
-```bash
-# 构建 hiq.app（release；PROFILE=debug 可跳过 release 编译）
-bash scripts/bundle-macos.sh
-
-# 起 hiq-proxy + 引擎 + harnessd，并以 .app 方式启动
-PACKAGED=1 bash scripts/run-hiq.sh
-
-# 直接跑二进制（调试 UI 时更快）
-bash scripts/run-hiq.sh
-```
-
-`PACKAGED=1` 用 macOS 的 `open --env` 把内核环境变量注入 .app；
-app 退出后脚本会清理代理和引擎。产物在 `dist/hiq.app`；界面日志在
-`$HIQ_STATE/app.log`（默认 `~/.hiq/app.log`），闪退先看这里。
-
-## 手机连接
-
-同一套内核，桌面和手机都是客户端（参考 Cindy 的 host 架构）。
-
-```bash
-HARNESS_WORKDIR=/path/to/project ./target/release/harness --dir .harness serve --port 7788
-# 手机（同局域网）
-./target/release/harness serve --bind 0.0.0.0 --port 7788
-```
-
-架构与协议见 [`docs/MULTI-DEVICE.md`](docs/MULTI-DEVICE.md)。
-
-## 流式输出
-
-后端提供 SSE 端点 `POST /run/stream`，标准 W3C Server-Sent Events：
-
-```
-event: start
-event: step       ← 每步即时推送
-event: tool
-event: tool_done
-event: text
-event: done
-```
-
-## 已接入真实流程的部分
-
-不只是库，`run` / `sop` / `plugin` 命令都真的用上了：
-
-| 层 | 在 run 流程里做什么 |
-|---|---|
-| L0 日志 | 每次工具调用与结果都落盘，可 replay |
-| L2 守卫 | 只读螺旋、失败熔断、三级阶梯实时生效 |
-| L3 上下文 | token 校准、三段式降级、缓存 miss 归因 |
-| **L4 记忆** | 开场按任务召回并注入，完成后写回（跨会话可召回） |
-| **L5 持久化** | 收据先落盘再执行；uncertain 阻塞；每轮存检查点 |
-| **L6 编排** | `harness sop` 跑真实 DAG，Script 节点不调模型 |
-| **L7 扩展** | `harness plugin call` 通过 JSON-RPC 调用 Go 子进程 |
+详细设计、事故复盘和验收口径见 [`docs/HANDOFF.md`](docs/HANDOFF.md)，源码调研结论见
+[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。
 
 ## 快速开始
 
+在 macOS 上构建、跑测试、打包、执行 packaged E2E，然后原子替换并重启安装版：
+
 ```bash
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-cargo build --release
-cargo test
+bash scripts/self-update.sh
 ```
 
-## Agent 标识（Magpie / provider 侧）
-
-Magpie 用量面板里的 `Mozilla` **不是 curl，也不是浏览器**，而是 codewhale
-引擎在 `engine/src/client.rs` 里硬编码的 `User-Agent`：
-
-```
-Mozilla/5.0 (compatible; codewhale/<version>; +https://github.com/codewhale-hq/CodeWhale)
-```
-
-`scripts/run-hiq.sh` 会启动一个本地 `hiq-proxy`（`axum + reqwest`，流式透传
-SSE），把 provider 请求的 `User-Agent` 统一改写为 `hiq/<version>`，再用
-`CODEWHALE_BASE_URL` 把引擎指向这个代理。用面板确认：
+安装位置是 `~/Applications/HIQ.app`。只想从源码启动调试版：
 
 ```bash
 bash scripts/run-hiq.sh
-
-# 另开终端：agent / agentName 应为 hiq
-curl -s 'http://127.0.0.1:3425/v1/magpie/usage/requests?limit=1'
 ```
 
-CLI 直连走 aimux 的 per-call header，也使用同一个 `hiq/<version>` 标识。
-代理健康检查：`GET http://127.0.0.1:<proxy-port>/__hiq/health`，返回里的
-`requests` 是已代理请求数；`proxy.log` 每个请求一行。
-
-### D4 的唯一例外：按会话注入 `x-session-affinity`
-
-项目仍然不在 Cargo 层链接引擎，也不 vendored 引擎；但为了修复缓存命中率，
-接受了一个**最小引擎补丁**：在 `start_turn` 等处按 Runtime thread id 注入
-`x-session-affinity`。原因是不改引擎就无法区分「首条 prompt 相同」的两个
-线程，这是协议层信息缺失；做法照搬 OpenCode 的
-`x-session-affinity: <sessionID>`，不是自发明。
-
-补丁、来源、应用与验证方式见 `docs/ENGINE-PATCH.md`。除这 3 处注入外，
-仍遵守 D4。
-
-排障：如果 Magpie 又显示 `Mozilla`，先看 `proxy.log` 有没有本次请求。
-没有就说明引擎根本没走代理——最常见的原因是同一个 `CODEWHALE_HOME`
-还有旧引擎活着，macOS 的 `SO_REUSEPORT` 会让新旧进程共享端口，请求被
-随机分给旧进程。`run-hiq.sh` 现在会先清理该 home 的 runtime owner，
-并在启动后校验端口监听者必须是新引擎 PID，不满足就直接报错退出。
-
-## 真实运行
+常用验证：
 
 ```bash
-# 测连通性
-./target/release/harness ping
-
-# 跑任务（默认 Magpie 渠道）
-./target/release/harness run "修复 bug 并验证" --workdir /path/to/project
-
-# 指定推理档位
-./target/release/harness run "任务" --effort medium
-./target/release/harness run "任务" --effort xhigh
-
-# 更早降级工具结果（压小缓存 miss）
-./target/release/harness run "任务" --clip-aggressive
-
-# SOP 编排
-./target/release/harness sop build-test --workdir /path
-./target/release/harness sop fix-bug --workdir /path
-
-# 记忆
-./target/release/harness mem stats
-./target/release/harness mem add "项目用 rust + go" --kind decision
-./target/release/harness mem search "数据库"
-./target/release/harness mem forget "某条记忆"
-
-# 持久化
-./target/release/harness pending          # 查看未决副作用
-./target/release/harness resolve <id> --verdict rerun|abandon
-./target/release/harness resume           # 查看检查点
-
-# 插件
-./target/release/harness plugin list plugins
-./target/release/harness plugin call plugins echo "hello"
-
-# 诊断缓存
-HARNESS_TRACE_CACHE=1 ./target/release/harness run "任务"
+cargo test
+cargo run -p harness-cli -- selftest
+cd plugins && go vet ./... && go build ./...
 ```
 
-## 推理档位
+## 桌面能力
 
-**支持 7 档**：`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`。
+桌面层负责会话、任务、工作区、实时流、审批、用量和设置；真正的 Agent 循环仍在
+Rust 内核与 Dima App Server 之间。当前已接入：
 
-Magpie 上 `auto/deepseek-v4.1-flash` 只支持 `low` / `high` / `max`，
-其余档位会**映射到最近的受支持档位**，且映射结果始终打印：
+- **会话与工具**：新建/切换/恢复会话，流式文本、工具卡、审批和取消
+- **记忆**：全局 / 角色 / 项目三层，只把标题索引注入提示词，正文按需读取
+- **角色**：在设置中创建，也可以在输入框用 `@角色` 选择；角色绑定新会话
+- **插件**：官方插件只接受 Rust 或 Go 二进制，通过 JSON-RPC over stdio / MCP 接入
+- **Computer Use**：通过桌面辅助功能树观察和操作，不猜坐标
+- **浏览器控制**：通过 CDP 连接 Chrome / Chromium，结构化读取页面并执行动作
+- **外部 Agent**：把任务交给 Codex、Claude Code、Pi、OpenCode 等独立进程协同
+- **手机互联**：局域网配对，或使用用户自建的中继
 
+## 手机互联
+
+### 局域网
+
+在「能力 → 手机互联」点击启动，桌面会生成一次性配对链接。手机和 Mac 在同一网络时，
+扫码或打开链接即可配对。设备 token 只保存 SHA-256 哈希；配对完成后，手机连接的是
+同一批 HIQ 会话。
+
+### 自建中继（公网）
+
+中继是独立进程，不依赖 HIQ 桌面 App 常驻。把它部署在你自己的 VPS：
+
+```bash
+cargo build --release -p hiq-relay
+
+./target/release/hiq-relay \
+  --listen 0.0.0.0:8787 \
+  --public-url https://relay.example.com \
+  --data /var/lib/hiq-relay
 ```
-推理档位: 请求 medium → 实际 low
-  (上游只支持 low/high/max，medium 映射为 low)
+
+首次启动时终端会打印一次主人凭证。不要把它提交到 Git，也不要把
+`~/.hiq/gateway/config.json` 或 `~/.hiq/relay/store.json` 放进仓库。
+
+用 Caddy 终止 TLS，再反向代理到中继：
+
+```caddyfile
+relay.example.com {
+  reverse_proxy 127.0.0.1:8787
+}
 ```
 
-| 请求 | 实际 | 理由 |
-|---|---|---|
-| medium | low | 等距取较低（保守） |
-| xhigh | high | 等距取较低（保守） |
+在 `HIQ → 能力 → 手机互联` 中填写中继地址和主人凭证，点击「保存并应用」：
 
-实测 `medium` 与 `xhigh` 在 DeepSeek 后端**不是独立档位**（推理量差异在噪声内）。
-详见 `docs/CACHE-BENCHMARK.md`。
+1. 桌面签发加入码和加入链接，可复制或刷新
+2. 手机打开加入链接，提交申请并显示四位核对码
+3. 在桌面核对四位码，点「同意」
+4. 手机拿到一次性的设备凭证，通过 `/mobile-ws` 连接同一套会话协议
 
-## 缓存命中率
+中继只按信封路由头转发请求，不解析业务负载，也不持久化会话；它不是端到端加密。
+公网部署必须使用 HTTPS，并建议只允许自己的域名和 VPS 访问。
 
-| 场景 | 命中率 |
-|---|---|
-| 长会话稳态（排除首轮） | **96.9%** |
-| 长会话总命中 | 87.4% |
-| 真实任务（默认裁剪） | 65.1% |
-| 真实任务（激进裁剪） | **79.6%** |
-| Deva 对照（44 万 token） | 99.9% |
+## 缓存与上下文
 
-**稳态 96.9% 与 Deva 同量级。** 差距来自上下文规模：Deva 44 万 token 里新增只占 0.09%，
-测试上下文 6.5 千 token 里新增占 1-3%。
+HIQ 的缓存策略只改 Harness / 内核自己的行为，不依赖某个中转或上游的特殊能力：
 
-### 会影响缓存的因素（实测）
+- 固定 system prompt、工具定义和工具顺序
+- 每条线程使用独立的会话 affinity，避免不同会话共用粘性
+- 长上下文按物理块对齐，稳态目标 ≥ 99.5%
+- 缓存即将失效时才压缩；压缩只改投影，不改事实日志
+- 工具结果按 Full → Summary → DiskRef 三段式降级
+- 逐轮预热只重放原请求，唯一语义变化是 `max_tokens = 1`
 
-| 因素 | 影响 |
-|---|---|
-| `reasoning.effort` 首次出现或值变化 | 命中归零，之后恢复 |
-| `tools` 数组顺序变化 | **命中归零** |
-| system prompt 改动 | 命中归零 |
-| `max_tokens` / `temperature` / 字段顺序 | 无 |
+实际命中率必须报告口径：哪个 session、是否含冷启动、逐请求还是会话累计、
+`in` / `cache_read` 来自哪份文件。推导和验收见
+[`docs/CACHE-HIT-RATE-LAW.md`](docs/CACHE-HIT-RATE-LAW.md) 与
+[`docs/CACHE-BENCHMARK.md`](docs/CACHE-BENCHMARK.md)。
 
-**不要动态改 system prompt、增减工具、中途切换 effort** —— 这三个都会重建缓存。
+## 项目结构
 
-### 优化措施
-
-- **三段式裁剪**：大 tool 结果裁到 8k（默认）或 2k（激进）字符
-- **缓存健康度监控**：`CacheStats` 提供总命中率、稳态命中率、退化告警
-- **档位映射可观测**：请求值与实际值都打印，不静默降级
-
-## 目录
-
-```
+```text
 crates/
-  core/         L0 事件日志 + L1 主循环
-  guards/       L2 守卫
-  context/      L3 预算、三段式降级、摘要校验、缓存优化、档位映射
-  memory/       L4 记忆
-  persist/      L5 收据、检查点、租约
-  orchestrate/  L6 SOP DAG 编排
-  plugin/       L7 扩展宿主与策略链
-  desktop/      GPUI 原生桌面（纯 Rust）
-  cli/          可执行入口
-                  ├─ llm.rs / tools.rs   真实模型与工具
-                  ├─ durable.rs          L5 持久化会话（kiso 六契约）
-                  ├─ memory.rs           L4 项目记忆
-                  ├─ sop.rs              L6 编排执行器
-                  ├─ host.rs             L7 插件宿主
-                  ├─ server.rs           手写 HTTP + WebSocket
-                  ├─ host_service.rs     设备注册与通道鉴权
-                  ├─ rest.rs / routes.rs REST 端点
-                  ├─ exec.rs            任务执行端点（/run 真实执行）
-                  ├─ server.rs           手写 HTTP + WebSocket
-                  └─ wire（在 core）     多端协议（Cindy device-link）
-plugins/        Go 插件（JSON-RPC over stdio）
-vendor/gpui/    vendored GPUI（参考 orbit 的做法）
-scripts/        打包脚本
-docs/           实测报告与架构说明
+  core/             事件日志、主循环、协议
+  guards/           守卫
+  context/          预算、降级、压缩、缓存
+  memory/           长期记忆
+  persist/          收据、检查点、租约
+  orchestrate/      DAG 编排
+  plugin/           Go 插件宿主
+  cli/              命令行入口
+  hiq-gateway/      手机网关与中继连接器
+  hiq-relay/        可独立部署的公共中继
+  hiq-capabilities/ 角色、记忆、能力快照
+plugins/            Go 插件
+scripts/            构建、打包、E2E、自更新
+docs/               设计、证据、复盘和路线图
 ```
 
-## 设计要点
+## 设计纪律
 
-**日志是事实。** 模型看到的消息是事件日志的纯函数。
+- **日志是事实。** 消息上下文能由日志重建，不能反过来用上下文冒充历史。
+- **不自发明。** UI、协议、缓存和守卫优先搬经过验证的开源实现，再做最小适配。
+- **错误向上抛。** 不用 `unwrap_or_default()` 静默吞错。
+- **守卫只拦相同失败。** 成功即重置；轮询、长任务和合法重试不能被误杀。
+- **先验证再宣布完成。** 源码通过不等于安装版通过；桌面/网关改动必须跑
+  `scripts/self-update.sh`。
 
-**不要每条事件 fsync。** 组提交实测把吞吐从 26.8 提到 250 runs/s。
+## 开源参考
 
-**守卫的难点是不杀合法长任务。** 只对「相同的失败」熔断，指纹必须含结果。
-
-**不确定的副作用必须阻塞。** `uncertain` 绝不静默重试。
-
-**记忆失效则拒绝交出状态。** 恢复出的状态若建立在过期记忆上就是错的。
-
-**扩展：项目级不能覆盖内建。** clone 下来的仓库不该替换 CLI 的行为。
-
-**缓存：前缀必须冻结。** 见 `docs/CACHE-BENCHMARK.md`。
-
-详见 `IMPLEMENTATION.md` 与 `AGENTS.md`。
+HIQ 的产品与实现参考了 **Orbit** 和 **Dima** 两个项目，并借鉴了 Cindy、ccpocket、
+OpenAI Codex、pi、Octet、Deva、Letta、kiso、CodeWhale、OpenCode、maka、Raven
+等其他开源项目的协议、交互和 Harness 机制。各项目的具体来源、适配范围和许可证
+边界记录在 `docs/` 与代码注释中。
