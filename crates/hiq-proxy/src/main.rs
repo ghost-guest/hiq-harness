@@ -2,8 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+use hiq_proxy::{PrimeMode, ProxyOptions};
 use reqwest::Url;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::net::TcpListener;
 
 #[derive(Debug, Parser)]
@@ -33,9 +35,23 @@ struct Args {
     #[arg(long, default_value = "hiq")]
     session_affinity: String,
 
+    /// Cache priming: `auto` primes DeepSeek requests, `all` primes every
+    /// chat/responses request, `off` forwards untouched.
+    #[arg(long, default_value = "auto")]
+    prime: String,
+
+    /// Upper bound for one priming round trip.
+    #[arg(long, default_value_t = 60)]
+    prime_timeout_secs: u64,
+
     /// 启动后把实际监听地址写入该文件，供启动脚本读取。
     #[arg(long)]
     ready_file: Option<PathBuf>,
+
+    /// 启动后写一份 JSON 状态（url/pid/version/upstream/prime），
+    /// 供 bridge 判断复用还是替换旧进程。
+    #[arg(long)]
+    state_file: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -59,6 +75,8 @@ async fn main() -> Result<()> {
         .with_context(|| format!("无法监听 {}", args.listen))?;
     let address = listener.local_addr().context("读取监听地址失败")?;
     let ready = format!("http://{address}");
+    let prime = PrimeMode::parse(&args.prime)
+        .with_context(|| format!("--prime 只能是 auto/all/off，收到 `{}`", args.prime))?;
 
     if let Some(path) = args.ready_file.as_deref() {
         if let Some(parent) = path.parent() {
@@ -68,16 +86,42 @@ async fn main() -> Result<()> {
         std::fs::write(path, format!("{ready}\n"))
             .with_context(|| format!("写 ready-file {} 失败", path.display()))?;
     }
+    if let Some(path) = args.state_file.as_deref() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建 state-file 目录 {} 失败", parent.display()))?;
+        }
+        let state = serde_json::json!({
+            "url": ready,
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "upstream": upstream.as_str(),
+            "prime": prime.as_str(),
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&state)?)
+            .with_context(|| format!("写 state-file {} 失败", path.display()))?;
+    }
 
     let affinity = args.session_affinity.trim();
     let session_affinity = (!affinity.is_empty()).then(|| affinity.to_string());
     println!(
-        "hiq-proxy listening on {ready} -> {} (User-Agent: {}, session-affinity: {})",
+        "hiq-proxy listening on {ready} -> {} (User-Agent: {}, session-affinity: {}, prime: {})",
         upstream,
         args.user_agent,
-        session_affinity.as_deref().unwrap_or("off")
+        session_affinity.as_deref().unwrap_or("off"),
+        prime.as_str()
     );
-    hiq_proxy::serve(listener, upstream, args.user_agent, session_affinity).await
+    hiq_proxy::serve_with_options(
+        listener,
+        upstream,
+        args.user_agent,
+        session_affinity,
+        ProxyOptions {
+            prime,
+            prime_timeout: Duration::from_secs(args.prime_timeout_secs),
+        },
+    )
+    .await
 }
 
 fn default_user_agent() -> String {

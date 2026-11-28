@@ -17,6 +17,10 @@ use crate::theme::tokens::{ButtonSize, DynamicSpacing, TextSize};
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::field::{FormRow, TextField};
 
+/// Six rows keeps the memory tab readable without turning the settings page
+/// into a scrollbar treadmill. The page is a UI choice, not a memory budget.
+const MEMORY_PAGE_SIZE: usize = 6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MemoryTab {
     Global,
@@ -77,6 +81,46 @@ impl MemoryKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MemoryTier {
+    Core,
+    Index,
+    Archive,
+}
+
+impl MemoryTier {
+    const ALL: [Self; 3] = [Self::Core, Self::Index, Self::Archive];
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Index => "index",
+            Self::Archive => "archive",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Core => "核心",
+            Self::Index => "索引",
+            Self::Archive => "归档",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "core" => Self::Core,
+            "archive" => Self::Archive,
+            _ => Self::Index,
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|tier| *tier == self).unwrap_or(1);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct PersonaView {
     pub id: String,
@@ -92,6 +136,7 @@ pub(super) struct PersonaView {
 pub(super) struct MemoryEntryView {
     pub id: String,
     pub kind: String,
+    pub tier: String,
     pub title: String,
     pub body: String,
 }
@@ -241,6 +286,7 @@ fn parse_memory(value: &Value) -> MemoryEntryView {
     MemoryEntryView {
         id: text(Some(value), "id"),
         kind: text(Some(value), "type"),
+        tier: text(Some(value), "tier"),
         title: text(Some(value), "title"),
         body: text(Some(value), "body"),
     }
@@ -326,8 +372,12 @@ pub(super) enum CapabilityAction {
     PersonaCreate,
     MemoryTab(MemoryTab),
     MemoryKindCycle,
+    MemoryTierCycle,
     MemoryAdd,
     MemoryDelete { id: String },
+    MemorySetTier { id: String, tier: MemoryTier },
+    MemoryPagePrev,
+    MemoryPageNext,
     MobileStart,
     MobileStop,
     CopyPairing,
@@ -347,6 +397,8 @@ pub(super) struct CapabilitiesUi {
     pub action: Option<String>,
     pub memory_tab: MemoryTab,
     pub memory_kind: MemoryKind,
+    pub memory_tier: MemoryTier,
+    pub memory_page: usize,
     pub external_agent: String,
     pub persona_name: Entity<ComposerInput>,
     pub persona_model: Entity<ComposerInput>,
@@ -404,6 +456,8 @@ impl CapabilitiesUi {
             action: None,
             memory_tab: MemoryTab::Global,
             memory_kind: MemoryKind::User,
+            memory_tier: MemoryTier::Index,
+            memory_page: 0,
             external_agent: "codex".into(),
             persona_name,
             persona_model,
@@ -641,10 +695,15 @@ impl OrbitApp {
             }
             CapabilityAction::MemoryTab(tab) => {
                 self.capabilities.memory_tab = tab;
+                self.capabilities.memory_page = 0;
                 cx.notify();
             }
             CapabilityAction::MemoryKindCycle => {
                 self.capabilities.memory_kind = self.capabilities.memory_kind.next();
+                cx.notify();
+            }
+            CapabilityAction::MemoryTierCycle => {
+                self.capabilities.memory_tier = self.capabilities.memory_tier.next();
                 cx.notify();
             }
             CapabilityAction::MemoryAdd => {
@@ -670,6 +729,7 @@ impl OrbitApp {
                 let mut params = json!({
                     "scope": self.capabilities.memory_tab.wire(),
                     "type": self.capabilities.memory_kind.wire(),
+                    "tier": self.capabilities.memory_tier.wire(),
                     "title": title,
                     "body": body,
                     "cwd": self.workspace_dir(),
@@ -693,6 +753,7 @@ impl OrbitApp {
                 self.capabilities
                     .memory_body
                     .update(cx, |input, cx| input.clear(cx));
+                self.capabilities.memory_page = 0;
                 self.capability_run(tr!("capabilities.memory_added"), "memory.write", params, cx);
             }
             CapabilityAction::MemoryDelete { id } => {
@@ -720,6 +781,43 @@ impl OrbitApp {
                     params,
                     cx,
                 );
+            }
+            CapabilityAction::MemorySetTier { id, tier } => {
+                let mut params = json!({
+                    "scope": self.capabilities.memory_tab.wire(),
+                    "id": id,
+                    "tier": tier.wire(),
+                    "cwd": self.workspace_dir(),
+                });
+                if self.capabilities.memory_tab == MemoryTab::Role {
+                    let Some(persona) = self
+                        .capabilities
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.default_persona.clone())
+                    else {
+                        self.toast_warning(tr!("capabilities.scope_unavailable"));
+                        cx.notify();
+                        return;
+                    };
+                    params["personaId"] = Value::String(persona);
+                }
+                self.capability_run(tr!("capabilities.memory_added"), "memory.write", params, cx);
+            }
+            CapabilityAction::MemoryPagePrev => {
+                self.capabilities.memory_page = self.capabilities.memory_page.saturating_sub(1);
+                cx.notify();
+            }
+            CapabilityAction::MemoryPageNext => {
+                let total = self
+                    .capabilities
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.memory(self.capabilities.memory_tab).len())
+                    .unwrap_or(0);
+                let pages = total.div_ceil(MEMORY_PAGE_SIZE).max(1);
+                self.capabilities.memory_page = (self.capabilities.memory_page + 1).min(pages - 1);
+                cx.notify();
             }
             CapabilityAction::MobileStart => self.capability_run(
                 tr!("capabilities.mobile_started"),
@@ -1147,13 +1245,28 @@ impl OrbitApp {
                 &tr!("capabilities.no_memory_hint"),
             ));
         }
-        for entry in entries {
-            rows.push(self.setting_row(
-                theme,
-                &entry.title,
-                Some(&entry.body),
-                Some(&format!("{} · {}", entry.kind, entry.id)),
-                Some(self.capability_action_button(
+        let pages = entries.len().div_ceil(MEMORY_PAGE_SIZE).max(1);
+        let page = self.capabilities.memory_page.min(pages - 1);
+        let start = page * MEMORY_PAGE_SIZE;
+        let end = (start + MEMORY_PAGE_SIZE).min(entries.len());
+        for entry in &entries[start..end] {
+            let tier = MemoryTier::parse(&entry.tier);
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme))
+                .child(self.capability_action_button(
+                    format!("cap-memory-tier-{}", entry.id),
+                    format!("层：{}", tier.label()),
+                    false,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::MemorySetTier {
+                        id: entry.id.clone(),
+                        tier: tier.next(),
+                    },
+                ))
+                .child(self.capability_action_button(
                     format!("cap-memory-delete-{}", entry.id),
                     tr!("capabilities.delete"),
                     false,
@@ -1162,8 +1275,54 @@ impl OrbitApp {
                     CapabilityAction::MemoryDelete {
                         id: entry.id.clone(),
                     },
-                )),
+                ))
+                .into_any_element();
+            rows.push(self.setting_row(
+                theme,
+                &entry.title,
+                Some(&entry.body),
+                Some(&format!("{} · {} · {}", entry.kind, tier.label(), entry.id)),
+                Some(actions),
             ));
+        }
+        if pages > 1 {
+            rows.push(
+                div()
+                    .w_full()
+                    .px(DynamicSpacing::Base16.px(&theme))
+                    .py(DynamicSpacing::Base08.px(&theme))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(self.capability_action_button(
+                        "cap-memory-page-prev",
+                        "上一页",
+                        false,
+                        theme,
+                        this.clone(),
+                        CapabilityAction::MemoryPagePrev,
+                    ))
+                    .child(
+                        div()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child(format!(
+                                "第 {}/{} 页 · 共 {} 条",
+                                page + 1,
+                                pages,
+                                entries.len()
+                            )),
+                    )
+                    .child(self.capability_action_button(
+                        "cap-memory-page-next",
+                        "下一页",
+                        false,
+                        theme,
+                        this.clone(),
+                        CapabilityAction::MemoryPageNext,
+                    ))
+                    .into_any_element(),
+            );
         }
         let form = div()
             .w_full()
@@ -1191,6 +1350,32 @@ impl OrbitApp {
                         this.clone(),
                         CapabilityAction::MemoryKindCycle,
                     )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(DynamicSpacing::Base08.px(&theme))
+                    .child(
+                        div()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child("记忆层级"),
+                    )
+                    .child(self.capability_action_button(
+                        "cap-memory-tier",
+                        self.capabilities.memory_tier.label(),
+                        false,
+                        theme,
+                        this.clone(),
+                        CapabilityAction::MemoryTierCycle,
+                    ))
+                    .child(
+                        div()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child("核心=正文常驻；索引=只带标题；归档=不注入"),
+                    ),
             )
             .child(
                 FormRow::new(

@@ -41,6 +41,7 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
       -p hiq-memory-mcp \
       -p hiq-tools-mcp \
       -p hiq-gateway \
+      -p hiq-proxy \
       -p hiq-external-runner )
 fi
 
@@ -49,10 +50,11 @@ BRIDGE_BIN="$ROOT/target/$TARGET_DIR/orbit-dim-bridge"
 MEMORY_MCP_BIN="$ROOT/target/$TARGET_DIR/hiq-memory-mcp"
 TOOLS_MCP_BIN="$ROOT/target/$TARGET_DIR/hiq-tools-mcp"
 GATEWAY_BIN="$ROOT/target/$TARGET_DIR/hiq-gateway"
+PROXY_BIN="$ROOT/target/$TARGET_DIR/hiq-proxy"
 EXTERNAL_RUNNER_BIN="$ROOT/target/$TARGET_DIR/hiq-external-runner"
 [ -x "$UI_BIN" ] || { echo "构建后找不到 $UI_BIN"; exit 1; }
 [ -x "$BRIDGE_BIN" ] || { echo "构建后找不到 $BRIDGE_BIN"; exit 1; }
-for binary in "$MEMORY_MCP_BIN" "$TOOLS_MCP_BIN" "$GATEWAY_BIN" "$EXTERNAL_RUNNER_BIN"; do
+for binary in "$MEMORY_MCP_BIN" "$TOOLS_MCP_BIN" "$GATEWAY_BIN" "$PROXY_BIN" "$EXTERNAL_RUNNER_BIN"; do
   [ -x "$binary" ] || { echo "构建后找不到 $binary"; exit 1; }
 done
 
@@ -118,6 +120,7 @@ cp "$DIMCODE_BIN" "$APP/Contents/Resources/bin/dimcode"
 cp "$MEMORY_MCP_BIN" "$APP/Contents/Resources/bin/hiq-memory-mcp"
 cp "$TOOLS_MCP_BIN" "$APP/Contents/Resources/bin/hiq-tools-mcp"
 cp "$GATEWAY_BIN" "$APP/Contents/Resources/bin/hiq-gateway"
+cp "$PROXY_BIN" "$APP/Contents/Resources/bin/hiq-proxy"
 cp "$EXTERNAL_RUNNER_BIN" "$APP/Contents/Resources/bin/hiq-external-runner"
 cp "$AGENT_DESKTOP_BIN" "$APP/Contents/Resources/bin/agent-desktop"
 cp "$AGENT_DESKTOP_HELPER_BIN" "$APP/Contents/Resources/bin/agent-desktop-macos-helper"
@@ -164,6 +167,7 @@ chmod +x "$APP/Contents/MacOS/$EXEC_NAME" \
   "$APP/Contents/Resources/bin/hiq-memory-mcp" \
   "$APP/Contents/Resources/bin/hiq-tools-mcp" \
   "$APP/Contents/Resources/bin/hiq-gateway" \
+  "$APP/Contents/Resources/bin/hiq-proxy" \
   "$APP/Contents/Resources/bin/hiq-external-runner" \
   "$APP/Contents/Resources/bin/agent-desktop" \
   "$APP/Contents/Resources/bin/agent-desktop-macos-helper"

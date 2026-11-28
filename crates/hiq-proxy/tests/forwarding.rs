@@ -20,7 +20,7 @@ async fn echo(State(capture): State<Capture>, headers: HeaderMap, body: String) 
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    let _ = capture.tx.lock().await.send(ua.clone());
+    let _ = capture.tx.lock().await.send(format!("{ua}\n{body}"));
     format!("ua={ua};body={body}")
 }
 
@@ -86,6 +86,23 @@ async fn spawn_proxy(upstream: &str, user_agent: &str) -> String {
     spawn_proxy_with_affinity(upstream, user_agent, Some("hiq-test")).await
 }
 
+async fn spawn_proxy_with_prime(upstream: &str, user_agent: &str) -> String {
+    let upstream = reqwest::Url::parse(upstream).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = hiq_proxy::build_router_with_options(
+        upstream,
+        reqwest::header::HeaderValue::from_str(user_agent).unwrap(),
+        Some(reqwest::header::HeaderValue::from_static("hiq-test")),
+        hiq_proxy::ProxyOptions {
+            prime: hiq_proxy::PrimeMode::All,
+            prime_timeout: Duration::from_secs(5),
+        },
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
 #[tokio::test]
 async fn rewrites_user_agent_and_forwards_body() {
     let (upstream, mut captured) = spawn_upstream().await;
@@ -102,7 +119,35 @@ async fn rewrites_user_agent_and_forwards_body() {
         .await
         .unwrap();
     assert_eq!(body, r#"ua=hiq/test-version;body={"model":"x"}"#);
-    assert_eq!(captured.recv().await.unwrap(), "hiq/test-version");
+    assert_eq!(
+        captured.recv().await.unwrap(),
+        "hiq/test-version\n{\"model\":\"x\"}"
+    );
+}
+
+#[tokio::test]
+async fn primes_the_same_prefix_before_the_real_request() {
+    let (upstream, mut captured) = spawn_upstream().await;
+    let proxy = spawn_proxy_with_prime(&upstream, "hiq/test-version").await;
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("{proxy}/v1/chat/completions"))
+        .body(
+            r#"{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"echo"}}],"stream":true,"max_tokens":64}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let warm = captured.recv().await.unwrap();
+    // Same agent as the real request: the upstream cache is keyed by UA.
+    assert!(warm.starts_with("hiq/test-version\n"));
+    assert!(warm.contains(r#""max_tokens":1"#));
+    assert!(warm.contains(r#""stream":true"#));
+    let real = captured.recv().await.unwrap();
+    assert!(real.starts_with("hiq/test-version\n"));
+    assert!(real.contains(r#""max_tokens":64"#));
+    assert!(real.contains(r#""stream":true"#));
 }
 
 #[tokio::test]

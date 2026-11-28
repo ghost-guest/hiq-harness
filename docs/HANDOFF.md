@@ -15,7 +15,116 @@
 
 ---
 
-## 2026-11-28 六项能力最终交付（当前状态）
+## 2026-11-28 晚：记忆三层 + 缓存命中率收口（当前）
+
+### 1. 记忆用哪个开源项目的形式
+
+不是自研。记忆协议来自两层上游：
+
+- **作用域/预算/索引与正文分离**：`sqfcyily/deva@013c5d7`
+  `apps/desktop/src/main/services/memory.ts:7-24`（global/role/project 三层；
+  标题与正文分离，正文按 id 读取），`:64-72`（标题 60 字、正文 1500 字；
+  全局/角色索引 4000 字、项目索引 3000 字；100/60 条上限）。
+  `listing.ts:1-15` 进一步说明它为什么把清单放在消息尾部且只发增量：
+  清单若写进 system prompt，记一条记忆就会让整段历史缓存失效。
+- **core / deferred / recall 分层**：`letta-ai/letta-code@1b2c66b`
+  `src/agent/prompts/letta_root_memfs.md:26-35`（core memory 常驻但必须精简）、
+  `:97`（recall 永不注入，按需检索）。HIQ 落成
+  `core`（正文常驻）、`index`（只注入标题，默认）、`archive`（不注入，只按需列标题）。
+
+实现：`crates/hiq-capabilities/src/memory.rs` 的 `MemoryTier` /
+`render_scope`；MCP 在 `crates/hiq-memory-mcp/src/main.rs`；UI 在
+`apps/orbit/crates/orbit-pi/src/app/capabilities_ui.rs`。三层共享 Deva 原有
+字符预算，所以加层不会增加每轮固定成本。
+
+当前 `~/.hiq/memory/global.json` 是 19 条、全部 `index`（标题合计 1140 字，
+正文合计 3556 字）；`core`/`archive` 都是 0。默认每轮只带标题索引，正文由
+`memory_read` 按 id 召回。UI 每页 6 条，可逐条切成核心/索引/归档。
+
+这里没有照搬 Deva 的“清单附在消息尾部、只发增量”：Dima 的
+`appendSystemPrompt` 只在 `session.create` 生效，而当前索引只有 1140 字，
+且在会话内不变化。把它放在 system 边界可以让每轮都复用同一段缓存；代价是
+会话中途改记忆要新开会话才生效。若以后要求“会话内实时增删记忆且不重置前缀”，
+再按 Deva `listing.ts` 的做法把清单移到消息尾部并做增量 diff，不要自己另写。
+
+### 2. 缓存命中率：真实 Dima wire 的结论
+
+先抓了 Dima 真正发到 HTTP 层的请求体（不是它内部 `model/call` 事件）：
+
+```text
+POST /v1/chat/completions
+{"model":"auto/deepseek-v4.1-flash","max_tokens":8192,"stream":true,
+ "messages":[... 9 条 ...],"tools":[... 25 个 ...]}
+```
+
+这证明代理按顶层 `max_tokens` 改写为 `1` 的做法是有效的。Dima 还会先发一个
+2 条消息、无工具的标题生成请求；它不属于会话前缀，现已跳过预热
+（`crates/hiq-proxy/src/lib.rs::prime_body` 的 `has_tools || has_history`）。
+
+代理逐轮预热的来源仍是 **Octet** `crates/octet-agent/src/cache_warmer.rs` +
+**pi** `packages/ai/src/cache-warming.ts`：原样重放 body，只改
+`max_tokens=1`。代理与正式请求同 User-Agent、同 headers、同 session
+affinity；health 里的 `session_affinity_prefix: hiq` 只是前缀，实际 key 由
+`derive_session_affinity` 按「显式 session id → model + system + 第一条真实
+user 消息」逐请求生成。
+
+真实生产回合（`~/Applications/HIQ.app` → HIQ daemon → `hiq-proxy:3437` →
+Magpie，2026-11-28 12:35）：
+
+```text
+代理 health：requests=2, warms=1
+标题请求（不预热）  in=521     cache_read=0
+预热请求            in=37341   cache_read=0       out=1
+正式请求            in=93      cache_read=37248   → 99.751%
+```
+
+口径：Magpie `~/.config/magpie/usage.jsonl`，`agent=hiq`，单 session
+`<redacted>`；`in` 是未命中输入，`cache_read` 是命中输入；
+`99.751% = 37248 / (37248 + 93)`。预热行不计入 App 的会话用量；它不是用户
+回合，不能和正式请求混在一起报平均。
+
+短会话的物理上限也要说清：本机 DeepSeek 路由的缓存块是 **128 token**
+（例如 `13824 = 108×128`、`37248 = 291×128`）。14K 前缀即使预热完美，
+正式请求也只能落在 128 的整数倍上，实测 `13952/14026 = 99.47%`；要稳定
+≥99.5%，上下文需要约 **25.6K token 以上**（`128 / 0.005`）。这不是代理没
+生效，是块对齐。`docs/CACHE-HIT-RATE-LAW.md` 已补这一条。
+
+### 3. 11 轮真实会话复核
+
+12:44–12:46 用安装版的同一条桌面后端链路
+（`dima-bridge → dimcode → hiq-proxy:3437 → Magpie`）跑了 11 个用户回合：
+第 1 回合用 bash 只读两个大文件的前 300 行，后 10 回合只做纯文本校准。
+
+```text
+用户回合             11
+正式模型请求         16   （首回合含 6 个模型步；out>1 且 tools 非空）
+正式请求加权命中     515840 / (515840 + 1100) = 99.7872%
+正式请求最低         99.6213%
+正式请求 ≥99.5%      16/16
+预热请求             16   （out=1；不计入正式平均）
+标题请求             1    （无 tools；不预热、不计入正式平均）
+proxy 累计           requests=22, warms=17, warm_failures=0
+                     （含 12:35 的旧会话；本轮正式 16、预热 16）
+```
+
+正式请求逐条：`99.835, 99.762, 99.621, 99.952, 99.701, 99.967, 99.759,
+99.661, 99.944, 99.846, 99.748, 99.651, 99.932, 99.835, 99.737, 99.640`。
+这不是只看首次请求：首回合的第一条正式请求就已经是 99.835%，之后 15 条
+全部 ≥99.62%。前缀约 33K token 时，128-token 块的理论上限也正好在 99.6% 附近；
+要到 99.8% 需要更长的稳定前缀，或做块对齐，不能靠再调阈值。
+
+### 4. 这一轮修掉的接线问题
+
+- `ensure_dim_daemon`：旧 daemon 忙时不再把新 identity 写回去，避免“明明
+  没换配置，下次启动却以为已经换过”。
+- `scripts/self-update.sh`：更新时同时停掉 HIQ 自己的旧 dimcode daemon 和
+  旧 `hiq-proxy`；只按 HIQ socket 路径匹配，不碰用户的 Dima.app。
+- self-update 实测：`2398 passed / 5 ignored`，release 打包与 packaged E2E
+  全部 PASS，已原子安装到 `~/Applications/HIQ.app`。
+
+---
+
+## 2026-11-28 六项能力最终交付（上一轮）
 
 `~/Applications/HIQ.app` 已由 `scripts/self-update.sh` 更新到 **0.2.21** 并
 启动。self-update 自身已跑完内核测试、release 打包、打包 E2E、原子安装和
@@ -28,14 +137,14 @@ PASS self-update：tests + release bundle + packaged E2E + install/relaunch
 已启动：/Users/mac_522/Applications/HIQ.app
 ```
 
-当前进程（用户原本的 Dima PID 745 仍在，未 kill）：
+当前进程（2026-11-28 12:35；PID 会随重启变化，用户原本的 Dima PID 745
+仍在，未 kill）：
 
 ```text
-68359  ~/Applications/HIQ.app/Contents/MacOS/HIQApp
-68395  ~/Applications/HIQ.app/Contents/Resources/bin/dima-bridge
-68428  ~/Applications/HIQ.app/Contents/Resources/bin/dimcode app-server
-68565  hiq-memory-mcp
-68566  hiq-tools-mcp
+77624  ~/Applications/HIQ.app/Contents/MacOS/HIQApp
+77726  ~/Applications/HIQ.app/Contents/Resources/bin/dima-bridge
+77729  ~/Applications/HIQ.app/Contents/Resources/bin/hiq-proxy
+77755  ~/Applications/HIQ.app/Contents/Resources/bin/dimcode app-server
 ```
 
 安装版 daemon：

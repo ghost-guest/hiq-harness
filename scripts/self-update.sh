@@ -81,9 +81,31 @@ for pattern in \
   "$ROOT/dist/HIQ.app/Contents/MacOS/HIQApp" \
   "$APP/Contents/MacOS/HIQApp" \
   "$ROOT/dist/HIQ.app/Contents/Resources/bin/dima-bridge" \
-  "$APP/Contents/Resources/bin/dima-bridge"; do
+  "$APP/Contents/Resources/bin/dima-bridge" \
+  "$ROOT/dist/HIQ.app/Contents/Resources/bin/hiq-proxy" \
+  "$APP/Contents/Resources/bin/hiq-proxy"; do
   pkill -f "$pattern" 2>/dev/null || true
 done
+
+# A self-update must also replace HIQ's own Dima daemon. The daemon reads the
+# model config once at startup; leaving the old one alive makes the new bridge
+# keep the old direct upstream (and therefore no cache proxy). Only processes
+# carrying HIQ's socket path are touched; the user's separate Dima.app daemon
+# has a different socket and is never signaled.
+HIQ_SOCKET="$HOME/Library/Application Support/HIQ/dima/daemon.sock"
+if pgrep -f "$HIQ_SOCKET" >/dev/null 2>&1; then
+  echo "停止旧 HIQ daemon 以加载新的缓存代理配置…"
+  pkill -TERM -f "$HIQ_SOCKET" 2>/dev/null || true
+  for _ in $(seq 1 50); do
+    pgrep -f "$HIQ_SOCKET" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+  if pgrep -f "$HIQ_SOCKET" >/dev/null 2>&1; then
+    echo "旧 HIQ daemon 未在 10 秒内退出，发送 KILL…"
+    pkill -KILL -f "$HIQ_SOCKET" 2>/dev/null || true
+    sleep 1
+  fi
+fi
 
 echo "已安装：$APP"
 echo "旧版备份：$BACKUP"

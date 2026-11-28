@@ -119,10 +119,10 @@ Magpie 的 `~/.config/magpie/usage.jsonl` 记录了实际 upstream：
 ### 复测方法
 
 ```bash
-# 1. 确认代理在跑（health 里的 session_affinity 只是兜底默认值，
-#    引擎带了 x-session-affinity 时以引擎值为准）
+# 1. 确认代理在跑（health 里的 session_affinity_prefix 只是兜底前缀，
+#    实际 key 由显式 session id 或模型/首条用户消息派生）
 PROXY=$(cat ~/.hiq/proxy.addr)
-curl -sS "$PROXY/__hiq/health" | jq .session_affinity
+curl -sS "$PROXY/__hiq/health" | jq .session_affinity_prefix
 
 # 2. 端到端验证按线程隔离（起临时 capture + 引擎）
 python3 docs/patches/verify-session-affinity.py \

@@ -7,7 +7,7 @@
 use std::{collections::HashSet, env, path::PathBuf};
 
 use hiq_capabilities::memory::{
-    format_line, scope_kind, MemoryInput, MemoryScope, MemoryStore, MemoryType,
+    format_line, scope_kind, MemoryInput, MemoryScope, MemoryStore, MemoryTier, MemoryType,
 };
 use hiq_capabilities::persona::PersonaStore;
 use rmcp::{
@@ -28,12 +28,14 @@ struct MemoryServer {
 struct ReadArgs {
     #[serde(default)]
     ids: Vec<String>,
+    tier: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct WriteArgs {
     id: Option<String>,
     scope: Option<String>,
+    tier: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
     title: Option<String>,
@@ -89,7 +91,7 @@ impl MemoryServer {
         }
     }
 
-    fn index(&self) -> String {
+    fn index(&self, tier: Option<MemoryTier>) -> String {
         let mut out = Vec::new();
         for (kind, scope) in [
             ("global", Some(MemoryScope::Global)),
@@ -111,8 +113,20 @@ impl MemoryServer {
             };
             match self.store.list(&scope) {
                 Ok(entries) if !entries.is_empty() => {
-                    out.push(format!("【{}】", kind));
-                    out.extend(entries.iter().map(format_line));
+                    let filtered = entries
+                        .iter()
+                        .filter(|entry| tier.is_none_or(|wanted| entry.tier == wanted))
+                        .collect::<Vec<_>>();
+                    if filtered.is_empty() {
+                        continue;
+                    }
+                    out.push(format!(
+                        "【{}】{}",
+                        kind,
+                        tier.map(|tier| format!("（{}）", tier.label()))
+                            .unwrap_or_default()
+                    ));
+                    out.extend(filtered.into_iter().map(format_line));
                 }
                 Ok(_) => {}
                 Err(error) => out.push(format!("【{kind}】读取失败：{error}")),
@@ -168,11 +182,18 @@ fn active_role_id() -> Option<String> {
 #[tool_router]
 impl MemoryServer {
     #[tool(
-        description = "读取长期记忆。带 ids 时返回指定记忆的正文；不带 ids 时返回全局、角色和当前项目的索引。"
+        description = "读取长期记忆。带 ids 时返回指定记忆的正文；不带 ids 时返回全局、角色和当前项目的索引，可用 tier=core|index|archive 只列出某一层（archive 默认不注入）。"
     )]
-    fn memory_read(&self, Parameters(ReadArgs { ids }): Parameters<ReadArgs>) -> String {
+    fn memory_read(&self, Parameters(ReadArgs { ids, tier }): Parameters<ReadArgs>) -> String {
         if ids.is_empty() {
-            return self.index();
+            let tier = match tier.as_deref() {
+                None | Some("") => None,
+                Some(value) => match MemoryTier::parse(value) {
+                    Some(tier) => Some(tier),
+                    None => return "tier 只能是 core / index / archive。".into(),
+                },
+            };
+            return self.index(tier);
         }
         let mut out = Vec::new();
         for id in ids {
@@ -205,7 +226,7 @@ impl MemoryServer {
     }
 
     #[tool(
-        description = "写入或更新一条长期记忆。新增时 type/title 必填；带 id 时省略 scope 会按 id 前缀定位。标题 ≤60 字，正文 ≤1500 字。"
+        description = "写入或更新一条长期记忆。新增时 type/title 必填；带 id 时省略 scope 会按 id 前缀定位。tier=core 常驻正文、index 只注入标题（默认）、archive 不注入。标题 ≤60 字，正文 ≤1500 字。"
     )]
     fn memory_write(&self, Parameters(args): Parameters<WriteArgs>) -> String {
         let id = args.id.as_deref().filter(|id| !id.trim().is_empty());
@@ -236,11 +257,19 @@ impl MemoryServer {
             None if id.is_some() => None,
             None => return "缺少有效的 type（user / feedback / project / reference）。".into(),
         };
+        let tier = match args.tier.as_deref() {
+            None | Some("") => None,
+            Some(value) => match MemoryTier::parse(value) {
+                Some(tier) => Some(tier),
+                None => return "tier 只能是 core / index / archive。".into(),
+            },
+        };
         match self.store.write(
             &scope,
             id,
             MemoryInput {
                 kind,
+                tier,
                 title: args.title,
                 body: args.body,
             },

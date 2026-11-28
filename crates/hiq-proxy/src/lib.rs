@@ -44,14 +44,60 @@ use reqwest::Url;
 use serde_json::json;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
 const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
+const MAX_PRIME_RESPONSE: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimeMode {
+    Off,
+    /// Prime only models whose name contains `deepseek`. This is the user's
+    /// stated target and avoids paying a second prefill on providers whose
+    /// cache semantics are explicit (Anthropic) or absent.
+    Auto,
+    All,
+}
+
+impl PrimeMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "no" => Some(Self::Off),
+            "auto" | "" => Some(Self::Auto),
+            "all" | "on" | "1" | "true" | "yes" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProxyOptions {
+    pub prime: PrimeMode,
+    pub prime_timeout: Duration,
+}
+
+impl Default for ProxyOptions {
+    fn default() -> Self {
+        Self {
+            prime: PrimeMode::Off,
+            prime_timeout: Duration::from_secs(60),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct ProxyState {
@@ -60,6 +106,58 @@ struct ProxyState {
     session_affinity: Option<HeaderValue>,
     client: reqwest::Client,
     requests: Arc<AtomicU64>,
+    prime: PrimeMode,
+    prime_timeout: Duration,
+    warms: Arc<AtomicU64>,
+    warm_failures: Arc<AtomicU64>,
+    cache_state: Arc<Mutex<HashMap<String, CacheObservation>>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CacheObservation {
+    last_hit: bool,
+    miss_streak: u8,
+}
+
+impl ProxyState {
+    /// Measured upstreams fall into two classes:
+    ///
+    /// - normal prefix cache: every request benefits from a warm;
+    /// - one-shot cache (`hub-linuxdo`, measured 2026-11-28): a hit consumes
+    ///   the entry, so the request after a hit misses unless it is warmed.
+    ///
+    /// Warming after a miss is always wasted: that request just wrote the
+    /// entry, so the next real request hits it by itself. Two consecutive
+    /// misses mean the entry did not persist (TTL or routing), so warm again.
+    fn should_prime(&self, key: &str) -> bool {
+        let state = self
+            .cache_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(observation) = state.get(key) else {
+            return true;
+        };
+        observation.last_hit || observation.miss_streak >= 2
+    }
+
+    fn record_cache_hit(&self, key: &str, hit: bool) {
+        let mut state = self
+            .cache_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.len() >= 256 && !state.contains_key(key) {
+            // Session keys are digests; dropping the map only costs one
+            // extra warm per live session and keeps memory bounded.
+            state.clear();
+        }
+        let observation = state.entry(key.to_string()).or_default();
+        observation.last_hit = hit;
+        observation.miss_streak = if hit {
+            0
+        } else {
+            observation.miss_streak.saturating_add(1)
+        };
+    }
 }
 
 /// 启动代理服务，返回实际监听地址。
@@ -72,6 +170,24 @@ pub async fn serve(
     user_agent: impl Into<String>,
     session_affinity: Option<String>,
 ) -> Result<()> {
+    serve_with_options(
+        listener,
+        upstream,
+        user_agent,
+        session_affinity,
+        ProxyOptions::default(),
+    )
+    .await
+}
+
+/// Same as [`serve`], with the cache-prime policy spelled out.
+pub async fn serve_with_options(
+    listener: TcpListener,
+    upstream: Url,
+    user_agent: impl Into<String>,
+    session_affinity: Option<String>,
+    options: ProxyOptions,
+) -> Result<()> {
     let user_agent = HeaderValue::from_str(&user_agent.into())
         .context("user-agent 必须是合法的 HTTP header 值")?;
     let session_affinity = session_affinity
@@ -79,7 +195,7 @@ pub async fn serve(
             HeaderValue::from_str(&value).context("session-affinity 必须是合法的 HTTP header 值")
         })
         .transpose()?;
-    let app = build_router(upstream, user_agent, session_affinity);
+    let app = build_router_with_options(upstream, user_agent, session_affinity, options);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -92,6 +208,20 @@ pub fn build_router(
     user_agent: HeaderValue,
     session_affinity: Option<HeaderValue>,
 ) -> Router {
+    build_router_with_options(
+        upstream,
+        user_agent,
+        session_affinity,
+        ProxyOptions::default(),
+    )
+}
+
+pub fn build_router_with_options(
+    upstream: Url,
+    user_agent: HeaderValue,
+    session_affinity: Option<HeaderValue>,
+    options: ProxyOptions,
+) -> Router {
     let state = Arc::new(ProxyState {
         upstream,
         user_agent,
@@ -101,6 +231,11 @@ pub fn build_router(
             .build()
             .expect("reqwest client 配置固定，不应失败"),
         requests: Arc::new(AtomicU64::new(0)),
+        prime: options.prime,
+        prime_timeout: options.prime_timeout,
+        warms: Arc::new(AtomicU64::new(0)),
+        warm_failures: Arc::new(AtomicU64::new(0)),
+        cache_state: Arc::new(Mutex::new(HashMap::new())),
     });
 
     Router::new()
@@ -116,11 +251,20 @@ async fn health(State(state): State<Arc<ProxyState>>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "upstream": state.upstream.as_str(),
         "user_agent": state.user_agent.to_str().unwrap_or_default(),
-        "session_affinity": state
+        // `session_affinity_prefix` below is only the prefix used when the engine
+        // supplies no explicit id. The value actually sent upstream is derived
+        // per request (explicit session id, otherwise model + system + first
+        // real user anchor); expose that distinction so a constant-looking
+        // prefix cannot be mistaken for a shared cache key.
+        "session_affinity_prefix": state
             .session_affinity
             .as_ref()
             .and_then(|value| value.to_str().ok()),
+        "session_affinity_mode": "explicit-or-derived",
         "requests": state.requests.load(Ordering::Relaxed),
+        "prime": state.prime.as_str(),
+        "warms": state.warms.load(Ordering::Relaxed),
+        "warm_failures": state.warm_failures.load(Ordering::Relaxed),
     }))
 }
 
@@ -207,6 +351,20 @@ async fn forward(
     }
     mirror_native_session_headers(&mut headers, &body);
 
+    let affinity_key = headers
+        .get("x-session-affinity")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("default")
+        .to_string();
+    if parts.method == reqwest::Method::POST
+        && is_prime_path(parts.uri.path())
+        && state.should_prime(&affinity_key)
+    {
+        if let Some(warm_body) = prime_body(&body, state.prime) {
+            prime_upstream(&state, &target, &headers, warm_body).await;
+        }
+    }
+
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .map_err(|error| (StatusCode::BAD_REQUEST, format!("非法 HTTP 方法: {error}")))?;
     let response = state
@@ -241,11 +399,272 @@ async fn forward(
         response_headers.append(name, value);
     }
 
-    let stream = response
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(std::io::Error::other));
-    let body = Body::from_stream(stream);
+    // Tee the response so the proxy learns whether this request hit the
+    // upstream cache. Only the last 64 KiB are kept: usage is the final SSE
+    // frame or the tail of a JSON body, and retaining the whole stream would
+    // make the proxy's memory grow with model output.
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let mut upstream_stream = response.bytes_stream();
+    let tap_state = state.clone();
+    let tap_key = affinity_key.clone();
+    tokio::spawn(async move {
+        let mut tail = Vec::new();
+        while let Some(chunk) = upstream_stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    tail.extend_from_slice(&bytes);
+                    if tail.len() > 64 * 1024 {
+                        let drain = tail.len() - 64 * 1024;
+                        tail.drain(..drain);
+                    }
+                    if tx.send(Ok::<_, std::io::Error>(bytes)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(std::io::Error::other(error))).await;
+                    return;
+                }
+            }
+        }
+        if let Some(hit) = parse_cache_hit(&tail) {
+            tap_state.record_cache_hit(&tap_key, hit);
+        }
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
     Ok((status, response_headers, body).into_response())
+}
+
+/// Only the two OpenAI-compatible completion shapes have a stable
+/// "messages + tools" prefix that a replay can warm. Everything else is
+/// forwarded untouched.
+fn is_prime_path(path: &str) -> bool {
+    path.ends_with("/chat/completions") || path.ends_with("/responses")
+}
+
+/// Build the replay body: byte-for-byte the same request, only the output cap
+/// changes. This is the mechanism Octet implements in
+/// `crates/octet-agent/src/cache_warmer.rs` and pi in
+/// `packages/ai/src/cache-warming.ts`: "the ONLY semantic request change" is
+/// `max_tokens = 1`, because the model must not generate a second answer just
+/// to populate the cache.
+///
+/// The replacement is surgical on purpose. Parsing and re-serializing the body
+/// reorders top-level keys, and the upstream we measured treats that as a
+/// different cache object: a serde-serialized warm missed while a byte-identical
+/// Python-serialized replay hit. Only the digits after the top-level
+/// `max_tokens` / `max_completion_tokens` key are rewritten.
+fn prime_body(body: &[u8], mode: PrimeMode) -> Option<Vec<u8>> {
+    if mode == PrimeMode::Off {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object_mut()?;
+    if mode == PrimeMode::Auto {
+        let model = object
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !model.contains("deepseek") {
+            return None;
+        }
+    }
+    // Dima sends a separate title-generation completion (two messages and no
+    // tools) before the agent turn. Warming it cannot help the conversation
+    // prefix, and it would consume a cache entry and one extra round trip.
+    // Octet/pi warm the agent request itself, so classify by request shape:
+    // a tool-bearing request or a conversation with more than one exchange.
+    let has_tools = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    let has_history = object
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.len() > 2);
+    if !has_tools && !has_history {
+        return None;
+    }
+    // A 1-token request is already a prime; replaying it would recurse on
+    // providers that echo the cap back into the next request.
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if object
+            .get(key)
+            .and_then(Value::as_u64)
+            .is_some_and(|tokens| tokens <= 1)
+        {
+            return None;
+        }
+    }
+    let key = if object.contains_key("max_completion_tokens") {
+        "max_completion_tokens"
+    } else if object.contains_key("max_tokens") {
+        "max_tokens"
+    } else {
+        // No output cap to rewrite means adding one would change the request
+        // shape; leave it alone rather than guess.
+        return None;
+    };
+    let text = std::str::from_utf8(body).ok()?;
+    replace_top_level_number(text, key, "1").map(String::into_bytes)
+}
+
+/// Replace the number that follows a top-level object key without touching
+/// whitespace, key order, or nested objects. A tiny scanner is enough here:
+/// the body is already known to be valid JSON, and the only thing that must be
+/// exact is every byte outside the output cap.
+fn replace_top_level_number(text: &str, key: &str, replacement: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let needle = format!("\"{key}\"").into_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                if depth == 1 && bytes[i..].starts_with(&needle) {
+                    let mut cursor = i + needle.len();
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() && bytes[cursor] == b':' {
+                        cursor += 1;
+                        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                            cursor += 1;
+                        }
+                        let start = cursor;
+                        if cursor < bytes.len()
+                            && (bytes[cursor] == b'-' || bytes[cursor].is_ascii_digit())
+                        {
+                            cursor += 1;
+                            while cursor < bytes.len()
+                                && (bytes[cursor].is_ascii_digit()
+                                    || matches!(bytes[cursor], b'.' | b'e' | b'E' | b'+' | b'-'))
+                            {
+                                cursor += 1;
+                            }
+                            let mut out = String::with_capacity(text.len() + replacement.len());
+                            out.push_str(&text[..start]);
+                            out.push_str(replacement);
+                            out.push_str(&text[cursor..]);
+                            return Some(out);
+                        }
+                    }
+                }
+                in_string = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Read the cache-hit field from the tail of a JSON or SSE response. Returns
+/// `None` when the response carries no usage at all (errors, provider without
+/// usage reporting), so the caller does not overwrite a known state.
+fn parse_cache_hit(tail: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(tail).ok()?;
+    for key in [
+        "cached_tokens",
+        "cache_read_input_tokens",
+        "cacheReadTokens",
+    ] {
+        let Some(index) = text.rfind(key) else {
+            continue;
+        };
+        let rest = text[index + key.len()..].trim_start();
+        let rest = rest.strip_prefix('"').unwrap_or(rest).trim_start();
+        let Some(rest) = rest.strip_prefix(':') else {
+            continue;
+        };
+        let digits = rest
+            .trim_start()
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect::<String>();
+        if !digits.is_empty() {
+            return Some(digits.parse::<u64>().ok()? > 0);
+        }
+    }
+    None
+}
+
+async fn prime_upstream(
+    state: &ProxyState,
+    target: &Url,
+    headers: &reqwest::header::HeaderMap,
+    body: Vec<u8>,
+) {
+    state.warms.fetch_add(1, Ordering::Relaxed);
+    let mut warm_headers = headers.clone();
+    // The User-Agent must stay identical to the real request. Magpie's
+    // upstream pool keys its prompt cache by agent: a warm sent as
+    // `hiq-cache-prime/...` hit 24,320 tokens while the real `hiq/...` request
+    // right after it got 0. The header below is a marker only; it is not part
+    // of the provider's cache key.
+    warm_headers.insert(
+        "x-hiq-cache-prime",
+        reqwest::header::HeaderValue::from_static("1"),
+    );
+    let result = state
+        .client
+        .post(target.clone())
+        .headers(warm_headers)
+        .body(body)
+        .timeout(state.prime_timeout)
+        .send()
+        .await;
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => {
+            state.warm_failures.fetch_add(1, Ordering::Relaxed);
+            eprintln!("[hiq-proxy] cache prime failed: {error}");
+            return;
+        }
+    };
+    let status = response.status();
+    let mut stream = response.bytes_stream();
+    let mut seen = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            state.warm_failures.fetch_add(1, Ordering::Relaxed);
+            eprintln!("[hiq-proxy] cache prime stream failed");
+            return;
+        };
+        seen += chunk.len();
+        if seen >= MAX_PRIME_RESPONSE {
+            break;
+        }
+    }
+    if !status.is_success() {
+        state.warm_failures.fetch_add(1, Ordering::Relaxed);
+        eprintln!("[hiq-proxy] cache prime returned HTTP {}", status.as_u16());
+    }
 }
 
 /// 只在上游没有自带 affinity 时补默认值。OpenCode 一类已经会发
@@ -351,6 +770,15 @@ fn derive_session_affinity(
     hasher.update(b"hiq-session-v1\0");
     hasher.update(model.as_bytes());
     hasher.update(b"\0");
+    // The system block is the other half of the cache prefix. Including it
+    // keeps two threads that start with the same word ("继续") from sharing an
+    // affinity when their roles or project instructions differ.
+    if let Some(system) = value.get("system") {
+        if let Ok(system) = serde_json::to_vec(system) {
+            hasher.update(system);
+        }
+        hasher.update(b"\0");
+    }
     if let Ok(anchor) = serde_json::to_vec(&anchor) {
         hasher.update(anchor);
     }
@@ -412,10 +840,17 @@ const MAX_SESSION_KEY_CHARS: usize = 64;
 /// 不会改写它；因此同一会话每轮算出的摘要相同。
 fn first_user_anchor(value: &Value) -> Option<Value> {
     if let Some(messages) = value.get("messages").and_then(Value::as_array) {
-        if let Some(message) = messages
+        for message in messages
             .iter()
-            .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
         {
+            // Dima puts project/user instructions and environment state in
+            // synthetic user messages before the real prompt. They are
+            // identical across threads, so using them as the affinity anchor
+            // would collapse every thread in a project onto one key.
+            if message_text(message).is_some_and(|text| is_dim_envelope(&text)) {
+                continue;
+            }
             return Some(message.clone());
         }
     }
@@ -427,17 +862,17 @@ fn first_user_anchor(value: &Value) -> Option<Value> {
             }
         }
         if let Some(items) = input.as_array() {
-            if let Some(text) = items
-                .iter()
-                .find(|item| item.get("role").and_then(Value::as_str) == Some("user"))
-                .or_else(|| {
-                    items
-                        .iter()
-                        .find(|item| item.get("type").and_then(Value::as_str) == Some("input_text"))
-                })
-                .and_then(input_item_text)
-            {
-                return Some(Value::String(text));
+            for item in items.iter() {
+                let is_user = item.get("role").and_then(Value::as_str) == Some("user")
+                    || item.get("type").and_then(Value::as_str) == Some("input_text");
+                if !is_user {
+                    continue;
+                }
+                if let Some(text) = input_item_text(item) {
+                    if !is_dim_envelope(&text) {
+                        return Some(Value::String(text));
+                    }
+                }
             }
         }
     }
@@ -448,6 +883,28 @@ fn first_user_anchor(value: &Value) -> Option<Value> {
         }
     }
     None
+}
+
+fn message_text(message: &Value) -> Option<String> {
+    let content = message.get("content")?;
+    if let Some(text) = content.as_str() {
+        return Some(text.to_string());
+    }
+    let parts = content.as_array()?;
+    let text = parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Dima's synthetic envelope. Kept as a prefix check rather than a full parse
+/// because project instructions can be hundreds of kilobytes and this runs on
+/// every request.
+fn is_dim_envelope(text: &str) -> bool {
+    let text = text.trim_start();
+    text.starts_with("<dim-rule") || text.starts_with("<dim-state")
 }
 
 /// Responses API 的 `input` 有两种等价写法：字符串，或
@@ -560,10 +1017,11 @@ async fn shutdown_signal() {
 mod tests {
     use super::{
         derive_session_affinity, first_user_anchor, inject_session_affinity, merge_upstream_path,
-        mirror_native_session_headers, MAX_SESSION_KEY_CHARS,
+        mirror_native_session_headers, parse_cache_hit, prime_body, PrimeMode,
+        MAX_SESSION_KEY_CHARS,
     };
     use reqwest::header::{HeaderMap, HeaderValue};
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn merge_path_does_not_double_version_prefix() {
@@ -719,6 +1177,16 @@ mod tests {
     }
 
     #[test]
+    fn explicit_dim_metadata_session_id_wins_over_prefix_hash() {
+        let key = affinity(json!({
+            "model": "auto/deepseek-v4.1-flash",
+            "metadata": {"sessionId": "05b77e5a-b5e0-47e9-8e6c-0793742dc9d7"},
+            "messages": [{"role": "user", "content": "同一句话"}]
+        }));
+        assert_eq!(key, "hiq-05b77e5a-b5e0-47e9-8e6c-0793742dc9d7");
+    }
+
+    #[test]
     fn malformed_json_falls_back_without_rejecting_the_request() {
         let affinity =
             derive_session_affinity(br#"{"messages":"#, Some(&HeaderValue::from_static("hiq")))
@@ -760,5 +1228,108 @@ mod tests {
             first_user_anchor(&value),
             Some(json!({"role": "user", "content": "the anchor"}))
         );
+    }
+
+    #[test]
+    fn dim_envelopes_do_not_become_the_session_anchor() {
+        let value = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                {"role": "user", "content": "<dim-rule source=\"dim/instructions/project\">same</dim-rule>"},
+                {"role": "user", "content": "<dim-state source=\"dim/environment/clients\">same</dim-state>"},
+                {"role": "user", "content": "修复登录接口"}
+            ]
+        });
+        assert_eq!(
+            first_user_anchor(&value),
+            Some(json!({"role": "user", "content": "修复登录接口"}))
+        );
+    }
+
+    #[test]
+    fn prime_replays_the_same_prefix_with_one_token() {
+        let body = serde_json::to_vec(&json!({
+            "model": "auto/deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "echo"}}],
+            "stream": true,
+            "max_tokens": 4096
+        }))
+        .unwrap();
+        let warm = prime_body(&body, PrimeMode::Auto).unwrap();
+        let value: Value = serde_json::from_slice(&warm).unwrap();
+        assert_eq!(value["max_tokens"], 1);
+        assert_eq!(value["stream"], true);
+        assert_eq!(
+            value["messages"],
+            json!([{"role": "user", "content": "hi"}])
+        );
+    }
+
+    #[test]
+    fn title_generation_without_tools_is_not_primed() {
+        let body = serde_json::to_vec(&json!({
+            "model": "auto/deepseek-v4.1-flash",
+            "messages": [
+                {"role": "system", "content": "Write a short title for this conversation."},
+                {"role": "user", "content": "hi"}
+            ],
+            "stream": true,
+            "max_tokens": 8192
+        }))
+        .unwrap();
+        assert!(prime_body(&body, PrimeMode::Auto).is_none());
+    }
+
+    #[test]
+    fn agent_history_without_tools_is_still_primed() {
+        let body = serde_json::to_vec(&json!({
+            "model": "auto/deepseek-v4.1-flash",
+            "messages": [
+                {"role": "system", "content": "system"},
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "content": "two"}
+            ],
+            "stream": true,
+            "max_tokens": 8192
+        }))
+        .unwrap();
+        let warm = prime_body(&body, PrimeMode::Auto).unwrap();
+        let value: Value = serde_json::from_slice(&warm).unwrap();
+        assert_eq!(value["max_tokens"], 1);
+    }
+
+    #[test]
+    fn prime_only_rewrites_the_top_level_cap() {
+        let body = br#"{"model":"deepseek-v4.1-flash","stream":true,"max_tokens":64,"tools":[{"parameters":{"max_tokens":9}}]}"#;
+        let warm = prime_body(body, PrimeMode::Auto).unwrap();
+        let expected = br#"{"model":"deepseek-v4.1-flash","stream":true,"max_tokens":1,"tools":[{"parameters":{"max_tokens":9}}]}"#;
+        assert_eq!(warm, expected.to_vec());
+    }
+
+    #[test]
+    fn auto_prime_leaves_other_models_alone() {
+        let body = br#"{"model":"claude-sonnet-4","messages":[{"role":"system","content":"s"},{"role":"user","content":"u"},{"role":"assistant","content":"a"}],"max_tokens":64}"#;
+        assert!(prime_body(body, PrimeMode::Auto).is_none());
+        assert!(prime_body(body, PrimeMode::All).is_some());
+        assert!(prime_body(body, PrimeMode::Off).is_none());
+    }
+
+    #[test]
+    fn cache_hit_is_read_from_the_last_sse_usage_frame() {
+        let tail = br#"data: {"choices":[],"usage":{"prompt_tokens":24357,"prompt_tokens_details":{"cached_tokens":24320}}}
+
+data: [DONE]
+"#;
+        assert_eq!(parse_cache_hit(tail), Some(true));
+        let miss =
+            br#"{"usage":{"prompt_tokens":24357,"prompt_tokens_details":{"cached_tokens":0}}}"#;
+        assert_eq!(parse_cache_hit(miss), Some(false));
+    }
+
+    #[test]
+    fn cache_hit_is_unknown_without_usage() {
+        assert_eq!(parse_cache_hit(b"data: [DONE]\n"), None);
+        assert_eq!(parse_cache_hit(br#"{"error":"boom"}"#), None);
     }
 }

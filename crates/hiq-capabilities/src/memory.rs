@@ -8,6 +8,13 @@
 //! The index is the only memory text that enters the system prompt; bodies are
 //! fetched by `memory_read`. That is the same split Deva uses to keep a growing
 //! memory store from changing the cached prefix every turn.
+//!
+//! The three tiers follow Letta Code's core / deferred / recall split
+//! (`letta-ai/letta-code` `src/agent/prompts/letta_root_memfs.md`): `core`
+//! carries a body into every session, `index` only carries the title line, and
+//! `archive` is never injected — it is listed on demand with `memory_read`.
+//! All three share Deva's existing character budget, so adding a tier cannot
+//! raise the per-session prompt cost.
 
 use std::{
     fs,
@@ -26,6 +33,34 @@ pub const MEMORY_MAX_ENTRIES: usize = 100;
 pub const MEMORY_INDEX_BUDGET: usize = 4000;
 pub const PROJECT_MEMORY_MAX_ENTRIES: usize = 60;
 pub const PROJECT_MEMORY_INDEX_BUDGET: usize = 3000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryTier {
+    Core,
+    #[default]
+    Index,
+    Archive,
+}
+
+impl MemoryTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Core => "核心",
+            Self::Index => "索引",
+            Self::Archive => "归档",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "core" => Some(Self::Core),
+            "index" => Some(Self::Index),
+            "archive" => Some(Self::Archive),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +136,8 @@ pub struct MemoryEntry {
     pub id: String,
     #[serde(rename = "type")]
     pub kind: MemoryType,
+    #[serde(default)]
+    pub tier: MemoryTier,
     pub title: String,
     #[serde(default)]
     pub body: String,
@@ -119,6 +156,7 @@ struct MemoryFile {
 #[derive(Debug, Clone, Default)]
 pub struct MemoryInput {
     pub kind: Option<MemoryType>,
+    pub tier: Option<MemoryTier>,
     pub title: Option<String>,
     pub body: Option<String>,
 }
@@ -258,26 +296,7 @@ impl MemoryStore {
             if entries.is_empty() {
                 continue;
             }
-            let mut lines = Vec::new();
-            let mut omitted = 0;
-            let mut used = 0;
-            for entry in entries {
-                let line = format_line(&entry);
-                let length = chars(&line);
-                if used + length > scope.budget() {
-                    omitted += 1;
-                    continue;
-                }
-                used += length;
-                lines.push(line);
-            }
-            let mut section = format!("【{}】\n{}", scope.label(), lines.join("\n"));
-            if omitted > 0 {
-                section.push_str(&format!(
-                    "\n（另有 {omitted} 条超出索引预算未列出，可用 memory_read 查看全部。）"
-                ));
-            }
-            sections.push(section);
+            sections.push(render_scope(&scope, &entries));
         }
         if sections.is_empty() {
             return Ok(None);
@@ -308,6 +327,10 @@ impl MemoryStore {
             .kind
             .or_else(|| hit.map(|index| entries[index].kind))
             .ok_or_else(|| MemoryError::Invalid("缺少有效的类型 type".into()))?;
+        let tier = input
+            .tier
+            .or_else(|| hit.map(|index| entries[index].tier))
+            .unwrap_or_default();
         let title = normalize_title(
             input
                 .title
@@ -353,18 +376,22 @@ impl MemoryStore {
             }
             return Err(MemoryError::Duplicate(twin.id.clone()));
         }
-        let current_line = hit.map(|index| chars(&format_line(&entries[index])));
-        let next_line = chars(&format!(
-            "- [{id}] {} · {title}",
-            kind.label(),
-            id = id.unwrap_or("m_00000000")
-        ));
+        let current_line = hit.map(|index| rendered_chars(&entries[index]));
+        let next_line = rendered_chars(&MemoryEntry {
+            id: id.unwrap_or("m_00000000").to_string(),
+            kind,
+            tier,
+            title: title.clone(),
+            body: body.clone(),
+            created_at: 0,
+            updated_at: 0,
+        });
         if let Some(index) = hit {
             let used = entries
                 .iter()
                 .enumerate()
                 .filter(|(other, _)| *other != index)
-                .map(|(_, entry)| chars(&format_line(entry)))
+                .map(|(_, entry)| rendered_chars(entry))
                 .sum::<usize>()
                 + next_line;
             let grew = current_line.is_some_and(|current| next_line > current);
@@ -373,6 +400,7 @@ impl MemoryStore {
             }
             let entry = &mut entries[index];
             entry.kind = kind;
+            entry.tier = tier;
             entry.title = title;
             entry.body = body;
             entry.updated_at = now;
@@ -390,16 +418,13 @@ impl MemoryStore {
         let entry = MemoryEntry {
             id: id.clone(),
             kind,
+            tier,
             title,
             body,
             created_at: now,
             updated_at: now,
         };
-        let used = entries
-            .iter()
-            .map(|entry| chars(&format_line(entry)))
-            .sum::<usize>()
-            + chars(&format_line(&entry));
+        let used = entries.iter().map(rendered_chars).sum::<usize>() + rendered_chars(&entry);
         if used > scope.budget() {
             return Err(MemoryError::Budget(scope.label(), used, scope.budget()));
         }
@@ -441,6 +466,95 @@ pub fn format_line(entry: &MemoryEntry) -> String {
     format!("- [{}] {} · {}", entry.id, entry.kind.label(), entry.title)
 }
 
+/// Core entries are the only ones whose body enters the prompt. Indenting the
+/// body keeps it visually attached to its id without inventing a second
+/// serialization format.
+fn format_core(entry: &MemoryEntry) -> String {
+    let body = entry.body.replace('\n', "\n  ");
+    format!(
+        "- [{}] {} · {}\n  {}",
+        entry.id,
+        entry.kind.label(),
+        entry.title,
+        body
+    )
+}
+
+/// Character cost of an entry in the injected prompt. Archive entries cost
+/// nothing because they are never rendered; this is what the write-time budget
+/// check has to use, otherwise promoting an entry to `core` would silently
+/// exceed Deva's index budget.
+fn rendered_chars(entry: &MemoryEntry) -> usize {
+    match entry.tier {
+        MemoryTier::Core => chars(&format_core(entry)),
+        MemoryTier::Index => chars(&format_line(entry)),
+        MemoryTier::Archive => 0,
+    }
+}
+
+fn render_scope(scope: &MemoryScope, entries: &[MemoryEntry]) -> String {
+    let budget = scope.budget();
+    let mut lines = Vec::new();
+    let mut used = 0;
+    let mut omitted = 0;
+
+    // Core first: it is the tier the user explicitly asked to keep resident.
+    // If a body cannot fit, degrade that entry to its title line rather than
+    // dropping it — losing an id is worse than losing its prose.
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.tier == MemoryTier::Core)
+    {
+        let rendered = format_core(entry);
+        if used + chars(&rendered) <= budget {
+            used += chars(&rendered);
+            lines.push(rendered);
+            continue;
+        }
+        let line = format_line(entry);
+        if used + chars(&line) <= budget {
+            used += chars(&line);
+            lines.push(line);
+        } else {
+            omitted += 1;
+        }
+    }
+
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.tier == MemoryTier::Index)
+    {
+        let line = format_line(entry);
+        if used + chars(&line) <= budget {
+            used += chars(&line);
+            lines.push(line);
+        } else {
+            omitted += 1;
+        }
+    }
+
+    let archive = entries
+        .iter()
+        .filter(|entry| entry.tier == MemoryTier::Archive)
+        .count();
+    let mut section = format!("【{}】", scope.label());
+    if !lines.is_empty() {
+        section.push('\n');
+        section.push_str(&lines.join("\n"));
+    }
+    if omitted > 0 {
+        section.push_str(&format!(
+            "\n（另有 {omitted} 条超出索引预算未列出，可用 memory_read 查看全部。）"
+        ));
+    }
+    if archive > 0 {
+        section.push_str(&format!(
+            "\n（另有 {archive} 条归档记忆未注入；memory_read 不带 ids 时加 tier=\"archive\" 可列出。）"
+        ));
+    }
+    section
+}
+
 pub fn scope_kind(id: &str) -> Option<&'static str> {
     if id.starts_with("m_") {
         Some("global")
@@ -480,8 +594,11 @@ fn memory_rules(role_id: Option<&str>, has_project: bool) -> String {
     let role = role_id.unwrap_or("默认");
     format!(
         "【长期记忆】你有全局记忆、角色记忆（{role}）{}。\n\
+         记忆分三层：core 常驻正文、index 只列标题、archive 不注入（只按需列标题）。\
          下面的方括号里是记忆 id；需要正文时调用 memory_read 带 ids 读取，\
-         写入或更新调用 memory_write，删除调用 memory_delete。\n\
+         写入或更新调用 memory_write（用 tier 指定层，默认 index），删除调用 memory_delete。\n\
+         core 只放每次对话都必须遵守的稳定偏好，正文会占用固定的 4000/3000 字预算；\
+         普通事实用 index，过时但可能还要查的用 archive。\n\
          记到哪一层：对所有人都成立 → global；只对当前角色成立 → role；只对当前项目成立 → project。\n\
          标题只能是一句话，正文不超过 {MEMORY_BODY_MAX} 字；不得记录密码、密钥、令牌等敏感信息或一次性任务细节。\n\
          记忆可能过时：用到其中提到的文件、命令、路径前先核实；与用户当前要求或代码现状冲突时以现状为准。",
@@ -587,6 +704,7 @@ mod tests {
                 None,
                 MemoryInput {
                     kind: Some(MemoryType::User),
+                    tier: None,
                     title: Some("用户偏好中文回复".into()),
                     body: Some("默认中文，代码用英文".into()),
                 },
@@ -599,6 +717,7 @@ mod tests {
                 None,
                 MemoryInput {
                     kind: Some(MemoryType::Feedback),
+                    tier: None,
                     title: Some("审查先看边界".into()),
                     body: Some("先检查空值和并发".into()),
                 },
@@ -611,6 +730,7 @@ mod tests {
                 None,
                 MemoryInput {
                     kind: Some(MemoryType::Project),
+                    tier: None,
                     title: Some("桌面层使用 Dima".into()),
                     body: Some("Dima 是权威会话内核".into()),
                 },
@@ -653,6 +773,7 @@ mod tests {
                 None,
                 MemoryInput {
                     kind: Some(MemoryType::User),
+                    tier: None,
                     title: Some("token".into()),
                     body: Some("Bearer abcdef".into()),
                 },
@@ -665,6 +786,7 @@ mod tests {
                 None,
                 MemoryInput {
                     kind: Some(MemoryType::User),
+                    tier: None,
                     title: Some("x".repeat(MEMORY_TITLE_MAX + 1)),
                     body: None,
                 },
@@ -684,6 +806,7 @@ mod tests {
                 None,
                 MemoryInput {
                     kind: Some(MemoryType::Project),
+                    tier: None,
                     title: Some("同一主题".into()),
                     body: Some("一".into()),
                 },
@@ -695,6 +818,7 @@ mod tests {
                 None,
                 MemoryInput {
                     kind: Some(MemoryType::Project),
+                    tier: None,
                     title: Some("同一主题".into()),
                     body: Some("二".into()),
                 },
@@ -724,6 +848,7 @@ mod tests {
             .map(|index| MemoryEntry {
                 id: format!("p_{index:08}"),
                 kind: MemoryType::Project,
+                tier: MemoryTier::Index,
                 title: format!("entry {index:03} {}", "x".repeat(50)),
                 body: "body".into(),
                 created_at: 1,
@@ -733,7 +858,59 @@ mod tests {
         store.save(&scope, &entries).unwrap();
         let block = store.index_block(None, Some(&root)).unwrap().unwrap();
         assert!(block.contains("超出索引预算"));
-        assert!(chars(&block) < PROJECT_MEMORY_INDEX_BUDGET + 500);
+        // The block includes the fixed rules preamble; the budget only governs
+        // the scope section. Assert the part the budget actually controls.
+        let section = block.split("【项目记忆").nth(1).expect("project section");
+        assert!(chars(section) < PROJECT_MEMORY_INDEX_BUDGET + 300);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tiers_control_what_enters_the_prompt() {
+        let (store, root) = temp_store("tiers");
+        let scope = MemoryScope::Global;
+        let core = store
+            .write(
+                &scope,
+                None,
+                MemoryInput {
+                    kind: Some(MemoryType::User),
+                    tier: Some(MemoryTier::Core),
+                    title: Some("始终用中文".into()),
+                    body: Some("代码和命令保持英文。".into()),
+                },
+            )
+            .unwrap();
+        let index = store
+            .write(
+                &scope,
+                None,
+                MemoryInput {
+                    kind: Some(MemoryType::Project),
+                    tier: Some(MemoryTier::Index),
+                    title: Some("当前底座是 Dima".into()),
+                    body: Some("正文只在需要时读取。".into()),
+                },
+            )
+            .unwrap();
+        let archive = store
+            .write(
+                &scope,
+                None,
+                MemoryInput {
+                    kind: Some(MemoryType::Reference),
+                    tier: Some(MemoryTier::Archive),
+                    title: Some("旧版引擎路径".into()),
+                    body: Some("/old/engine".into()),
+                },
+            )
+            .unwrap();
+        let block = store.index_block(None, Some(&root)).unwrap().unwrap();
+        assert!(block.contains("代码和命令保持英文。"));
+        assert!(block.contains(&core.entry.id));
+        assert!(block.contains(&index.entry.id));
+        assert!(!block.contains(&archive.entry.id));
+        assert!(block.contains("归档记忆未注入"));
         let _ = fs::remove_dir_all(root);
     }
 }

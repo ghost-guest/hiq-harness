@@ -14,7 +14,8 @@ use std::{
     collections::HashMap,
     env,
     fs::{self, OpenOptions},
-    io::Write as _,
+    io::{Read as _, Write as _},
+    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -24,7 +25,7 @@ use anyhow::{anyhow, Context, Result};
 use hiq_capabilities::{
     external_agent::{AgentKind, AgentPermission, ExternalAgentStore},
     hiq_home,
-    memory::{MemoryInput, MemoryScope, MemoryStore, MemoryType},
+    memory::{MemoryInput, MemoryScope, MemoryStore, MemoryTier, MemoryType},
     persona::{slug, Persona, PersonaSource, PersonaStore},
     plugin_manifest::{PluginManifest, PluginManifestError},
     session_context,
@@ -1148,6 +1149,7 @@ fn discover_sidecar(executable_dir: &Path, binary_name: &str) -> Option<PathBuf>
     let env_name = match binary_name {
         "hiq-memory-mcp" => "HIQ_MEMORY_MCP",
         "hiq-tools-mcp" => "HIQ_TOOLS_MCP",
+        "hiq-proxy" => "HIQ_PROXY_BIN",
         _ => "",
     };
     if let Some(bin) = (!env_name.is_empty())
@@ -1184,6 +1186,210 @@ fn discover_model_config(executable_dir: &Path, root: &Path) -> Option<PathBuf> 
     None
 }
 
+/// Default loopback port for the cache proxy. One proxy is started per
+/// distinct provider base URL; `HIQ_CACHE_PROXY_PORT` moves the block.
+const CACHE_PROXY_BASE_PORT: u16 = 3437;
+
+/// Rewrite every provider to a loopback cache proxy and return the runtime
+/// config Dima should be started with.
+///
+/// The proxy is HIQ's own Rust process, so this keeps the promise that cache
+/// behaviour lives in the harness rather than in a provider or relay: the only
+/// thing that changes upstream is an extra prefill request with
+/// `max_tokens = 1` (Octet `cache_warmer.rs`, pi `cache-warming.ts`).
+async fn prepare_runtime_model_config(
+    root: &Path,
+    original: &Path,
+    executable_dir: &Path,
+    user_agent: &str,
+) -> Result<Option<PathBuf>> {
+    let text = fs::read_to_string(original)
+        .with_context(|| format!("read model config {}", original.display()))?;
+    let mut value: Value = serde_json::from_str(&text)
+        .with_context(|| format!("parse model config {}", original.display()))?;
+    let Some(providers) = value.get_mut("providers").and_then(Value::as_array_mut) else {
+        return Ok(None);
+    };
+    let base_port = env::var("HIQ_CACHE_PROXY_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(CACHE_PROXY_BASE_PORT);
+    let mut proxies: HashMap<String, (u16, String)> = HashMap::new();
+    let mut next_port = base_port;
+    let mut changed = false;
+    for provider in providers.iter_mut() {
+        let Some(base_url) = provider
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let (port, proxy_base) = if let Some(hit) = proxies.get(&base_url) {
+            hit.clone()
+        } else {
+            let port = next_port;
+            next_port = next_port
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("cache proxy port overflow"))?;
+            let proxy_base =
+                ensure_cache_proxy(root, &base_url, port, executable_dir, user_agent).await?;
+            proxies.insert(base_url.clone(), (port, proxy_base.clone()));
+            (port, proxy_base)
+        };
+        let _ = port;
+        provider["baseUrl"] = Value::String(format!("{proxy_base}{}", url_path(&base_url)));
+        changed = true;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let runtime = root.join("dima-models.runtime.json");
+    let temporary = runtime.with_extension("json.tmp");
+    fs::write(&temporary, serde_json::to_vec_pretty(&value)?)
+        .with_context(|| format!("write runtime model config {}", temporary.display()))?;
+    fs::rename(&temporary, &runtime)
+        .with_context(|| format!("replace runtime model config {}", runtime.display()))?;
+    Ok(Some(runtime))
+}
+
+fn url_path(value: &str) -> &str {
+    let after_scheme = value
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(value);
+    match after_scheme.find('/') {
+        Some(index) => &after_scheme[index..],
+        None => "",
+    }
+}
+
+/// Reuse a healthy same-version proxy, replace a stale one, and refuse to
+/// steal a port owned by something else.
+async fn ensure_cache_proxy(
+    root: &Path,
+    upstream: &str,
+    port: u16,
+    executable_dir: &Path,
+    user_agent: &str,
+) -> Result<String> {
+    let expected = format!("http://127.0.0.1:{port}");
+    let state_path = root.join(format!("cache-proxy-{port}.json"));
+    if let Some(health) = proxy_health(port).await {
+        let same_version =
+            health.get("version").and_then(Value::as_str) == Some(env!("CARGO_PKG_VERSION"));
+        let same_upstream = health.get("upstream").and_then(Value::as_str) == Some(upstream);
+        if same_version && same_upstream {
+            return Ok(health
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or(&expected)
+                .to_string());
+        }
+        if let Some(pid) = health.get("pid").and_then(Value::as_u64) {
+            kill_pid(pid);
+        }
+        wait_port_closed(port).await;
+    } else if port_open(port).await {
+        return Err(anyhow!(
+            "cache proxy port {port} is occupied by a non-HIQ process"
+        ));
+    }
+
+    let binary = discover_sidecar(executable_dir, "hiq-proxy").ok_or_else(|| {
+        anyhow!(
+            "hiq-proxy not found next to {}; set HIQ_PROXY_BIN",
+            executable_dir.display()
+        )
+    })?;
+    let log_path = root.join("cache-proxy.log");
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("open cache proxy log {}", log_path.display()))?;
+    let stderr = log
+        .try_clone()
+        .with_context(|| format!("clone cache proxy log {}", log_path.display()))?;
+    let prime = env::var("HIQ_CACHE_PRIME").unwrap_or_else(|_| "auto".to_string());
+    Command::new(&binary)
+        .arg("--listen")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("--upstream")
+        .arg(upstream)
+        .arg("--user-agent")
+        .arg(user_agent)
+        .arg("--session-affinity")
+        .arg("hiq")
+        .arg("--prime")
+        .arg(&prime)
+        .arg("--state-file")
+        .arg(&state_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .with_context(|| format!("start cache proxy {}", binary.display()))?;
+
+    for _ in 0..50 {
+        if proxy_health(port).await.is_some() {
+            return Ok(expected);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(anyhow!(
+        "cache proxy did not answer on {port} within 5s; see {}",
+        log_path.display()
+    ))
+}
+
+async fn proxy_health(port: u16) -> Option<Value> {
+    tokio::task::spawn_blocking(move || proxy_health_blocking(port))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn proxy_health_blocking(port: u16) -> Option<Value> {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(300)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(800)))
+        .ok()?;
+    stream
+        .write_all(b"GET /__hiq/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .ok()?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).ok()?;
+    let body = response.split("\r\n\r\n").nth(1)?;
+    serde_json::from_str(body).ok()
+}
+
+async fn port_open(port: u16) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn wait_port_closed(port: u16) {
+    for _ in 0..40 {
+        if !port_open(port).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn kill_pid(pid: u64) {
+    let _ = Command::new("/bin/kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+}
+
 /// Start Dima's App Server before opening the bridge connection. The packaged
 /// app is double-clicked from Finder, so there is no terminal script to start a
 /// daemon first. Keeping this in the bridge also makes `cargo run` and the
@@ -1205,6 +1411,28 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
     fs::create_dir_all(&root)
         .with_context(|| format!("create HIQ Dima root {}", root.display()))?;
     let identity_path = root.join("identity");
+    let original_config = discover_model_config(executable_dir, &root);
+    let model_config = match original_config.as_deref() {
+        Some(original) => {
+            match prepare_runtime_model_config(&root, original, executable_dir, &user_agent).await {
+                Ok(Some(runtime)) => runtime,
+                Ok(None) => original.to_path_buf(),
+                Err(error) => {
+                    eprintln!(
+                        "[orbit-dim-bridge] cache proxy disabled, using {}: {error:#}",
+                        original.display()
+                    );
+                    original.to_path_buf()
+                }
+            }
+        }
+        None => PathBuf::new(),
+    };
+    let identity = if model_config.as_os_str().is_empty() {
+        user_agent.clone()
+    } else {
+        format!("{user_agent}\n{}", model_config.display())
+    };
 
     if tokio::net::UnixStream::connect(socket).await.is_ok() {
         // A staged HIQ update lives at a stable launcher path. If that path now
@@ -1230,19 +1458,27 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
         }
         if tokio::net::UnixStream::connect(socket).await.is_ok() {
             let recorded = fs::read_to_string(&identity_path).unwrap_or_default();
-            if recorded.trim() != user_agent {
+            if recorded.trim() != identity.trim() {
                 match stop_daemon_if_idle(socket).await {
                     Ok(()) => eprintln!(
-                        "[orbit-dim-bridge] restarted idle Dima daemon to apply User-Agent {user_agent}"
+                        "[orbit-dim-bridge] restarted idle Dima daemon to apply identity/cache config"
                     ),
-                    Err(error) => eprintln!(
-                        "[orbit-dim-bridge] kept running Dima daemon with stale identity: {error:#}"
-                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "[orbit-dim-bridge] kept running Dima daemon with stale identity: {error:#}"
+                        );
+                        // Do not record the new identity here. The daemon is
+                        // still using the old model config, so pretending it
+                        // matches would make every later launch skip the
+                        // upgrade. Keep the stale marker and retry when the
+                        // daemon is idle.
+                        return Ok(());
+                    }
                 }
             }
         }
         if tokio::net::UnixStream::connect(socket).await.is_ok() {
-            let _ = fs::write(&identity_path, format!("{user_agent}\n"));
+            let _ = fs::write(&identity_path, format!("{identity}\n"));
             return Ok(());
         }
     }
@@ -1253,11 +1489,11 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
             executable.display()
         )
     })?;
-    let model_config = discover_model_config(executable_dir, &root).ok_or_else(|| {
-        anyhow!(
+    if model_config.as_os_str().is_empty() {
+        return Err(anyhow!(
             "Dima daemon is not running and no model config was found; set HIQ_DIM_MODEL_CONFIG"
-        )
-    })?;
+        ));
+    }
 
     fs::create_dir_all(&home).with_context(|| format!("create Dima home {}", home.display()))?;
     if let Some(parent) = socket.parent() {
@@ -1303,7 +1539,7 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
     let mut child = child;
     loop {
         if tokio::net::UnixStream::connect(socket).await.is_ok() {
-            let _ = fs::write(&identity_path, format!("{user_agent}\n"));
+            let _ = fs::write(&identity_path, format!("{identity}\n"));
             return Ok(());
         }
         if let Some(status) = child.try_wait()? {
@@ -1572,14 +1808,27 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
             let kind = params
                 .get("type")
                 .and_then(Value::as_str)
-                .and_then(MemoryType::parse)
-                .ok_or_else(|| anyhow!("memory.write 需要 type=user|feedback|project|reference"))?;
+                .and_then(MemoryType::parse);
+            let tier = params
+                .get("tier")
+                .and_then(Value::as_str)
+                .map(|value| {
+                    MemoryTier::parse(value)
+                        .ok_or_else(|| anyhow!("memory.write 的 tier 只能是 core|index|archive"))
+                })
+                .transpose()?;
             let id = params.get("id").and_then(Value::as_str);
+            if kind.is_none() && id.is_none() {
+                return Err(anyhow!(
+                    "memory.write 需要 type=user|feedback|project|reference"
+                ));
+            }
             let write = store.write(
                 &scope,
                 id,
                 MemoryInput {
-                    kind: Some(kind),
+                    kind,
+                    tier,
                     title: params
                         .get("title")
                         .and_then(Value::as_str)
