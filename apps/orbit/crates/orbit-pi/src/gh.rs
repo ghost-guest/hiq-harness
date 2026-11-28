@@ -340,6 +340,69 @@ pub fn list_issues(cwd: &Path, filter: &IssueFilter) -> Result<Vec<GhIssue>, Str
     parse_json(&run(cwd, &args)?)
 }
 
+/// The repository's `owner/name`, as `gh` resolves it for `cwd`. The Git
+/// button keys what the user has seen by it, so every clone and worktree of
+/// one repository shares that state.
+pub fn repo_name(cwd: &Path) -> Result<String, String> {
+    let name = run(
+        cwd,
+        &[
+            "repo",
+            "view",
+            "--json",
+            "nameWithOwner",
+            "--jq",
+            ".nameWithOwner",
+        ],
+    )?;
+    let name = name.trim();
+    if name.is_empty() {
+        Err(tr!("git_activity.no_repository"))
+    } else {
+        Ok(name.to_owned())
+    }
+}
+
+/// When each open issue (or pull request) was opened, and by whom — the
+/// newest 50, which is all the Git button's "new" count reads. Asks for two
+/// fields only, so the background check stays one small request per list.
+pub fn open_stamps(
+    cwd: &Path,
+    kind: crate::git_activity::Kind,
+) -> Result<Vec<crate::git_activity::Stamp>, String> {
+    #[derive(Deserialize)]
+    struct Row {
+        #[serde(rename = "createdAt", default)]
+        created_at: String,
+        #[serde(default)]
+        author: Option<GhUser>,
+    }
+    let noun = match kind {
+        crate::git_activity::Kind::Issues => "issue",
+        crate::git_activity::Kind::Pulls => "pr",
+    };
+    let rows: Vec<Row> = parse_json(&run(
+        cwd,
+        &[
+            noun,
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            "50",
+            "--json",
+            "createdAt,author",
+        ],
+    )?)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| crate::git_activity::Stamp {
+            created_at: row.created_at,
+            author: row.author.map(|author| author.login),
+        })
+        .collect())
+}
+
 /// One issue with its comments.
 pub fn view_issue(cwd: &Path, number: u64) -> Result<GhIssue, String> {
     let number = number.to_string();
@@ -1019,26 +1082,32 @@ impl GhPull {
 
     /// The overall CI state, or `None` when the PR has no checks.
     pub fn checks_summary(&self) -> Option<CheckBucket> {
-        if self.checks.is_empty() {
-            return None;
+        checks_rollup(&self.checks)
+    }
+}
+
+/// The overall CI state of a set of checks: any failure wins, then anything
+/// still running, then a pass; `None` when there are no checks at all.
+pub fn checks_rollup(checks: &[GhCheck]) -> Option<CheckBucket> {
+    if checks.is_empty() {
+        return None;
+    }
+    let mut pending = false;
+    let mut passed = false;
+    for check in checks {
+        match check.bucket_kind() {
+            CheckBucket::Failed => return Some(CheckBucket::Failed),
+            CheckBucket::Pending => pending = true,
+            CheckBucket::Passed => passed = true,
+            _ => {}
         }
-        let mut pending = false;
-        let mut passed = false;
-        for check in &self.checks {
-            match check.bucket_kind() {
-                CheckBucket::Failed => return Some(CheckBucket::Failed),
-                CheckBucket::Pending => pending = true,
-                CheckBucket::Passed => passed = true,
-                _ => {}
-            }
-        }
-        if pending {
-            Some(CheckBucket::Pending)
-        } else if passed {
-            Some(CheckBucket::Passed)
-        } else {
-            Some(CheckBucket::Skipped)
-        }
+    }
+    if pending {
+        Some(CheckBucket::Pending)
+    } else if passed {
+        Some(CheckBucket::Passed)
+    } else {
+        Some(CheckBucket::Skipped)
     }
 }
 
@@ -1259,8 +1328,269 @@ pub fn checkout_pull(cwd: &Path, number: u64) -> Result<String, String> {
     Ok(tr!("git_panel.gh_pr_checked_out"))
 }
 
+// ── Commit → pull requests and checks ─────────────────────────────────────
+
+/// A pull request a commit belongs to, as GitHub associates them (the PR that
+/// introduced it, or the one that merged it).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommitPull {
+    pub number: u64,
+    pub title: String,
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    pub state: String,
+    pub is_draft: bool,
+    pub url: String,
+    pub author: Option<String>,
+    /// Who pressed merge on GitHub. Git itself never records who pushed a
+    /// commit; this is the closest fact GitHub keeps, so it is labeled as such.
+    pub merged_by: Option<String>,
+    pub head_ref: String,
+    pub base_ref: String,
+}
+
+impl CommitPull {
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("open")
+    }
+
+    pub fn is_merged(&self) -> bool {
+        self.state.eq_ignore_ascii_case("merged")
+    }
+}
+
+/// What GitHub knows about one commit: its pull requests and its CI checks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommitGithub {
+    pub pulls: Vec<CommitPull>,
+    pub checks: Vec<GhCheck>,
+}
+
+const COMMIT_GITHUB_QUERY: &str = "query($owner:String!,$name:String!,$oid:GitObjectID!){repository(owner:$owner,name:$name){object(oid:$oid){... on Commit{associatedPullRequests(first:5){nodes{number title state isDraft url headRefName baseRefName author{login} mergedBy{login}}} statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl description}}}}}}}}";
+
+/// The pull requests and checks for `oid` in `owner/name`, in one GraphQL
+/// round trip through `gh api`. A commit GitHub has never seen (local only,
+/// not pushed) comes back empty, not as an error.
+pub fn commit_github(
+    cwd: &Path,
+    owner: &str,
+    name: &str,
+    oid: &str,
+) -> Result<CommitGithub, String> {
+    let query = format!("query={COMMIT_GITHUB_QUERY}");
+    let owner = format!("owner={owner}");
+    let name = format!("name={name}");
+    let oid = format!("oid={oid}");
+    let raw = run(
+        cwd,
+        &[
+            "api", "graphql", "-f", &query, "-f", &owner, "-f", &name, "-f", &oid,
+        ],
+    )?;
+    parse_commit_github(&raw)
+}
+
+/// Parse [`commit_github`]'s response. Every field GitHub may send as `null`
+/// (an in-progress run's conclusion, a deleted author) is optional here.
+pub fn parse_commit_github(raw: &str) -> Result<CommitGithub, String> {
+    #[derive(Deserialize, Default)]
+    struct Login {
+        login: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawPull {
+        number: u64,
+        title: Option<String>,
+        state: Option<String>,
+        is_draft: Option<bool>,
+        url: Option<String>,
+        head_ref_name: Option<String>,
+        base_ref_name: Option<String>,
+        author: Option<Login>,
+        merged_by: Option<Login>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RawCheck {
+        name: Option<String>,
+        status: Option<String>,
+        conclusion: Option<String>,
+        details_url: Option<String>,
+        context: Option<String>,
+        state: Option<String>,
+        target_url: Option<String>,
+        description: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Nodes<T> {
+        #[serde(default = "Vec::new")]
+        nodes: Vec<Option<T>>,
+    }
+    #[derive(Deserialize)]
+    struct Rollup {
+        contexts: Option<Nodes<RawCheck>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Commit {
+        associated_pull_requests: Option<Nodes<RawPull>>,
+        status_check_rollup: Option<Rollup>,
+    }
+    #[derive(Deserialize)]
+    struct Repo {
+        object: Option<Commit>,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        repository: Option<Repo>,
+    }
+    #[derive(Deserialize)]
+    struct Envelope {
+        data: Option<Data>,
+    }
+
+    let envelope: Envelope = parse_json(raw)?;
+    let Some(commit) = envelope
+        .data
+        .and_then(|data| data.repository)
+        .and_then(|repo| repo.object)
+    else {
+        return Ok(CommitGithub::default());
+    };
+    let login = |who: Option<Login>| who.and_then(|who| who.login).filter(|l| !l.is_empty());
+    let pulls = commit
+        .associated_pull_requests
+        .map(|nodes| nodes.nodes)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|pull| CommitPull {
+            number: pull.number,
+            title: pull.title.unwrap_or_default(),
+            state: pull.state.unwrap_or_default(),
+            is_draft: pull.is_draft.unwrap_or(false),
+            url: pull.url.unwrap_or_default(),
+            author: login(pull.author),
+            merged_by: login(pull.merged_by),
+            head_ref: pull.head_ref_name.unwrap_or_default(),
+            base_ref: pull.base_ref_name.unwrap_or_default(),
+        })
+        .collect();
+    let checks = commit
+        .status_check_rollup
+        .and_then(|rollup| rollup.contexts)
+        .map(|nodes| nodes.nodes)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|check| GhCheck {
+            name: check.name.unwrap_or_default(),
+            context: check.context.unwrap_or_default(),
+            state: check.state.unwrap_or_default(),
+            status: check.status.unwrap_or_default(),
+            conclusion: check.conclusion.unwrap_or_default(),
+            description: check.description.unwrap_or_default(),
+            details_url: check.details_url.unwrap_or_default(),
+            target_url: check.target_url.unwrap_or_default(),
+            ..GhCheck::default()
+        })
+        .collect();
+    Ok(CommitGithub { pulls, checks })
+}
+
+/// `owner/name` of a GitHub repository URL (`https://github.com/o/r`, with
+/// or without `.git` or a trailing slash). `None` for any other host or shape,
+/// so a fork that points its manifest elsewhere never stars the wrong repo.
+pub fn github_repo_slug(url: &str) -> Option<(String, String)> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.host_str()? != "github.com" {
+        return None;
+    }
+    let mut parts = parsed.path_segments()?.filter(|part| !part.is_empty());
+    let owner = parts.next()?;
+    let name = parts.next()?.trim_end_matches(".git");
+    if parts.next().is_some() || owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    Some((owner.to_string(), name.to_string()))
+}
+
+/// `gh api` answers a missing resource on stderr with `(HTTP 404)`. For
+/// `/user/starred/…` that is GitHub's "not starred", not a failure.
+fn is_not_found(stderr: &str) -> bool {
+    stderr.contains("HTTP 404")
+}
+
+/// Classify the starred probe's outcome: 204 (success) is starred, 404 is not;
+/// anything else — gh missing, signed out, a token without the scope — is an
+/// error the caller reads as "cannot star from here".
+fn starred_from(result: Result<String, String>) -> Result<bool, String> {
+    match result {
+        Ok(_) => Ok(true),
+        Err(error) if is_not_found(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the account `gh` is signed in to has starred `owner/name`.
+/// Blocking: run it off the UI thread.
+pub fn repo_starred(owner: &str, name: &str) -> Result<bool, String> {
+    let path = format!("/user/starred/{owner}/{name}");
+    starred_from(run(&std::env::temp_dir(), &["api", path.as_str()]))
+}
+
+/// Star (`true`) or unstar `owner/name` as the signed-in `gh` account. Both
+/// are idempotent on GitHub's side. Blocking: run it off the UI thread.
+pub fn set_repo_starred(owner: &str, name: &str, starred: bool) -> Result<(), String> {
+    let path = format!("/user/starred/{owner}/{name}");
+    let method = if starred { "PUT" } else { "DELETE" };
+    run(
+        &std::env::temp_dir(),
+        &["api", "--method", method, path.as_str()],
+    )
+    .map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn github_repo_slug_reads_owner_and_name() {
+        let slug = |url: &str| super::github_repo_slug(url);
+        let pair = |o: &str, n: &str| Some((o.to_string(), n.to_string()));
+        assert_eq!(
+            slug("https://github.com/imrj05/orbit"),
+            pair("imrj05", "orbit")
+        );
+        assert_eq!(
+            slug("https://github.com/imrj05/orbit/"),
+            pair("imrj05", "orbit")
+        );
+        assert_eq!(
+            slug("https://github.com/imrj05/orbit.git"),
+            pair("imrj05", "orbit")
+        );
+        assert_eq!(slug("https://gitlab.com/imrj05/orbit"), None);
+        assert_eq!(slug("https://github.com/imrj05"), None);
+        assert_eq!(slug("https://github.com/imrj05/orbit/issues"), None);
+        assert_eq!(slug("not a url"), None);
+    }
+
+    #[test]
+    fn starred_probe_reads_404_as_not_starred() {
+        assert_eq!(super::starred_from(Ok(String::new())), Ok(true));
+        assert_eq!(
+            super::starred_from(Err("gh: Not Found (HTTP 404)".into())),
+            Ok(false)
+        );
+        // Signed out or a missing scope is not "not starred": the card must
+        // fall back to the browser instead of offering a button that fails.
+        assert!(super::starred_from(Err(
+            "To get started with GitHub CLI, please run:  gh auth login".into()
+        ))
+        .is_err());
+        assert!(super::starred_from(Err("gh: Resource not accessible (HTTP 403)".into())).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -1473,5 +1803,39 @@ mod tests {
         // A `<` that does not open a tag is prose, not markup.
         let prose = "assert!(a < b && c > d)";
         assert_eq!(markdown_body(prose), prose);
+    }
+
+    #[test]
+    fn commit_github_reads_pulls_checks_and_nulls() {
+        let raw = r#"{"data":{"repository":{"object":{
+            "associatedPullRequests":{"nodes":[{"number":42,"title":"Add graph","state":"MERGED","isDraft":false,
+              "url":"https://github.com/o/r/pull/42","headRefName":"feat/graph","baseRefName":"main",
+              "author":{"login":"ada"},"mergedBy":{"login":"lin"}},
+              {"number":7,"title":null,"state":"OPEN","isDraft":true,"url":null,"headRefName":null,
+               "baseRefName":null,"author":null,"mergedBy":null}]},
+            "statusCheckRollup":{"contexts":{"nodes":[
+              {"__typename":"CheckRun","name":"build","status":"IN_PROGRESS","conclusion":null,"detailsUrl":null},
+              {"__typename":"StatusContext","context":"ci/lint","state":"SUCCESS","targetUrl":"https://ci","description":null}]}}
+        }}}}"#;
+        let info = parse_commit_github(raw).unwrap();
+        assert_eq!(info.pulls.len(), 2);
+        assert_eq!(info.pulls[0].number, 42);
+        assert!(info.pulls[0].is_merged());
+        assert_eq!(info.pulls[0].merged_by.as_deref(), Some("lin"));
+        assert_eq!(info.pulls[1].author, None);
+        assert!(info.pulls[1].is_draft);
+        assert_eq!(info.checks[0].bucket_kind(), CheckBucket::Pending);
+        assert_eq!(info.checks[1].bucket_kind(), CheckBucket::Passed);
+        assert_eq!(checks_rollup(&info.checks), Some(CheckBucket::Pending));
+    }
+
+    #[test]
+    fn commit_github_unknown_commit_is_empty_not_an_error() {
+        let raw = r#"{"data":{"repository":{"object":null}}}"#;
+        assert_eq!(parse_commit_github(raw).unwrap(), CommitGithub::default());
+        let raw = r#"{"data":{"repository":{"object":{"associatedPullRequests":{"nodes":[]},"statusCheckRollup":null}}}}"#;
+        let info = parse_commit_github(raw).unwrap();
+        assert!(info.pulls.is_empty() && info.checks.is_empty());
+        assert_eq!(checks_rollup(&info.checks), None);
     }
 }

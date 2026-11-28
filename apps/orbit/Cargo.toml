@@ -15,9 +15,14 @@ repository = "https://github.com/imrj05/orbit"
 # The backdrop-blur pass has no upstream equivalent in gpui 0.2.2: a quad that
 # carries `gpui::backdrop_blur_marker(sigma)` asks the Metal renderer to blur
 # what is already drawn behind it before painting, like CSS
-# `backdrop-filter: blur()`. The patch is confined to the macOS renderer, the
-# shader source and the marker in `scene.rs`; everything else is the published
-# crate.
+# `backdrop-filter: blur()`. That patch is confined to the macOS renderer, the
+# shader source and the marker in `scene.rs`. `elements/list.rs` also carries a
+# wheel-scroll fix: each event moves the live offset (the published listener
+# replays the whole gesture onto the offset from its first paint), and a
+# bottom-aligned tail is clamped to the real maximum so one notch can leave it.
+# `text_system/line.rs` + `elements/text.rs` add opt-in rounded "chip" run
+# backgrounds for inline code (see vendor/gpui/README.orbit.md §6).
+# Everything else is the published crate.
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }
 
@@ -35,3 +40,11 @@ opt-level = 1
 # with `ld: symbol(s) not found for architecture arm64`. Build non-incrementally
 # so `cargo build`/`bacon` links reliably; a from-scratch app rebuild is ~25s.
 incremental = false
+
+# The app crate is one ~240k-line unit and, with incremental off, every save
+# rebuilds all of it. Compile it unoptimized with line tables only (backtraces
+# keep file:line); dependencies — gpui above all — stay at the profile's
+# opt-level 1, so rendering in a debug build stays usable.
+[profile.dev.package.orbit-pi]
+opt-level = 0
+debug = "line-tables-only"

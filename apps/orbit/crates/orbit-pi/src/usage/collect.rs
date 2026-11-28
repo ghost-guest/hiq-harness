@@ -1,15 +1,14 @@
-//! Reading pi's session store into a [`UsageIndex`].
+//! Reading the agent's usage store into a [`UsageIndex`].
 //!
-//! The store is the truth: `~/.pi/agent/sessions/<slug>/<ts>.jsonl`, one file
-//! per session, appended to while the agent runs. Nothing here talks to the
-//! RPC client — a session that finished months ago is read exactly the same
-//! way as the one streaming right now, and the page keeps working while pi is
-//! stopped.
+//! Dima's SQLite store (`.../Dima/runtime/dimcode.sqlite`) is the production
+//! source: one `model/usage` timeline event per provider round trip, including
+//! requests made by Dima's CLI or another client. The legacy JSONL scanner
+//! remains for Orbit's own transcript and for tests, but the app prefers the
+//! database whenever it exists.
 //!
-//! Scanning is incremental and off-thread. Each file is parsed once and cached
-//! against its `(len, mtime)`; a rescan re-reads only the files that changed
-//! (typically the single session currently being written), so refreshing while
-//! an agent streams costs one small file, not the whole store.
+//! Scanning is incremental and off-thread. JSONL files are parsed once and
+//! cached against `(len, mtime)`; Dima's database is re-read only when new
+//! timeline rows appear.
 
 use std::collections::HashMap;
 use std::fs;
@@ -20,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use super::model::*;
+
+mod dim;
 
 /// Session files larger than this are skipped: pi's own store has a
 /// long-session ceiling, and a single pathological file must not stall the
@@ -90,32 +91,63 @@ pub struct UsageScanner {
     received: u64,
 }
 
+#[derive(Clone)]
+enum ScanBackend {
+    Jsonl(PathBuf),
+    Dima(PathBuf),
+}
+
+impl ScanBackend {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Jsonl(path) | Self::Dima(path) => path,
+        }
+    }
+}
+
 impl UsageScanner {
-    /// Watch pi's default session store.
+    /// Watch Dima's database when it exists, otherwise the legacy pi store.
     pub fn start() -> Self {
-        Self::start_in(crate::sessions::sessions_dir())
+        match dima_db_path() {
+            Some(path) => Self::start_with(ScanBackend::Dima(path)),
+            None => Self::start_with(ScanBackend::Jsonl(crate::sessions::sessions_dir())),
+        }
     }
 
     /// Watch an explicit store directory (tests, alternate stores).
     pub fn start_in(store: PathBuf) -> Self {
+        Self::start_with(ScanBackend::Jsonl(store))
+    }
+
+    /// Watch an explicit Dima database (tests, alternate runtimes).
+    pub fn start_dima_in(db: PathBuf) -> Self {
+        Self::start_with(ScanBackend::Dima(db))
+    }
+
+    fn start_with(backend: ScanBackend) -> Self {
         let (requests, request_rx) = mpsc::channel::<()>();
         let (index_tx, indexes) = mpsc::channel::<UsageIndex>();
-        let scan_root = store.clone();
+        let scan_backend = backend.clone();
         std::thread::Builder::new()
             .name("orbit-usage-scan".into())
             .spawn(move || {
                 let mut cache: HashMap<PathBuf, CachedFile> = HashMap::new();
+                let mut dima_cache = DimaCache::default();
                 while request_rx.recv().is_ok() {
                     // Collapse a burst of requests (open + refresh + watcher)
                     // into a single scan.
                     while request_rx.try_recv().is_ok() {}
-                    let index = scan_store(&scan_root, &mut cache);
+                    let index = match &scan_backend {
+                        ScanBackend::Jsonl(root) => scan_store(root, &mut cache),
+                        ScanBackend::Dima(path) => scan_dima(path, &mut dima_cache),
+                    };
                     if index_tx.send(index).is_err() {
                         break;
                     }
                 }
             })
             .ok();
+        let store = backend.path().to_path_buf();
         Self {
             store,
             requests,
@@ -147,6 +179,48 @@ impl UsageScanner {
     pub fn store(&self) -> &Path {
         &self.store
     }
+}
+
+#[derive(Default)]
+struct DimaCache {
+    stamp: Option<(i64, i64, i64)>,
+    index: Option<UsageIndex>,
+}
+
+fn dima_db_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("HIQ_DIM_DB") {
+        let path = PathBuf::from(path);
+        return path.is_file().then_some(path);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let path = home
+        .join("Library")
+        .join("Application Support")
+        .join("Dima")
+        .join("runtime")
+        .join("dimcode.sqlite");
+    path.is_file().then_some(path)
+}
+
+fn scan_dima(path: &Path, cache: &mut DimaCache) -> UsageIndex {
+    let stamp = dim::stamp(path);
+    if stamp.is_some() && stamp == cache.stamp {
+        if let Some(mut index) = cache.index.clone() {
+            index.scanned_at_ms = now_ms();
+            return index;
+        }
+    }
+    let scan = dim::scan(path);
+    let ordered: Vec<&FileUsage> = scan.files.iter().collect();
+    let mut index = build_index(&ordered);
+    index.files = scan.files.len();
+    index.unreadable_files = scan.unreadable;
+    index.scanned_at_ms = now_ms();
+    if stamp.is_some() {
+        cache.stamp = stamp;
+        cache.index = Some(index.clone());
+    }
+    index
 }
 
 /// Walk the store and build an index, reusing cached parses for unchanged
@@ -946,6 +1020,191 @@ mod tests {
                 .map(|s| s.id.clone())
                 .collect::<Vec<_>>()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dima_sqlite_usage_maps_tokens_tools_and_title() {
+        use rusqlite::Connection;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-usage-dima-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("dimcode.sqlite");
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE agent_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    config TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    leader_session_id TEXT,
+                    origin TEXT NOT NULL
+                 );
+                 CREATE TABLE session_catalog (
+                    session_id TEXT PRIMARY KEY,
+                    updated_at_ms INTEGER NOT NULL,
+                    preview TEXT,
+                    cwd TEXT NOT NULL
+                 );
+                 CREATE TABLE session_metadata (
+                    session_id TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    title TEXT,
+                    title_source TEXT
+                 );
+                 CREATE TABLE timeline_events (
+                    session_id TEXT NOT NULL,
+                    branch_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    last_sequence INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    event_id TEXT,
+                    context_render INTEGER NOT NULL DEFAULT 0,
+                    context_state INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_id, branch_id, sequence)
+                 );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agent_sessions
+                   (session_id, config, created_at_ms, origin)
+                 VALUES ('s1', '{}', 1000, 'client')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_catalog
+                   (session_id, updated_at_ms, preview, cwd)
+                 VALUES ('s1', 5000, 'hello', '/tmp/project')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_metadata
+                   (session_id, revision, title, title_source)
+                 VALUES ('s1', 1, 'Analyze repository', 'manual')",
+                [],
+            )
+            .unwrap();
+
+        let event = |sequence: i64, create_at: i64, kind: &str, data: serde_json::Value| {
+            let (event_type, name) = kind.split_once('/').unwrap();
+            let body = serde_json::json!({
+                "encoding": "event",
+                "record": {
+                    "event": {
+                        "id": format!("e{sequence}"),
+                        "sequence": sequence,
+                        "create_at": create_at,
+                        "type": event_type,
+                        "name": name,
+                        "data": data,
+                    }
+                }
+            })
+            .to_string();
+            connection
+                .execute(
+                    "INSERT INTO timeline_events
+                       (session_id, branch_id, sequence, last_sequence, kind, body)
+                     VALUES ('s1', 'main', ?1, ?1, ?2, ?3)",
+                    rusqlite::params![sequence, kind, body],
+                )
+                .unwrap();
+        };
+        event(
+            1,
+            2000,
+            "input/message",
+            serde_json::json!({
+                "user": {"content": [{"type": "text", "text": "analyze the repo"}]}
+            }),
+        );
+        event(
+            2,
+            2100,
+            "model/call",
+            serde_json::json!({
+                "request_id": "r1",
+                "request": {"providerId": "magpie", "modelId": "auto/deepseek-v4.1-flash"}
+            }),
+        );
+        event(
+            3,
+            2200,
+            "step/tool-use-start",
+            serde_json::json!({
+                "request_id": "r1", "call_id": "c1", "name": "exec"
+            }),
+        );
+        event(
+            4,
+            3200,
+            "step/tool-result",
+            serde_json::json!({
+                "request_id": "r1",
+                "results": [{"call_id": "c1", "result": {"content": "ok"}}]
+            }),
+        );
+        event(
+            5,
+            4000,
+            "step/model-output-end",
+            serde_json::json!({
+                "request_id": "r1", "status": "completed", "finish_reason": "tool_use"
+            }),
+        );
+        event(
+            6,
+            5000,
+            "model/usage",
+            serde_json::json!({
+                "request_id": "r1",
+                "usage": {
+                    "promptTokens": 33104.0,
+                    "completionTokens": 440.0,
+                    "totalTokens": 33544.0,
+                    "cacheReadTokens": 30848.0,
+                    "reasoningTokens": 144.0
+                }
+            }),
+        );
+        drop(connection);
+
+        let scan = dim::scan(&db);
+        assert_eq!(scan.unreadable, 0);
+        let mut cache = DimaCache::default();
+        let index = scan_dima(&db, &mut cache);
+        assert_eq!(index.requests.len(), 1);
+        assert_eq!(index.tool_runs.len(), 1);
+        let request = &index.requests[0];
+        assert_eq!(request.tokens.input, 2256);
+        assert_eq!(request.tokens.cache_read, 30848);
+        assert_eq!(request.tokens.output, 440);
+        assert_eq!(request.tokens.total, 33544);
+        assert_eq!(request.reasoning, Some(144));
+        let hit = request.tokens.cache_hit_rate().unwrap();
+        assert!((hit - 93.19).abs() < 0.01, "cache hit was {hit}");
+        assert_eq!(request.outcome, Outcome::ToolUse);
+        assert!(request.cost_usd.is_none());
+        assert!(!index.models[request.model as usize].priced);
+        assert_eq!(index.sessions[0].title, "Analyze repository");
+        assert_eq!(index.workspaces[0].path, "/tmp/project");
+        assert_eq!(index.tools[index.tool_runs[0].tool as usize].id, "exec");
+        assert_eq!(index.tool_runs[0].duration_ms, Some(1000));
+        assert!(index.tool_runs[0].ok);
+        assert_eq!(index.sessions[0].turns, vec![2000]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

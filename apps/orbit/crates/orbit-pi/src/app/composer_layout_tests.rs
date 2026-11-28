@@ -120,16 +120,30 @@ fn narrow_composer_mode_controls_open_their_menus(cx: &mut gpui::TestAppContext)
     let access = cx.debug_bounds("access-chip").expect("access").center();
     cx.simulate_mouse_move(access, None, gpui::Modifiers::none());
     draw(cx);
+    let access = cx.debug_bounds("access-chip").expect("access").center();
     cx.simulate_click(access, gpui::Modifiers::none());
-    assert!(cx.update(|window, cx| {
+    let (open, focused, trust_prompt) = cx.update(|window, cx| {
         let app = app.read(cx);
-        app.access_menu_open && app.access_menu_focus.is_focused(window)
-    }));
+        (
+            app.access_menu_open,
+            app.access_menu_focus.is_focused(window),
+            app.project_trust_prompt.is_some(),
+        )
+    });
+    assert!(
+        open,
+        "the access chip must open its menu (trust prompt open: {trust_prompt})"
+    );
+    assert!(
+        focused,
+        "the open menu must own focus (trust prompt open: {trust_prompt})"
+    );
     cx.update(|window, cx| app.update(cx, |app, cx| app.close_access_menu(window, cx)));
     draw(cx);
     let workflow = cx.debug_bounds("workflow-chip").expect("workflow").center();
     cx.simulate_mouse_move(workflow, None, gpui::Modifiers::none());
     draw(cx);
+    let workflow = cx.debug_bounds("workflow-chip").expect("workflow").center();
     cx.simulate_click(workflow, gpui::Modifiers::none());
     assert!(cx.update(|window, cx| {
         let app = app.read(cx);
@@ -837,8 +851,8 @@ fn follow_up_suggestions_stay_inside_the_composer_column(cx: &mut gpui::TestAppC
     });
 }
 
-/// The send control is a labelled pill at rest and a circle mid-run, and both
-/// states must wear the shared button metrics. The labelled pill used to
+/// The send control is a labelled pill at rest and mid-run, and both states
+/// must wear the shared button metrics. The labelled pill used to
 /// reserve a fixed width for its label — no gap, and side padding that shrank
 /// as the UI font grew — while the folded state kept the hidden label's space,
 /// pushing the glyph off the circle's centre.
@@ -900,8 +914,9 @@ fn the_send_control_keeps_the_button_padding_gap_and_centre(cx: &mut gpui::TestA
         );
     }
 
-    // Mid-run the label folds to zero width: the glyph owns the square and
-    // stays on its centre.
+    // Mid-run the primary keeps its label (Queue or Steer) beside the
+    // alternate lane, with the same padding and gap: two named choices, never
+    // two look-alike glyphs.
     window.update(|_, cx| {
         app.update(cx, |app, _| app.transcript.expect_reply());
     });
@@ -912,25 +927,97 @@ fn the_send_control_keeps_the_button_padding_gap_and_centre(cx: &mut gpui::TestA
     );
     let send = window
         .debug_bounds("send-btn")
-        .expect("folded send laid out");
+        .expect("mid-run send laid out");
     let icon = window
         .debug_bounds("send-btn-icon")
-        .expect("folded glyph laid out");
-    let square = ButtonSize::Medium.height(&theme);
+        .expect("mid-run glyph laid out");
+    let label = window
+        .debug_bounds("send-btn-label")
+        .expect("mid-run label laid out");
     assert!(
-        (send.size.width - square).abs() < px(1.) && (send.size.height - square).abs() < px(1.),
-        "the folded control is the square its height defines: {send:?} vs {square:?}"
+        label.size.width > px(0.),
+        "the mid-run send names its lane: {label:?}"
     );
-    let glyph_centre = icon.origin.x + icon.size.width / 2.;
-    let button_centre = send.origin.x + send.size.width / 2.;
-    assert!(
-        (glyph_centre - button_centre).abs() < px(0.5),
-        "the folded glyph sits on the circle's centre: glyph {icon:?}, button {send:?}"
-    );
-    if let Some(label) = window.debug_bounds("send-btn-label") {
+    let left_pad = icon.origin.x - send.origin.x;
+    let right_pad = (send.origin.x + send.size.width) - (label.origin.x + label.size.width);
+    for (name, actual) in [("left padding", left_pad), ("right padding", right_pad)] {
         assert!(
-            label.size.width < px(0.5),
-            "the folded label holds no space: {label:?}"
+            (actual - pad).abs() < px(1.),
+            "mid-run {name} should be {pad:?}, got {actual:?}"
+        );
+    }
+    let alternate = window
+        .debug_bounds("send-alternate-label")
+        .expect("the alternate lane is labelled too");
+    assert!(alternate.size.width > px(0.));
+}
+
+/// The model picker opens wholly above its chip, even when the window is too
+/// short for its six-row list. gpui's `anchored` only snaps a menu that does
+/// not fit back into the window, which used to slide it down over the chip, so
+/// the click meant to close the picker landed on the picker instead.
+#[gpui::test]
+fn the_model_picker_never_covers_its_chip(cx: &mut gpui::TestAppContext) {
+    use crate::theme::{Theme, ThemeId};
+
+    // Reduce Motion measures where the picker rests: its entrance otherwise
+    // starts a few pixels low and travels up into place, and a test frame
+    // drawn mid-entrance would read that travel as an overlap.
+    let mut theme = Theme::for_id(ThemeId::Orbit);
+    theme.ui.motion = crate::theme::MotionPreference::Reduced;
+    cx.update(|cx| cx.set_global(theme));
+    for height in [420., 520., 900.] {
+        let cx = cx.add_empty_window();
+        cx.simulate_resize(gpui::size(px(960.), px(height)));
+        let app = cx.update(|_, cx| {
+            cx.new(|cx| {
+                let mut app = OrbitApp::new(cx);
+                for dependency in &mut app.deps {
+                    dependency.installed = true;
+                }
+                app.setup_open = false;
+                app.layout_restored = true;
+                app.sidebar_visible = false;
+                app.current_workspace = Some(std::env::temp_dir());
+                app.transcript.append_user_message("earlier", Vec::new());
+                app.available_models = (0..40)
+                    .map(|i| ModelEntry {
+                        id: format!("model-{i}"),
+                        name: format!("Model {i}"),
+                        provider: "openai".into(),
+                        context_window: Some(500_000),
+                        thinking_levels: Vec::new(),
+                    })
+                    .collect();
+                app.model_label = "Model 20".into();
+                app.model_id = "model-20".into();
+                app.model_provider = "openai".into();
+                app
+            })
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            let _ = cx.draw(
+                point(px(0.), px(0.)),
+                gpui::size(px(960.), px(height)),
+                |_, _| app.clone(),
+            );
+        };
+        // The chip lays out (and records its edge) before the picker opens,
+        // exactly as it does in the running app.
+        draw(cx);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_picker(PickerKind::Model, window, cx))
+        });
+        draw(cx);
+        let chip = cx.debug_bounds("model-chip").expect("model chip");
+        let surface = cx.debug_bounds("picker-surface").expect("model picker");
+        assert!(
+            surface.bottom() <= chip.top(),
+            "the picker covers its chip in a {height}px window: {surface:?} vs {chip:?}"
+        );
+        assert!(
+            surface.top() >= px(0.),
+            "the picker leaves the window in a {height}px window: {surface:?}"
         );
     }
 }

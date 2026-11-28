@@ -57,7 +57,7 @@ impl LoggingPi {
     /// Block until pi has read `count` commands, then return them. Writes cross
     /// a pipe to a child process, so the first read cannot assume they landed.
     fn wait_for(&self, count: usize) -> Vec<Value> {
-        let deadline = Instant::now() + crate::app::test_wait::budget(Duration::from_secs(5));
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let commands = self.commands();
             if commands.len() >= count {
@@ -93,7 +93,7 @@ fn app_with_logging_pi(cx: &mut gpui::TestAppContext, tag: &str) -> (Entity<Orbi
         app.update(cx, |app, _| {
             let workspace = std::env::temp_dir();
             let client =
-                PiClient::spawn_with_program(fake.bin.to_str().expect("utf-8 path"), &workspace, None)
+                PiClient::spawn_with_bin(fake.bin.to_str().expect("utf-8 path"), &workspace, None)
                     .expect("spawn logging pi");
             app.adopt_client(client);
         })

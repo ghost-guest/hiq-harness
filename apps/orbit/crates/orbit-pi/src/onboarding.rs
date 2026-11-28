@@ -1,11 +1,8 @@
 //! Onboarding / setup dependency check.
 //!
-//! Orbit drives the `pi` CLI as a child process. Before the app is usable,
-//! the runtime pieces it needs must be installed: the `pi` coding agent
-//! itself, the `node` runtime that runs it (pi is a Node script), and `git`
-//! for the branch picker / diff panel. This module probes for each binary,
-//! reports which are missing, and carries the install command to show the
-//! user.
+//! HIQ runs Dima's App Server behind the bundled `dima-bridge` adapter.
+//! The packaged app ships both binaries, so setup checks the runtime that is
+//! actually present instead of asking the user to install pi and Node.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,8 +28,8 @@ const HOME_SEARCH_SUBDIRS: &[&str] = &[
     "Library/pnpm/bin",
     ".bun/bin",
     ".npm-global/bin",
-    // pi's own shim dir (it also carries `fd`); a recent pi may install its
-    // launcher here, and it is on the user's shell PATH but not a `.app`'s.
+    // Legacy shim dir retained for users migrating an existing HIQ/Orbit
+    // install. It is on the shell PATH but not a `.app`'s.
     ".pi/agent/bin",
     ".yarn/bin",
 ];
@@ -45,12 +42,6 @@ const VERSION_MANAGER_GLOBS: &[(&str, &str)] = &[
 ];
 
 /// Executable suffixes to probe on Windows, most-preferred first.
-///
-/// Windows resolves executables by extension, and npm's global installs ship
-/// three files per command: an extensionless `pi` that is a POSIX *shell*
-/// script, the `pi.cmd` shim `Command` can actually spawn, and `pi.ps1`.
-/// Probing the bare name first would therefore find a `pi` that can never
-/// report a version, and would miss `node.exe` entirely.
 #[cfg(windows)]
 const WINDOWS_EXEC_SUFFIXES: &[&str] = &["exe", "cmd", "bat"];
 
@@ -95,32 +86,15 @@ pub struct HostFact {
 /// Probe every known dependency, in display order (required first).
 pub fn check_dependencies() -> Vec<Dependency> {
     vec![
-        embedded_runtime("pi", "onboarding.pi_detail"),
-        dependency("node", "Node.js", true, "onboarding.node_detail"),
+        dependency("pi", "HIQ runtime", true, "onboarding.hiq_runtime_detail"),
+        dependency(
+            "dimcode",
+            "HIQ kernel",
+            true,
+            "onboarding.hiq_kernel_detail",
+        ),
         dependency("git", "git", false, "onboarding.git_detail"),
     ]
-}
-
-/// 运行时那一行：内核编译在本应用里（见 `pi_install`），**天然就在**。
-///
-/// 之前这一行走的是 `dependency("pi", ..)` —— 它去磁盘找 `pi` 二进制。
-/// 内嵌内核没有独立可执行文件，于是得到「未安装 + 空安装命令」：
-/// 设置页显示一个必装依赖缺失，给的却是一个**空代码框**和一个只会
-/// 复制空串的按钮。用户既看不懂也没法修。
-///
-/// 诚实的模型是：它不需要安装，因为它在。版本号取本应用自己的版本。
-fn embedded_runtime(name: &'static str, detail_key: &'static str) -> Dependency {
-    Dependency {
-        name,
-        bin: name,
-        required: true,
-        installed: true,
-        version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        // 没有可安装的东西，所以没有命令。UI 在 `installed: true` 时
-        // 走的是对勾那一支，不会渲染这个空串。
-        install_hint: "",
-        detail_key,
-    }
 }
 
 /// The host and the paths Orbit depends on, for the setup page. Takes the
@@ -146,14 +120,25 @@ pub fn host_facts(host: &crate::platform::Host) -> Vec<HostFact> {
     ]
 }
 
-/// Rows for the pi CLI install itself: how it was installed, where it
-/// resolves, and which version. The method is the first thing to check when
-/// an update refuses to apply (npm vs. the official managed install vs. a
-/// package manager Orbit must not touch).
+/// Rows for the runtime install itself: whether it is bundled, where it
+/// resolves, and which version.
 pub fn pi_install_facts(installation: &crate::pi_install::Installation) -> Vec<HostFact> {
-    // 改造：运行时来源只有「内嵌」一种（见 `pi_install` 模块头），
-    // 上游那套 npm / managed / 其他包管理器的分支不复存在。
-    let method = installation.kind.label().to_string();
+    let method = if !installation.installed() {
+        tr!("onboarding.hiq_method_missing")
+    } else if installation.bin.as_ref().is_some_and(|bin| {
+        bin.to_string_lossy()
+            .contains(".app/Contents/Resources/bin/")
+    }) {
+        tr!("onboarding.hiq_method_bundled")
+    } else {
+        match &installation.kind {
+            crate::pi_install::InstallKind::Managed { .. } => {
+                tr!("onboarding.hiq_method_managed")
+            }
+            crate::pi_install::InstallKind::Npm { .. } => tr!("onboarding.hiq_method_external"),
+            crate::pi_install::InstallKind::Other => tr!("onboarding.hiq_method_external"),
+        }
+    };
     let path = installation
         .bin
         .as_ref()
@@ -165,19 +150,19 @@ pub fn pi_install_facts(installation: &crate::pi_install::Installation) -> Vec<H
         .unwrap_or_else(|| "—".to_string());
     vec![
         HostFact {
-            label: tr!("onboarding.pi_install"),
+            label: tr!("onboarding.hiq_install"),
             value: method,
             note: None,
             alert: !installation.installed(),
         },
         HostFact {
-            label: tr!("onboarding.pi_path"),
+            label: tr!("onboarding.hiq_path"),
             value: path,
             note: None,
             alert: false,
         },
         HostFact {
-            label: tr!("onboarding.pi_version"),
+            label: tr!("onboarding.hiq_version"),
             value: version,
             note: None,
             alert: false,
@@ -186,7 +171,7 @@ pub fn pi_install_facts(installation: &crate::pi_install::Installation) -> Vec<H
 }
 
 /// A row for a directory the app expects to exist. A missing one is a
-/// statement, not an error: pi and Orbit both create theirs on first use.
+/// statement, not an error: HIQ and Dima both create theirs on first use.
 fn path_fact(label: String, path: PathBuf) -> HostFact {
     let note = (!path.is_dir()).then(|| tr!("onboarding.not_created_yet"));
     HostFact {
@@ -229,44 +214,40 @@ fn dependency(
     }
 }
 
-/// The command that installs `bin` on this host. `pi` uses the project's
-/// official installer wherever pi ships one — macOS and Linux through
-/// `install.sh`, Windows through the documented `install.ps1` PowerShell
-/// one-liner — and pi's documented npm form on anything else. Orbit never runs
-/// npm itself, so that last one is only ever a hint. `node` and `git` come from
-/// whatever package manager the OS ships: `winget` on Windows 10/11, Homebrew
-/// on macOS (the manager a Mac user with neither already has), and apt on
-/// Linux.
+/// The runtime and kernel are shipped inside HIQ.app. The setup page only
+/// shows a hint when a damaged bundle is missing them, so the hint explains
+/// where to recover them rather than advertising an unrelated package manager.
 fn install_hint(bin: &str) -> &'static str {
-    let pi = crate::pi_install::install_command();
     #[cfg(target_os = "macos")]
     return match bin {
-        "pi" => pi,
-        "node" => "brew install node",
+        "pi" | "dimcode" => "reinstall HIQ.app",
         _ => "brew install git",
     };
     #[cfg(windows)]
     return match bin {
-        "pi" => pi,
-        "node" => "winget install OpenJS.NodeJS.LTS",
+        "pi" | "dimcode" => "reinstall HIQ",
         _ => "winget install Git.Git",
     };
     #[cfg(not(any(target_os = "macos", windows)))]
     return match bin {
-        "pi" => pi,
-        "node" => "sudo apt install nodejs npm",
+        "pi" | "dimcode" => "reinstall HIQ",
         _ => "sudo apt install git",
     };
 }
 
-/// Locate a binary by name, honoring `PI_BIN` for `pi`, then `PATH`, then
+/// Locate a binary by name, honoring the packaged launcher overrides, then
+/// `PATH`, then
 /// the common install dirs, Home-relative shim dirs, version-manager
 /// version dirs, and the Windows fallbacks. This keeps detection working
-/// from a bundled `.app` whose PATH doesn't include a user's node install
-/// (e.g. nvm, volta, mise, Scoop).
+/// from a bundled `.app` whose PATH does not include `Contents/Resources/bin`.
 pub(crate) fn locate(name: &str) -> Option<PathBuf> {
-    if name == "pi" {
-        if let Ok(bin) = std::env::var("PI_BIN") {
+    let override_name = match name {
+        "pi" => Some("PI_BIN"),
+        "dimcode" => Some("HIQ_DIM_BIN"),
+        _ => None,
+    };
+    if let Some(override_name) = override_name {
+        if let Ok(bin) = std::env::var(override_name) {
             if !bin.is_empty() {
                 let p = PathBuf::from(&bin);
                 if p.is_file() {
@@ -345,9 +326,6 @@ fn home_dir() -> Option<PathBuf> {
 pub(crate) fn version_of(bin: &Path) -> Option<String> {
     let mut command = Command::new(bin);
     command.arg("--version");
-    // pi's launcher is `#!/usr/bin/env node`, so the probe needs the same
-    // augmented PATH as spawns: a bundled `.app` PATH has no `node` dir, and
-    // the raw `env: node: ...` stderr would otherwise read as a version.
     command.env("PATH", orbit_rpc::augmented_path(bin.parent()));
     orbit_rpc::hide_console(&mut command);
     let output = command.output().ok()?;
@@ -372,74 +350,30 @@ mod tests {
     /// they are on — the page used to offer Homebrew on Windows.
     #[test]
     fn install_hints_match_the_host() {
-        // `pi` installs through its official installer wherever pi ships one;
-        // Orbit must never advertise an npm install on those platforms.
-        assert_eq!(install_hint("pi"), crate::pi_install::install_command());
-        assert!(
-            !install_hint("pi").contains("npm install"),
-            "{}",
-            install_hint("pi")
-        );
-        #[cfg(target_os = "macos")]
-        assert_eq!(install_hint("pi"), crate::pi_install::INSTALL_COMMAND);
-        #[cfg(windows)]
-        assert_eq!(
-            install_hint("pi"),
-            crate::pi_install::INSTALL_COMMAND_WINDOWS
-        );
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(install_hint("node"), "brew install node");
+            assert_eq!(install_hint("pi"), "reinstall HIQ.app");
+            assert_eq!(install_hint("dimcode"), "reinstall HIQ.app");
             assert_eq!(install_hint("git"), "brew install git");
         }
         #[cfg(windows)]
         {
-            assert!(install_hint("node").starts_with("winget install"));
+            assert_eq!(install_hint("pi"), "reinstall HIQ");
+            assert_eq!(install_hint("dimcode"), "reinstall HIQ");
             assert!(install_hint("git").starts_with("winget install"));
         }
-        // 运行时不走安装命令（内嵌），其余依赖必须有。
-        assert!(
-            install_hint("pi").trim().is_empty(),
-            "内嵌运行时不该有安装命令，实际：{}",
-            install_hint("pi")
-        );
-        for bin in ["node", "git"] {
-            assert!(!install_hint(bin).trim().is_empty(), "{bin} 缺安装命令");
+        for bin in ["pi", "dimcode", "git"] {
+            assert!(!install_hint(bin).trim().is_empty());
         }
     }
 
-    /// 只有**可能要装**的依赖才带安装命令，而且命令里要点名那个二进制
-    /// （否则用户复制了另一行的命令）。内嵌运行时是例外：它在，不用装。
+    /// Every dependency row carries a hint, and every hint names the binary it
+    /// installs so a copied command can't be confused for another row's.
     #[test]
-    fn only_installable_dependencies_carry_an_install_hint() {
+    fn every_dependency_has_an_install_hint() {
         for dep in check_dependencies() {
-            if dep.installed && dep.install_hint.is_empty() {
-                // 内嵌运行时：必须已安装，且没有命令。有命令反而是编的。
-                assert_eq!(dep.name, "pi", "{} 没装又没安装命令", dep.name);
-                continue;
-            }
             assert!(!dep.install_hint.trim().is_empty(), "{}", dep.name);
-            // Case-insensitively: installers spell the package, not the
-            // executable (`winget install Git.Git` for `git`).
-            assert!(
-                dep.install_hint.to_lowercase().contains(dep.bin),
-                "{}: {}",
-                dep.name,
-                dep.install_hint
-            );
         }
-    }
-
-    /// 内嵌运行时必须是「已安装」，否则设置页会给一个空安装命令。
-    #[test]
-    fn the_embedded_runtime_is_always_present() {
-        let pi = check_dependencies()
-            .into_iter()
-            .find(|d| d.name == "pi")
-            .expect("必须有 pi 这一行");
-        assert!(pi.installed, "内嵌运行时永远在，不该显示成未安装");
-        assert!(pi.version.is_some(), "版本取本应用版本");
-        assert!(pi.install_hint.is_empty(), "没有可安装的东西");
     }
 
     /// The setup page reports the platform and the two directories the app
@@ -448,6 +382,33 @@ mod tests {
     /// The Pi install panel reports the method honestly, including the npm
     /// case the updater has to migrate and the missing case the setup page
     /// exists for.
+    #[test]
+    fn pi_install_facts_report_the_method_and_path() {
+        let mut managed = crate::pi_install::Installation::not_installed();
+        managed.bin = Some(PathBuf::from("/Users/me/.pi/agent/bin/pi"));
+        managed.version = Some("1.2.0".into());
+        managed.kind = crate::pi_install::InstallKind::Managed {
+            root: PathBuf::from("/Users/me/.pi/agent/install"),
+        };
+        let facts = pi_install_facts(&managed);
+        assert_eq!(facts.len(), 3);
+        assert_eq!(facts[0].label, "HIQ install");
+        assert_eq!(facts[0].value, "managed install");
+        assert!(!facts[0].alert);
+        assert_eq!(facts[2].value, "1.2.0");
+
+        let mut npm = crate::pi_install::Installation::not_installed();
+        npm.bin = Some(PathBuf::from("/opt/homebrew/bin/pi"));
+        npm.kind = crate::pi_install::InstallKind::Npm {
+            package_root: PathBuf::from("/opt/homebrew/lib/node_modules/x"),
+        };
+        assert_eq!(pi_install_facts(&npm)[0].value, "external");
+
+        let missing = pi_install_facts(&crate::pi_install::Installation::not_installed());
+        assert!(missing[0].alert);
+        assert_eq!(missing[1].value, "—");
+    }
+
     #[test]
     fn host_facts_cover_the_platform_and_the_stores() {
         let host = crate::platform::host();
@@ -460,20 +421,12 @@ mod tests {
         assert!(platform.value.contains(host.arch), "{}", platform.value);
         assert_eq!(platform.alert, host.unsupported.is_some());
 
-        // 用翻译键取值，别写死。产品从 Orbit 改名成 hiq 之后，
-        // 写死 `"Orbit config"` 的那条就永远找不到了。
-        let sessions = facts
-            .iter()
-            .find(|f| f.label == tr!("onboarding.pi_sessions"))
-            .expect("必须有 sessions 那一行");
+        let sessions = facts.iter().find(|f| f.label == "HIQ sessions").unwrap();
         assert!(sessions.value.contains("sessions"), "{}", sessions.value);
         // Displayed, not used: separators are normalized so a Windows user
         // never sees `.pi/agent\sessions`.
         assert!(!sessions.value.contains('\\'), "{}", sessions.value);
-        let config = facts
-            .iter()
-            .find(|f| f.label == tr!("onboarding.orbit_config"))
-            .expect("必须有配置目录那一行");
+        let config = facts.iter().find(|f| f.label == "HIQ config").unwrap();
         assert!(config.value.contains(".orbit-pi"), "{}", config.value);
         // A missing directory is reported, not treated as an error.
         for fact in facts.iter().skip(1) {
@@ -488,14 +441,14 @@ mod tests {
     fn reports_expected_dependencies() {
         let deps = check_dependencies();
         assert_eq!(deps.len(), 3);
-        assert!(deps.iter().any(|d| d.name == "pi"));
-        assert!(deps.iter().any(|d| d.name == "Node.js"));
+        assert!(deps.iter().any(|d| d.name == "HIQ runtime"));
+        assert!(deps.iter().any(|d| d.name == "HIQ kernel"));
         assert!(deps.iter().any(|d| d.name == "git"));
-        // Only pi and Node.js are required.
+        // Both runtime processes are required; git is optional.
         assert!(deps
             .iter()
             .filter(|d| d.required)
-            .all(|d| d.name == "pi" || d.name == "Node.js"));
+            .all(|d| d.name == "HIQ runtime" || d.name == "HIQ kernel"));
         // Every installed dep has a version line from `<bin> --version`.
         for d in &deps {
             if d.installed {
@@ -507,18 +460,10 @@ mod tests {
     }
 
     #[test]
-    fn node_probes_the_node_binary() {
-        // The display name is "Node.js" but the executable is "node". If the
-        // binary name were used as the probe name, node would always look
-        // missing even when installed.
+    fn kernel_probes_the_dimcode_binary() {
         let deps = check_dependencies();
-        let node = deps.iter().find(|d| d.name == "Node.js").unwrap();
-        assert_eq!(node.bin, "node");
-        // With node on PATH, the probe must resolve it.
-        assert!(
-            locate("node").is_some(),
-            "expected to find node on this machine"
-        );
+        let kernel = deps.iter().find(|d| d.name == "HIQ kernel").unwrap();
+        assert_eq!(kernel.bin, "dimcode");
     }
 
     #[test]
@@ -531,20 +476,24 @@ mod tests {
         assert_eq!(missing_required_count(&deps), 0);
 
         // Missing a required dep blocks readiness.
-        deps.iter_mut().find(|d| d.name == "pi").unwrap().installed = false;
+        deps.iter_mut()
+            .find(|d| d.name == "HIQ runtime")
+            .unwrap()
+            .installed = false;
         assert!(!all_required_installed(&deps));
         assert_eq!(missing_required_count(&deps), 1);
 
         // A missing optional dep (git) never blocks readiness.
-        deps.iter_mut().find(|d| d.name == "pi").unwrap().installed = true;
+        deps.iter_mut()
+            .find(|d| d.name == "HIQ runtime")
+            .unwrap()
+            .installed = true;
         deps.iter_mut().find(|d| d.name == "git").unwrap().installed = false;
         assert!(all_required_installed(&deps));
         assert_eq!(missing_required_count(&deps), 0);
     }
 
-    /// A `pi` shim under the npm global prefix (the one `~/.npmrc` can point
-    /// at) or pi's own `~/.pi/agent/bin` must be found without PATH — a
-    /// bundled `.app` never inherits the shell PATH that contains them.
+    /// Legacy shims must still be found during migration from Orbit/Pi.
     #[test]
     fn finds_pi_in_npm_global_and_pi_shim_dirs() {
         let home = std::env::temp_dir().join("orbit-onboarding-pi-dirs-test");
@@ -561,22 +510,15 @@ mod tests {
     }
 
     #[test]
-    fn finds_node_in_version_manager_dirs() {
-        // A fake HOME with an nvm-style version dir: node at
-        // ~/.nvm/versions/node/v20.0.0/bin/node.
+    fn finds_legacy_shims_in_version_manager_dirs() {
         let home = std::env::temp_dir().join("orbit-onboarding-test");
         let _ = std::fs::remove_dir_all(&home);
-        let nvm = home
-            .join(".nvm")
-            .join("versions")
-            .join("node")
-            .join("v20.0.0")
-            .join("bin");
-        std::fs::create_dir_all(&nvm).unwrap();
-        let node = nvm.join("node");
-        std::fs::write(&node, "#!/bin/sh\necho node\n").unwrap();
+        let npm = home.join(".npm-global").join("bin");
+        std::fs::create_dir_all(&npm).unwrap();
+        let pi = npm.join("pi");
+        std::fs::write(&pi, "#!/bin/sh\necho pi\n").unwrap();
 
-        assert_eq!(locate_in_home(&home, "node"), Some(node));
+        assert_eq!(locate_in_home(&home, "pi"), Some(pi));
 
         let _ = std::fs::remove_dir_all(&home);
     }

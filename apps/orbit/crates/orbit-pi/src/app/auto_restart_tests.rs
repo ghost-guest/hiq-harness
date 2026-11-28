@@ -243,7 +243,7 @@ fn a_restart_points_the_new_process_back_at_the_session(cx: &mut gpui::TestAppCo
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
             let client =
-                PiClient::spawn_with_program(fake.bin.to_str().expect("utf-8"), &workspace, None)
+                PiClient::spawn_with_bin(fake.bin.to_str().expect("utf-8"), &workspace, None)
                     .expect("spawn logging pi");
             app.adopt_client(client);
             app.current_session_path = Some(session.clone());
@@ -253,7 +253,7 @@ fn a_restart_points_the_new_process_back_at_the_session(cx: &mut gpui::TestAppCo
     });
 
     let expected = session.to_string_lossy().into_owned();
-    let deadline = Instant::now() + crate::app::test_wait::budget(Duration::from_secs(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let log = std::fs::read_to_string(&fake.log).unwrap_or_default();
         if log.contains("switch_session") {
@@ -321,11 +321,11 @@ fn an_exhausted_budget_names_the_process_stderr(cx: &mut gpui::TestAppContext) {
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
             let client =
-                PiClient::spawn_with_program(fake.bin.to_str().expect("utf-8"), &workspace, None)
+                PiClient::spawn_with_bin(fake.bin.to_str().expect("utf-8"), &workspace, None)
                     .expect("spawn stderr pi");
             app.client = Some(client);
             // The stderr drain thread reads off-thread; wait for its line.
-            let deadline = Instant::now() + crate::app::test_wait::budget(Duration::from_secs(2));
+            let deadline = Instant::now() + Duration::from_secs(2);
             while app
                 .client
                 .as_ref()

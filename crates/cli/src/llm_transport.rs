@@ -17,6 +17,7 @@
 //! 同步 API、内部起 current-thread runtime：调用方本来就是同步的，
 //! 不把 async 传染出去。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use aimux_core::generate::{stream_text, GenerateTextOptions};
@@ -28,6 +29,11 @@ use aimux_core::tool::FunctionTool;
 use aimux_providers::openai::{create_openai, OpenAIProviderSettings};
 use futures::StreamExt;
 use serde_json::Value;
+
+/// Magpie 等用量面板按 User-Agent 的 product token 归类。aimux 支持
+/// per-call headers（`GenerateTextOptions::headers`），所以这里不改传输层，
+/// 直接把产品标识设成 hiq，而不是 aimux 默认的 ai-sdk-openai。
+const HIQ_USER_AGENT: &str = concat!("hiq/", env!("CARGO_PKG_VERSION"));
 
 /// 流式过程中产生的事件。
 ///
@@ -287,6 +293,14 @@ impl Transport {
     fn build_options(&self, tools: Value) -> anyhow::Result<GenerateTextOptions> {
         let mut opts = GenerateTextOptions::default();
 
+        // 与桌面主路径的 hiq-proxy 保持一致：provider 看到的是 hiq。
+        // aimux 会在末尾追加 ai-sdk-provider-utils/<v>，但首个 product
+        // token 仍是 hiq，Magpie 的 agent 识别取的是首个 token。
+        opts.headers = Some(HashMap::from([(
+            "user-agent".to_string(),
+            HIQ_USER_AGENT.to_string(),
+        )]));
+
         // 工具：OpenAI 格式（`[{"type":"function","function":{...}}]`）
         // → aimux 的 `FunctionTool`。
         if let Some(arr) = tools.as_array() {
@@ -347,7 +361,10 @@ fn map_tool(t: &Value) -> anyhow::Result<Tool> {
         .filter(|s| !s.is_null())
         .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
     Ok(Tool::Function(FunctionTool {
-        description: f.get("description").and_then(Value::as_str).map(str::to_owned),
+        description: f
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         ..FunctionTool::new(name, schema)
     }))
 }

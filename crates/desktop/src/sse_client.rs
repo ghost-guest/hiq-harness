@@ -104,7 +104,11 @@ where
         while let Some(item) = es.next().await {
             match item {
                 Ok(reqwest_eventsource::Event::Message(m)) => on_event(SseEvent {
-                    event: if m.event.is_empty() { "message".into() } else { m.event },
+                    event: if m.event.is_empty() {
+                        "message".into()
+                    } else {
+                        m.event
+                    },
                     data: m.data,
                 }),
                 Ok(reqwest_eventsource::Event::Open) => {}

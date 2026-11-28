@@ -8,7 +8,10 @@
 > **接手先读 [`docs/HANDOFF.md`](docs/HANDOFF.md)** —— 方案全文、已验证的证据、
 > 四条事故规则、已知缺口与优先级都在那一份里。
 
-## 状态：七层完成 + 多端服务 + 桌面界面
+## 状态：七层库已实现；orbit 桌面接入中
+
+> 七层机制在库和 CLI 路径有测试证据；桌面主路径的接入进度与验收以
+> [`docs/ROADMAP.md`](docs/ROADMAP.md) 为准，不要把下表当成"app 里已全部生效"。
 
 | 层 | 内容 | 测试 |
 |---|---|---|
@@ -22,21 +25,27 @@
 | L7 扩展 | 策略链、作用域覆盖规则、系统提示只追加 | 24 |
 | Go 插件 | JSON-RPC over stdio | — |
 
-**311 个测试全部通过，零编译警告。**
+**433 个测试全部通过。**
 
-## 桌面版（纯 Rust，3.3MB）
+## 桌面（orbit 主线）
 
-用 **GPUI**（Zed 的 GPU 渲染框架），与 orbit 同款。无 webview、无 Node。
+UI 主线是 `apps/orbit`（GPUI，以 orbit 为根基二开）；`crates/desktop`
+已冻结，不再作为产品入口。计划与验收见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ```bash
-cargo build --release -p harness-desktop
-./scripts/bundle-macos.sh
-open dist/hiq-harness.app
+# 构建 hiq.app（release；PROFILE=debug 可跳过 release 编译）
+bash scripts/bundle-macos.sh
+
+# 起 hiq-proxy + 引擎 + harnessd，并以 .app 方式启动
+PACKAGED=1 bash scripts/run-hiq.sh
+
+# 直接跑二进制（调试 UI 时更快）
+bash scripts/run-hiq.sh
 ```
 
-界面：侧栏（对话/事件/记忆/SOP）+ 对话区 + 输入区。
-设计令牌移植自 orbit，而 orbit 是 Zed `ui` crate 的一对一移植。
-详见 [`docs/DESKTOP.md`](docs/DESKTOP.md)。
+`PACKAGED=1` 用 macOS 的 `open --env` 把内核环境变量注入 .app；
+app 退出后脚本会清理代理和引擎。产物在 `dist/hiq.app`；界面日志在
+`$HIQ_STATE/app.log`（默认 `~/.hiq/app.log`），闪退先看这里。
 
 ## 手机连接
 
@@ -84,6 +93,47 @@ export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 cargo build --release
 cargo test
 ```
+
+## Agent 标识（Magpie / provider 侧）
+
+Magpie 用量面板里的 `Mozilla` **不是 curl，也不是浏览器**，而是 codewhale
+引擎在 `engine/src/client.rs` 里硬编码的 `User-Agent`：
+
+```
+Mozilla/5.0 (compatible; codewhale/<version>; +https://github.com/codewhale-hq/CodeWhale)
+```
+
+`scripts/run-hiq.sh` 会启动一个本地 `hiq-proxy`（`axum + reqwest`，流式透传
+SSE），把 provider 请求的 `User-Agent` 统一改写为 `hiq/<version>`，再用
+`CODEWHALE_BASE_URL` 把引擎指向这个代理。用面板确认：
+
+```bash
+bash scripts/run-hiq.sh
+
+# 另开终端：agent / agentName 应为 hiq
+curl -s 'http://127.0.0.1:3425/v1/magpie/usage/requests?limit=1'
+```
+
+CLI 直连走 aimux 的 per-call header，也使用同一个 `hiq/<version>` 标识。
+代理健康检查：`GET http://127.0.0.1:<proxy-port>/__hiq/health`，返回里的
+`requests` 是已代理请求数；`proxy.log` 每个请求一行。
+
+### D4 的唯一例外：按会话注入 `x-session-affinity`
+
+项目仍然不在 Cargo 层链接引擎，也不 vendored 引擎；但为了修复缓存命中率，
+接受了一个**最小引擎补丁**：在 `start_turn` 等处按 Runtime thread id 注入
+`x-session-affinity`。原因是不改引擎就无法区分「首条 prompt 相同」的两个
+线程，这是协议层信息缺失；做法照搬 OpenCode 的
+`x-session-affinity: <sessionID>`，不是自发明。
+
+补丁、来源、应用与验证方式见 `docs/ENGINE-PATCH.md`。除这 3 处注入外，
+仍遵守 D4。
+
+排障：如果 Magpie 又显示 `Mozilla`，先看 `proxy.log` 有没有本次请求。
+没有就说明引擎根本没走代理——最常见的原因是同一个 `CODEWHALE_HOME`
+还有旧引擎活着，macOS 的 `SO_REUSEPORT` 会让新旧进程共享端口，请求被
+随机分给旧进程。`run-hiq.sh` 现在会先清理该 home 的 runtime owner，
+并在启动后校验端口监听者必须是新引擎 PID，不满足就直接报错退出。
 
 ## 真实运行
 

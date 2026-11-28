@@ -5,16 +5,22 @@
 //! prefix is still hot, we freeze the prefix and let the engine compact; when the
 //! hit rate has already collapsed, compacting again would only make it worse.
 
-pub const HIT_FLOOR: f64 = 0.90;
+/// Steady-state target. Below this, a compaction rewrites the prefix and
+/// turns a 98% session into a full miss; the guard freezes instead.
+pub const HIT_FLOOR: f64 = 0.99;
 pub const PRESSURE: f64 = 0.85;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Advice {
     Ok,
     /// Do not touch system prompt or tool specs this turn.
-    FreezePrefix { reason: String },
+    FreezePrefix {
+        reason: String,
+    },
     /// Safe to compact: the prefix is already cached, so rewriting costs little.
-    CompactNow { reason: String },
+    CompactNow {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -26,7 +32,10 @@ pub struct CacheGuard {
 
 impl CacheGuard {
     pub fn new(window: u64) -> Self {
-        Self { window, ..Default::default() }
+        Self {
+            window,
+            ..Default::default()
+        }
     }
 
     pub fn observe(&mut self, prompt_tokens: u64, cached_tokens: u64) {
@@ -52,11 +61,19 @@ impl CacheGuard {
         let hit = self.hit_rate();
         if hit >= HIT_FLOOR {
             Advice::CompactNow {
-                reason: format!("window {:.0}% full, prefix cached at {:.1}%", used * 100.0, hit * 100.0),
+                reason: format!(
+                    "window {:.0}% full, prefix cached at {:.1}%",
+                    used * 100.0,
+                    hit * 100.0
+                ),
             }
         } else {
             Advice::FreezePrefix {
-                reason: format!("window {:.0}% full but hit only {:.1}% — compacting again would make it worse", used * 100.0, hit * 100.0),
+                reason: format!(
+                    "window {:.0}% full but hit only {:.1}% — compacting again would make it worse",
+                    used * 100.0,
+                    hit * 100.0
+                ),
             }
         }
     }
@@ -82,7 +99,7 @@ mod tests {
     #[test]
     fn full_window_with_hot_prefix_compacts() {
         let mut g = CacheGuard::new(128_000);
-        g.observe(120_000, 118_000);
+        g.observe(120_000, 119_000);
         assert!(matches!(g.advise(), Advice::CompactNow { .. }));
     }
 
@@ -90,8 +107,20 @@ mod tests {
     fn full_window_with_cold_prefix_freezes_instead() {
         let mut g = CacheGuard::new(128_000);
         g.observe(120_000, 40_000);
-        assert!(matches!(g.advise(), Advice::FreezePrefix { .. }),
-                "compacting a cold prefix cannot pay for itself");
+        assert!(
+            matches!(g.advise(), Advice::FreezePrefix { .. }),
+            "compacting a cold prefix cannot pay for itself"
+        );
+    }
+
+    #[test]
+    fn full_window_at_98_percent_freezes_because_it_is_below_target() {
+        let mut g = CacheGuard::new(128_000);
+        g.observe(120_000, 117_600);
+        assert!(
+            matches!(g.advise(), Advice::FreezePrefix { .. }),
+            "a 98% prefix is still below the 99% steady-state target; compacting it loses more than it saves"
+        );
     }
 
     #[test]

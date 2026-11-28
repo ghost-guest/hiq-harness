@@ -586,10 +586,7 @@ mod tests {
             json!({"role": "system"}),
         ];
         for c in cases {
-            assert!(
-                sanitize_history_message(&c).is_none(),
-                "不该发出去：{c}"
-            );
+            assert!(sanitize_history_message(&c).is_none(), "不该发出去：{c}");
         }
     }
 

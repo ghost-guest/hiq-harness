@@ -1,0 +1,3526 @@
+diff --git a/crates/config/src/config_resolve.rs b/crates/config/src/config_resolve.rs
+index 657a4b8..9903cf0 100644
+--- a/crates/config/src/config_resolve.rs
++++ b/crates/config/src/config_resolve.rs
+@@ -885,7 +885,15 @@ impl ConfigToml {
+         // `[providers.<name>]` table when the file was parsed (#6394).
+         let from_file = provider_cfg.api_key.clone();
+         let cli_base_url = cli.base_url.clone();
+-        let env_base_url = env.base_url_for(provider);
++        // A custom provider's URL normally comes from its `[providers.<name>]`
++        // table. `CODEWHALE_BASE_URL` is the operator's explicit "this process
++        // talks to that endpoint" override, so it must win there too — that is
++        // the seam a local gateway/proxy uses to sit in front of any upstream.
++        let env_base_url = env.base_url_for(provider).or_else(|| {
++            (provider == ProviderKind::Custom)
++                .then(|| env.active_route_base_url.clone())
++                .flatten()
++        });
+         let file_base_url = provider_cfg.base_url.clone();
+         let base_url_from_file =
+             cli_base_url.is_none() && env_base_url.is_none() && file_base_url.is_some();
+diff --git a/crates/engine/src/client.rs b/crates/engine/src/client.rs
+index 98f1b6c..ad357b2 100644
+--- a/crates/engine/src/client.rs
++++ b/crates/engine/src/client.rs
+@@ -3306,6 +3306,7 @@ impl CodewhaleClient {
+         request: MessageRequest,
+         stream: bool,
+     ) -> Result<PreparedOutboundRequest> {
++        let prompt_cache_key = chat::prompt_cache_key_from_request(&request).map(str::to_string);
+         // Step 0: refuse role/dialect pairs this wire cannot represent, before
+         // any dialect builds a body. Doing it here rather than inside each
+         // adapter is what stops an unrepresentable role from being discovered
+@@ -3573,6 +3574,7 @@ impl CodewhaleClient {
+                     profile,
+                     responses::ResponsesReplayContext {
+                         provider_id: self.api_provider.as_str(),
++                        base_url: &self.base_url,
+                         wire_model_id: request.model.as_str(),
+                         reasoning_api_id: self.chatgpt_reasoning_api.as_deref(),
+                     },
+@@ -3608,7 +3610,10 @@ impl CodewhaleClient {
+                 .with_omitted_tool_names(omitted_tool_names))
+             }
+         }
+-        .map(|prepared| prepared.with_responses_profile_id(self.responses_profile_id))
++        .map(|mut prepared| {
++            prepared.prompt_cache_key = prompt_cache_key;
++            prepared.with_responses_profile_id(self.responses_profile_id)
++        })
+     }
+ 
+     pub fn apply_provider_routing(&self, body: &mut Value) {
+@@ -5313,14 +5318,39 @@ impl CodewhaleClient {
+         &self,
+         url: &str,
+         body: &serde_json::Value,
++    ) -> Result<reqwest::Response> {
++        self.send_json_with_retry_and_cache_key(url, body, None)
++            .await
++    }
++
++    pub(super) async fn send_json_with_retry_and_cache_key(
++        &self,
++        url: &str,
++        body: &serde_json::Value,
++        cache_key: Option<&str>,
+     ) -> Result<reqwest::Response> {
+         let request_body =
+             serde_json::to_vec(body).context("Failed to serialize JSON request body")?;
++        let native_session = cache_key.filter(|key| {
++            chat::session_id_header_enabled(self.api_provider, &self.base_url) && !key.is_empty()
++        });
+         self.send_with_retry(|| {
+-            self.http_client
++            let mut builder = self
++                .http_client
+                 .post(url)
+                 .header(CONTENT_TYPE, "application/json")
+-                .body(request_body.clone())
++                .body(request_body.clone());
++            if let Some(key) = native_session
++                && let Ok(value) = reqwest::header::HeaderValue::from_str(key)
++            {
++                // Codex/Galley evidence: the ChatGPT subscription backend
++                // places a session by this header; the body's
++                // `prompt_cache_key` alone still missed 5 of 6 requests.
++                builder = builder
++                    .header(reqwest::header::HeaderName::from_static("session_id"), value.clone())
++                    .header(reqwest::header::HeaderName::from_static("session-id"), value);
++            }
++            builder
+         })
+         .await
+     }
+@@ -5544,6 +5574,10 @@ impl LlmClient for CodewhaleClient {
+         &self.default_model
+     }
+ 
++    fn cache_warmup_request(&self, request: MessageRequest) -> MessageRequest {
++        CodewhaleClient::cache_warmup_request(self, &request)
++    }
++
+     fn measure_outbound_tools(
+         &self,
+         request: MessageRequest,
+@@ -7277,6 +7311,17 @@ pub fn main_turn_pricing_quote_at(
+ }
+ 
+ impl CodewhaleClient {
++    /// Build the cache-warm request on this client's actual wire layout.
++    /// Callers must not hand-build one: Chat, Messages, and Responses place
++    /// the session prefix differently.
++    #[must_use]
++    pub fn cache_warmup_request(&self, request: &MessageRequest) -> MessageRequest {
++        chat::build_cache_warmup_request_for_wire(
++            request,
++            self.wire_format == WireFormat::ChatCompletions,
++        )
++    }
++
+     pub fn can_request_fim_completion(&self) -> bool {
+         self.api_provider != ProviderKind::OpencodeZen
+             && self.wire_format == WireFormat::ChatCompletions
+@@ -7406,8 +7451,9 @@ pub fn chat_messages_for_test(messages: &[codewhale_models::Message]) -> Vec<Val
+ }
+ 
+ pub use chat::{
+-    CacheWarmupKey, PromptInspection, PromptLayerInspection, PromptLayerStability,
+-    ToolResultInspection, TurnMetaInspection,
++    CacheWarmupKey, PROMPT_CACHE_KEY_METADATA, PromptInspection, PromptLayerInspection,
++    PromptLayerStability, ToolResultInspection, TurnMetaInspection, cache_key_for_prefix,
++    cache_key_for_session, prompt_cache_key_from_request,
+ };
+ pub use prepared::{
+     CallerStreamMode, EndpointIdentity, PreparedOutboundRequest, RouteShape, WireBodyView,
+@@ -7429,6 +7475,8 @@ pub fn build_cache_warmup_request(request: &MessageRequest) -> MessageRequest {
+     chat::build_cache_warmup_request(request)
+ }
+ 
++pub use chat::build_cache_warmup_request_for_wire;
++
+ pub use chat::CACHE_WARMUP_MAX_TOKENS;
+ pub use chat::is_reasoning_replay_placeholder;
+ 
+diff --git a/crates/engine/src/client/anthropic.rs b/crates/engine/src/client/anthropic.rs
+index d0d4e78..13e4f46 100644
+--- a/crates/engine/src/client/anthropic.rs
++++ b/crates/engine/src/client/anthropic.rs
+@@ -1151,84 +1151,145 @@ fn content_block_to_anthropic(block: &ContentBlock) -> Option<Value> {
+ }
+ 
+ /// Enforce the prefix-zone breakpoint policy (#3014):
+-/// 1. the last tool in the catalog (or, with no tools, the last system
+-///    block) — caches the immutable prefix;
+-/// 2. the last content block of the most recent user turn — caches the
+-///    append-only history.
++/// 1. the last tool in the catalog — caches the immutable tool prefix;
++/// 2. the last system block — survives a thinking-level or fast-mode change
++///    that leaves the tools untouched;
++/// 3. the last content block of the most recent user turn — caches the
++///    append-only history;
++/// 4. the stable message just before that turn — keeps long tool-result
++///    histories inside Anthropic's twenty-block lookback.
++///
++/// This is the `tools-system-automatic` shape measured by Penguin Harness
++/// (`prompt-cache-lifecycle.test.ts`) and shipped by K-brain
++/// (`prompt-cache-stability.md`); the fourth anchor is copied from
++/// cc-switch's injector (`proxy/cache_injector.rs`).
+ ///
+ /// Caller-provided breakpoints are preserved, but the total is capped at
+-/// [`MAX_CACHE_BREAKPOINTS`] by dropping the earliest markers first (the
+-/// latest markers cover the longest prefixes).
++/// [`MAX_CACHE_BREAKPOINTS`]. If the caller already exceeded the cap, only
++/// the earliest *message* markers are dropped: tools/system are the stable
++/// anchors, and the newest tail covers the current turn.
+ fn apply_anthropic_cache_breakpoints(body: &mut Value) {
+-    // Place breakpoint 1: prefer the last tool; otherwise last system block.
+-    let mut placed_prefix = false;
+-    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut)
++    // A string system prompt cannot carry `cache_control`. Normalize it to the
++    // block form once; the same shape then goes out on every request, so the
++    // representation itself never drifts between turns.
++    if let Some(text) = body
++        .get("system")
++        .and_then(Value::as_str)
++        .map(str::to_string)
++    {
++        body["system"] = json!([{ "type": "text", "text": text }]);
++    }
++
++    let mut total = count_cache_controls(body);
++    if total > MAX_CACHE_BREAKPOINTS {
++        let excess = total - MAX_CACHE_BREAKPOINTS;
++        let mut dropped = 0;
++        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
++            'outer: for message in messages.iter_mut() {
++                if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
++                    for block in blocks.iter_mut() {
++                        if block.get("cache_control").is_some() {
++                            if let Some(map) = block.as_object_mut() {
++                                map.remove("cache_control");
++                            }
++                            dropped += 1;
++                            if dropped == excess {
++                                break 'outer;
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        total = count_cache_controls(body);
++    }
++    if total >= MAX_CACHE_BREAKPOINTS {
++        return;
++    }
++    let mut budget = MAX_CACHE_BREAKPOINTS - total;
++
++    if budget > 0
++        && let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut)
+         && let Some(last) = tools.last_mut()
++        && mark_block(last)
+     {
+-        last["cache_control"] = json!({ "type": "ephemeral" });
+-        placed_prefix = true;
++        budget -= 1;
+     }
+-    if !placed_prefix
++
++    if budget > 0
+         && let Some(system) = body.get_mut("system").and_then(Value::as_array_mut)
+         && let Some(last) = system.last_mut()
++        && mark_block(last)
+     {
+-        last["cache_control"] = json!({ "type": "ephemeral" });
++        budget -= 1;
+     }
+ 
+-    // Place breakpoint 2: last content block of the latest user message.
+-    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
+-        && let Some(last_user) = messages
+-            .iter_mut()
+-            .rev()
+-            .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+-        && let Some(last_block) = last_user
+-            .get_mut("content")
+-            .and_then(Value::as_array_mut)
+-            .and_then(|blocks| blocks.last_mut())
++    let last_user_index = body
++        .get("messages")
++        .and_then(Value::as_array)
++        .and_then(|messages| {
++            messages
++                .iter()
++                .rposition(|message| message.get("role").and_then(Value::as_str) == Some("user"))
++        });
++    if budget > 0
++        && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
++        && let Some(index) = last_user_index
++        && let Some(message) = messages.get_mut(index)
++        && mark_message_tail(message)
+     {
+-        last_block["cache_control"] = json!({ "type": "ephemeral" });
++        budget -= 1;
+     }
+ 
+-    // Cap at MAX_CACHE_BREAKPOINTS in render order (tools → system →
+-    // messages), dropping the earliest extras.
+-    let mut marked: Vec<*mut Value> = Vec::new();
+-    let collect = |value: Option<&mut Value>| {
+-        let Some(array) = value.and_then(Value::as_array_mut) else {
+-            return Vec::new();
+-        };
+-        array
+-            .iter_mut()
+-            .filter(|item| item.get("cache_control").is_some())
+-            .map(|item| item as *mut Value)
+-            .collect::<Vec<_>>()
+-    };
+-    marked.extend(collect(body.get_mut("tools")));
+-    marked.extend(collect(body.get_mut("system")));
+-    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+-        for message in messages.iter_mut() {
+-            if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
+-                marked.extend(
+-                    blocks
+-                        .iter_mut()
+-                        .filter(|block| block.get("cache_control").is_some())
+-                        .map(|block| block as *mut Value),
+-                );
++    if budget > 0
++        && let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut)
++        && let Some(index) = last_user_index
++    {
++        for message in messages.iter_mut().take(index).rev() {
++            if mark_message_tail(message) {
++                break;
+             }
+         }
+     }
+-    if marked.len() > MAX_CACHE_BREAKPOINTS {
+-        let excess = marked.len() - MAX_CACHE_BREAKPOINTS;
+-        for pointer in marked.into_iter().take(excess) {
+-            // SAFETY: the pointers were collected from `body`, which is
+-            // exclusively borrowed for the duration of this function, and
+-            // each pointer targets a distinct JSON node.
+-            unsafe {
+-                if let Some(map) = (*pointer).as_object_mut() {
+-                    map.remove("cache_control");
+-                }
+-            }
++}
++
++fn mark_block(block: &mut Value) -> bool {
++    if block.get("cache_control").is_some() {
++        return false;
++    }
++    match block.get("type").and_then(Value::as_str) {
++        Some("thinking" | "redacted_thinking") => false,
++        Some("text") if block.get("text").and_then(Value::as_str) == Some("") => false,
++        _ => {
++            block["cache_control"] = json!({ "type": "ephemeral" });
++            true
++        }
++    }
++}
++
++fn mark_message_tail(message: &mut Value) -> bool {
++    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
++        return false;
++    };
++    blocks.iter_mut().rev().any(mark_block)
++}
++
++fn count_cache_controls(body: &Value) -> usize {
++    let in_array = |value: Option<&Value>| {
++        value.and_then(Value::as_array).map_or(0, |items| {
++            items
++                .iter()
++                .filter(|item| item.get("cache_control").is_some())
++                .count()
++        })
++    };
++    let mut count = in_array(body.get("tools")) + in_array(body.get("system"));
++    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
++        for message in messages {
++            count += in_array(message.get("content"));
+         }
+     }
++    count
+ }
+ 
+ /// Provider event types [`convert_anthropic_sse_data`] accepts. Anything else
+@@ -1885,6 +1946,66 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn body_anchors_tools_system_tail_and_previous_turn() {
++        let client = test_client();
++        let mut request = request_with("claude-sonnet-4-6", Some("high"), None, None);
++        request.tools = Some(vec![Tool {
++            tool_type: None,
++            name: "read_file".to_string(),
++            description: "Read a file".to_string(),
++            input_schema: json!({"type": "object", "additionalProperties": false}),
++            allowed_callers: None,
++            defer_loading: None,
++            input_examples: None,
++            strict: Some(true),
++            cache_control: None,
++        }]);
++        request.messages = vec![
++            Message {
++                role: Role::User,
++                content: vec![ContentBlock::Text {
++                    text: "first".to_string(),
++                    cache_control: None,
++                }],
++            },
++            Message {
++                role: Role::Assistant,
++                content: vec![ContentBlock::Text {
++                    text: "second".to_string(),
++                    cache_control: None,
++                }],
++            },
++            Message {
++                role: Role::User,
++                content: vec![ContentBlock::Text {
++                    text: "third".to_string(),
++                    cache_control: None,
++                }],
++            },
++        ];
++
++        let body = client.build_anthropic_body(&request, true);
++
++        for pointer in [
++            "/tools/0/cache_control/type",
++            "/system/0/cache_control/type",
++            "/messages/1/content/0/cache_control/type",
++            "/messages/2/content/0/cache_control/type",
++        ] {
++            assert_eq!(
++                body.pointer(pointer).and_then(Value::as_str),
++                Some("ephemeral"),
++                "missing breakpoint at {pointer}: {body}"
++            );
++        }
++        assert_eq!(
++            count_cache_controls(&body),
++            MAX_CACHE_BREAKPOINTS,
++            "the four anchors must fill the provider budget: {body}"
++        );
++    }
++
+     #[test]
+     fn body_maps_reasoning_effort_to_adaptive_thinking_and_effort() {
+         let client = test_client();
+diff --git a/crates/engine/src/client/chat.rs b/crates/engine/src/client/chat.rs
+index e648ec0..ae2343e 100644
+--- a/crates/engine/src/client/chat.rs
++++ b/crates/engine/src/client/chat.rs
+@@ -1261,6 +1261,14 @@ pub fn build_chat_wire_body_with_window(
+         })
+     };
+     apply_provider_token_limit(&mut body, provider, base_url, &model, request.max_tokens);
++    if let Some(cache_key) = prompt_cache_key_from_request(request)
++        && prompt_cache_key_body_enabled(provider, base_url)
++    {
++        // OpenAI-compatible route identity for prefix-cache placement. It is
++        // part of the body on purpose: changing it must change the cached
++        // namespace, which is exactly what a prefix audit needs to see.
++        body["prompt_cache_key"] = json!(cache_key);
++    }
+ 
+     if let Some(temperature) = request.temperature {
+         body["temperature"] = json!(temperature);
+@@ -1434,7 +1442,13 @@ impl CodewhaleClient {
+         // a route-shape decision (e.g. DeepSeek's strict-tools `/beta` path)
+         // cannot be made twice with two different answers.
+         let url = prepared.endpoint.url.as_str();
+-        let response = self.send_json_with_retry(url, body).await?;
++        let response = self
++            .send_json_with_retry_and_cache_key(
++                url,
++                body,
++                prepared.prompt_cache_key.as_deref(),
++            )
++            .await?;
+ 
+         let status = response.status();
+         crate::client::record_provider_response(self.api_provider, status.as_u16());
+@@ -1470,21 +1484,36 @@ impl CodewhaleClient {
+         &self,
+         url: &str,
+         body: &Value,
++        cache_key: Option<&str>,
+     ) -> Result<(reqwest::Response, Duration)> {
++        let native_session = cache_key.filter(|key| {
++            session_id_header_enabled(self.api_provider, &self.base_url) && !key.is_empty()
++        });
+         let request_body =
+             serde_json::to_vec(body).context("Failed to serialize JSON request body")?;
+         let open_req = self.stream_open_request();
+         let idle_timeout = open_req.idle_timeout;
+         let response = self
+             .send_stream_open_with_retry(|policy| {
+-                super::stream_entry::client_for_policy(
++                let mut builder = super::stream_entry::client_for_policy(
+                     &self.http_client,
+                     self.http1_fallback_client(),
+                     policy,
+                 )
+                 .post(url)
+                 .header(reqwest::header::CONTENT_TYPE, "application/json")
+-                .body(request_body.clone())
++                .body(request_body.clone());
++                if let Some(key) = native_session
++                    && let Ok(value) = reqwest::header::HeaderValue::from_str(key)
++                {
++                    builder = builder
++                        .header(
++                            reqwest::header::HeaderName::from_static("session_id"),
++                            value.clone(),
++                        )
++                        .header(reqwest::header::HeaderName::from_static("session-id"), value);
++                }
++                builder
+             })
+             .await?;
+         Ok((response, idle_timeout))
+@@ -1503,7 +1532,9 @@ impl CodewhaleClient {
+         let replay_input_tokens = prepared.replay_input_tokens;
+         let url = &prepared.endpoint.url;
+ 
+-        let (response, stream_idle_timeout) = match self.open_chat_stream_response(url, body).await
++        let (response, stream_idle_timeout) = match self
++            .open_chat_stream_response(url, body, prepared.prompt_cache_key.as_deref())
++            .await
+         {
+             Ok(opened) => opened,
+             Err(error) => {
+@@ -1900,7 +1931,35 @@ pub fn inspect_prompt_for_request(request: &MessageRequest) -> PromptInspection
+ }
+ 
+ pub fn build_cache_warmup_request(request: &MessageRequest) -> MessageRequest {
+-    PromptBuilder::for_request(request).build_cache_warmup_request()
++    build_cache_warmup_request_for_wire(request, true)
++}
++
++/// Provider-aware warm builder.
++///
++/// Chat Completions replays the real request byte-for-byte and changes only
++/// `max_tokens`. Octet's cache warmer states the contract explicitly:
++/// "The ONLY semantic request change. No synthetic user suffix, assistant
++/// cache boundary, tool choice, or thinking change."
++/// (`crates/octet-agent/src/cache_warmer.rs`, `CacheWarmer::dispatch`).
++/// pi reaches the same conclusion in `packages/ai/src/cache-warming.ts`:
++/// replay the request with a one-token output cap. A synthetic "please reply
++/// OK" tail (the previous implementation) still warms G/T/S/H, but it cannot
++/// warm a large first user turn and it risks provider-side preamble drift.
++///
++/// Messages and Responses keep their old prefix-only warm: their wire
++/// builders derive thinking budgets from `max_tokens`, so replaying with a
++/// one-token cap can change the request shape and land on another entry.
++pub fn build_cache_warmup_request_for_wire(
++    request: &MessageRequest,
++    chat_layout: bool,
++) -> MessageRequest {
++    if chat_layout {
++        let mut warm = request.clone();
++        warm.max_tokens = CACHE_WARMUP_MAX_TOKENS;
++        warm.stream = None;
++        return warm;
++    }
++    PromptBuilder::for_request(request).build_cache_warmup_request(false)
+ }
+ 
+ struct PromptBuilder<'a> {
+@@ -1909,6 +1968,11 @@ struct PromptBuilder<'a> {
+     tools: Option<&'a [Tool]>,
+     model: &'a str,
+     reasoning_effort: Option<&'a str>,
++    tool_choice: Option<&'a serde_json::Value>,
++    metadata: Option<&'a serde_json::Value>,
++    temperature: Option<f32>,
++    top_p: Option<f32>,
++    max_tokens: u32,
+ }
+ 
+ impl<'a> PromptBuilder<'a> {
+@@ -1919,6 +1983,11 @@ impl<'a> PromptBuilder<'a> {
+             tools: request.tools.as_deref(),
+             model: &request.model,
+             reasoning_effort: request.reasoning_effort.as_deref(),
++            tool_choice: request.tool_choice.as_ref(),
++            metadata: request.metadata.as_ref(),
++            temperature: request.temperature,
++            top_p: request.top_p,
++            max_tokens: request.max_tokens,
+         }
+     }
+ 
+@@ -1999,14 +2068,28 @@ impl<'a> PromptBuilder<'a> {
+         inspect_wire_request(self.tools, &messages)
+     }
+ 
+-    fn build_cache_warmup_request(self) -> MessageRequest {
+-        let system = stable_system_prompt(self.system);
+-        let mut messages = stable_history_messages(self.messages);
++    fn build_cache_warmup_request(self, chat_layout: bool) -> MessageRequest {
++        let system = if chat_layout {
++            stable_system_prompt(self.system)
++        } else {
++            self.system.cloned()
++        };
++        let mut messages = Vec::new();
++        if chat_layout {
++            if let Some(session) = session_prefix_message(self.system) {
++                messages.push(session);
++            }
++        }
++        messages.extend(stable_history_messages(self.messages));
+         let tools = self
+             .tools
+             .filter(|tools| !tools.is_empty())
+             .map(<[Tool]>::to_vec);
+-        let tool_choice = tools.as_ref().map(|_| json!("none"));
++        // Warmup must reuse the real request's tool choice. Several
++        // OpenAI-compatible providers prepend a tool-use preamble when
++        // `tool_choice` is `auto`; forcing `none` therefore warms a
++        // different byte prefix and the real turn misses from the start.
++        let tool_choice = self.tool_choice.cloned();
+         messages.push(Message {
+             role: Role::User,
+             content: vec![ContentBlock::Text {
+@@ -2018,19 +2101,28 @@ impl<'a> PromptBuilder<'a> {
+         MessageRequest {
+             model: self.model.to_string(),
+             messages,
+-            max_tokens: CACHE_WARMUP_MAX_TOKENS,
++            // Chat/DeepSeek caches the prompt before generation and accepts a
++            // one-token cap even at high reasoning tiers (measured 99.1%).
++            // Messages/Responses derive the thinking configuration from
++            // `max_tokens`, so shrinking it would change the request shape
++            // and lose the cache entry the warm just wrote. Keep the real cap
++            // there; the fixed user tail keeps the generated output tiny.
++            max_tokens: if chat_layout {
++                CACHE_WARMUP_MAX_TOKENS
++            } else {
++                self.max_tokens
++            },
+             system,
+             tools,
+             tool_choice,
+-            metadata: None,
++            metadata: self.metadata.cloned(),
+             thinking: None,
+-            // Warmup has an intentionally tiny answer contract ("OK"). Do not
+-            // let hidden reasoning consume that allowance before the cacheable
+-            // prefix is accepted by the provider.
+-            reasoning_effort: Some("off".to_string()),
++            // Reasoning effort changes the provider-side preamble. Reusing the
++            // real request's tier is required for the warm prefix to match.
++            reasoning_effort: self.reasoning_effort.map(str::to_string),
+             stream: None,
+-            temperature: None,
+-            top_p: None,
++            temperature: self.temperature,
++            top_p: self.top_p,
+             safety_check: None,
+             title: None,
+         }
+@@ -2134,7 +2226,116 @@ fn push_text_part(parts: &mut Vec<Value>, text: &str) {
+ }
+ 
+ pub const CACHE_WARMUP_USER_TAIL: &str = "请只回复 OK";
+-pub const CACHE_WARMUP_MAX_TOKENS: u32 = 8;
++/// One token is enough to force the provider to accept and persist the
++/// cacheable prefix. It is also compatible with high reasoning tiers: the
++/// provider caches the prompt before generation starts, and the measured
++/// DeepSeek route accepted `max_tokens=1` with `reasoning_effort=high`.
++pub const CACHE_WARMUP_MAX_TOKENS: u32 = 1;
++/// Internal metadata slot used to carry the stable cache identity from the
++/// engine turn loop to the wire builder. It is never serialized by itself.
++pub const PROMPT_CACHE_KEY_METADATA: &str = "hiq_prompt_cache_key";
++
++/// Stable cache identity for one engine session. UUIDs are already stable
++/// across turns; hashing bounds the value to a provider-friendly length
++/// (OpenAI's `prompt_cache_key` limit is 64 characters).
++#[must_use]
++pub fn cache_key_for_session(session_id: &str) -> String {
++    let digest = sha256_hex(session_id.as_bytes());
++    format!("hiq-{}", &digest[..32])
++}
++
++/// Stable cache identity for the request's reusable prefix.
++///
++/// A session id pins one conversation to one namespace, but it also makes
++/// every new conversation start cold: the provider has never seen that key
++/// even when the global system prompt and tool catalog are byte-identical.
++/// Caveman (`proxy/providers/openai/cache_key.go`) and Mistermorph
++/// (`providers/uniai/cache.go`) both derive the key from the stable prefix
++/// instead, so a new session's warm request can read the shared G+T blocks
++/// written by an older session. Only the model and the stable prefix take
++/// part; history, the current user turn, and per-turn metadata must not move
++/// the key.
++#[must_use]
++pub fn cache_key_for_prefix(model: &str, base_static_prefix_hash: &str) -> String {
++    let mut material = String::with_capacity(model.len() + 1 + base_static_prefix_hash.len());
++    material.push_str(model);
++    material.push('\0');
++    material.push_str(base_static_prefix_hash);
++    let digest = sha256_hex(material.as_bytes());
++    format!("hiq-{}", &digest[..32])
++}
++
++/// The cache key carried by an internal request, if one was attached.
++#[must_use]
++pub fn prompt_cache_key_from_request(request: &MessageRequest) -> Option<&str> {
++    request
++        .metadata
++        .as_ref()
++        .and_then(|metadata| metadata.get(PROMPT_CACHE_KEY_METADATA))
++        .and_then(serde_json::Value::as_str)
++        .filter(|key| !key.trim().is_empty())
++}
++
++/// Whether this route accepts the `prompt_cache_key` body field.
++///
++/// `auto` is deliberately conservative: custom OpenAI-compatible relays,
++/// OpenAI, and Codex accept the field; DeepSeek's own endpoint relies on
++/// automatic prefix caching and has historically rejected unknown body
++/// fields, so it is excluded. `HIQ_PROMPT_CACHE_KEY=body|off` overrides the
++/// table without rebuilding.
++#[must_use]
++pub fn prompt_cache_key_body_enabled(provider: ProviderKind, base_url: &str) -> bool {
++    match std::env::var("HIQ_PROMPT_CACHE_KEY").ok().as_deref() {
++        Some("off") | Some("0") | Some("false") => return false,
++        Some("body") | Some("both") | Some("1") | Some("true") => return true,
++        _ => {}
++    }
++    if provider == ProviderKind::Deepseek
++        && codewhale_config::provider_base_url_is_official(provider, base_url)
++    {
++        return false;
++    }
++    // A custom provider pointed straight at DeepSeek's own host has the same
++    // unknown-field risk as the built-in DeepSeek kind. Match the parsed
++    // hostname, not a substring, so a relay whose path or query mentions
++    // DeepSeek still gets the field.
++    if reqwest::Url::parse(base_url)
++        .ok()
++        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
++        .is_some_and(|host| host == "deepseek.com" || host.ends_with(".deepseek.com"))
++    {
++        return false;
++    }
++    matches!(
++        provider,
++        ProviderKind::Custom | ProviderKind::Openai | ProviderKind::OpenaiCodex
++    )
++}
++
++/// Whether this route routes sessions through the native `session_id`
++/// header rather than only the body key. The ChatGPT subscription backend
++/// ignores `prompt_cache_key` for placement and needs this header; other
++/// routes ignore unknown headers, so emitting the same value costs nothing
++/// and covers relays that implement only one of the two conventions.
++///
++/// Galley issue 08 measured this header as the single deciding variable on a
++/// subscription backend (0/6 without it, 6/6 with it); Codex CLI sends it
++/// beside `prompt_cache_key`. Sending both is the superset of validated
++/// practice, not a provider-specific guess.
++#[must_use]
++pub fn session_id_header_enabled(provider: ProviderKind, base_url: &str) -> bool {
++    if matches!(
++        provider,
++        ProviderKind::OpenaiCodex | ProviderKind::Custom | ProviderKind::Openai
++    ) {
++        return true;
++    }
++    let host = reqwest::Url::parse(base_url)
++        .ok()
++        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
++        .unwrap_or_default();
++    host.contains("chatgpt.com") || host.contains("chat.openai.com")
++}
+ /// Wire backstop for tool results (#6508). The engine already fits every
+ /// result it gives the model to the route's inline budget, and marks any cut
+ /// with a recovery footer. This pass only catches history that never went
+@@ -2155,6 +2356,14 @@ const TOOL_RESULT_DEDUP_MIN_CHARS: usize = 1_024;
+ pub struct PromptInspection {
+     pub base_static_prefix_hash: String,
+     pub full_request_prefix_hash: String,
++    /// Per-message wire hashes in order, starting after the session block.
++    /// Comparing the previous list against the current prefix distinguishes
++    /// a legitimate tail append from a rewrite of an already-sent message.
++    pub history_message_hashes: Vec<String>,
++    /// Hash of the session-context message body (the wire-only user message
++    /// between tools and history). Every later token is uncacheable when this
++    /// changes without a declared header re-pin.
++    pub session_prefix_hash: String,
+     /// Hash of the rendered tool catalog JSON, or empty when no tools were supplied.
+     pub tool_catalog_hash: String,
+     pub layers: Vec<PromptLayerInspection>,
+@@ -2253,12 +2462,14 @@ impl PromptLayerStability {
+     }
+ }
+ 
+-fn inspect_wire_request(tools: Option<&[Tool]>, messages: &[Value]) -> PromptInspection {
++pub(crate) fn inspect_wire_request(tools: Option<&[Tool]>, messages: &[Value]) -> PromptInspection {
+     let mut layers = Vec::new();
+     let mut base_static_prefix_parts = Vec::new();
+     let mut full_request_prefix_parts = Vec::new();
+     let mut tool_catalog_hash = String::new();
++    let mut session_prefix_hash = String::new();
+     let mut start_index = 0;
++    let mut session_offset = 0usize;
+ 
+     if let Some(message) = messages.first() {
+         let role = message
+@@ -2280,6 +2491,35 @@ fn inspect_wire_request(tools: Option<&[Tool]>, messages: &[Value]) -> PromptIns
+         }
+     }
+ 
++    // The session block is a wire-only user message. Inspect its inner layers
++    // as session material so diagnostics keep naming environment / memory /
++    // project context instead of reporting one opaque user message.
++    if let Some(message) = messages.get(start_index) {
++        let role = message
++            .get("role")
++            .and_then(Value::as_str)
++            .unwrap_or("unknown");
++        let content = message_content_for_inspect(message);
++        if role == "user"
++            && let Some(inner) = session_context_inner(&content)
++        {
++            session_prefix_hash = sha256_hex(inner.as_bytes());
++            for (name, stability, body) in split_system_layers(inner) {
++                let name = if name == "Global system prefix" {
++                    "Session prefix".to_string()
++                } else {
++                    name
++                };
++                if stability != PromptLayerStability::Dynamic {
++                    full_request_prefix_parts.push(body.to_string());
++                }
++                layers.push(prompt_layer(name, stability, body));
++            }
++            start_index += 1;
++            session_offset = 1;
++        }
++    }
++
+     if let Some(tool_catalog) = logical_tool_catalog_for_inspect(tools) {
+         tool_catalog_hash = sha256_hex(tool_catalog.as_bytes());
+         base_static_prefix_parts.push(tool_catalog.clone());
+@@ -2292,6 +2532,7 @@ fn inspect_wire_request(tools: Option<&[Tool]>, messages: &[Value]) -> PromptIns
+     }
+ 
+     for (index, message) in messages.iter().enumerate().skip(start_index) {
++        let display_index = index - session_offset;
+         let role = message
+             .get("role")
+             .and_then(Value::as_str)
+@@ -2306,7 +2547,7 @@ fn inspect_wire_request(tools: Option<&[Tool]>, messages: &[Value]) -> PromptIns
+         let name = if is_last && role == "user" {
+             "User task".to_string()
+         } else {
+-            format!("Message #{index} {role}")
++            format!("Message #{display_index} {role}")
+         };
+         if stability != PromptLayerStability::Dynamic {
+             full_request_prefix_parts.push(content.clone());
+@@ -2317,17 +2558,40 @@ fn inspect_wire_request(tools: Option<&[Tool]>, messages: &[Value]) -> PromptIns
+         layers.push(layer);
+     }
+ 
++    // Everything after the session block is history. Hash every message
++    // separately so the next request can prove the old list is a byte-prefix
++    // of the new one; a single concatenated hash cannot separate an append
++    // from a rewrite.
++    let history_message_hashes = messages[start_index..]
++        .iter()
++        .map(|message| {
++            sha256_hex(
++                serde_json::to_string(message)
++                    .unwrap_or_default()
++                    .as_bytes(),
++            )
++        })
++        .collect();
++
+     let base_static_prefix = base_static_prefix_parts.join("\n");
+     let full_request_prefix = full_request_prefix_parts.join("\n");
+ 
+     PromptInspection {
+         base_static_prefix_hash: sha256_hex(base_static_prefix.as_bytes()),
+         full_request_prefix_hash: sha256_hex(full_request_prefix.as_bytes()),
++        history_message_hashes,
++        session_prefix_hash,
+         tool_catalog_hash,
+         layers,
+     }
+ }
+ 
++fn session_context_inner(content: &str) -> Option<&str> {
++    let start = content.find(SESSION_CONTEXT_OPEN)? + SESSION_CONTEXT_OPEN.len();
++    let end = content.rfind(SESSION_CONTEXT_CLOSE)?;
++    (end >= start).then(|| &content[start..end])
++}
++
+ fn logical_tool_catalog_for_inspect(tools: Option<&[Tool]>) -> Option<String> {
+     let tools = tools.filter(|tools| !tools.is_empty())?;
+     serde_json::to_string(
+@@ -2503,20 +2767,36 @@ fn is_static_base_layer(name: &str) -> bool {
+ 
+ fn stable_system_prompt(system: Option<&SystemPrompt>) -> Option<SystemPrompt> {
+     let instructions = system_to_instructions(system.cloned())?;
+-    let stable = split_system_layers(&instructions)
+-        .into_iter()
+-        .filter_map(|(_, stability, body)| {
+-            (stability == PromptLayerStability::Static).then_some(body)
+-        })
+-        .collect::<Vec<_>>()
+-        .join("\n\n");
++    let (stable, _) = split_global_system_prefix(&instructions);
+     if stable.trim().is_empty() {
+         None
+     } else {
+-        Some(SystemPrompt::Text(stable))
++        Some(SystemPrompt::Text(stable.trim().to_string()))
+     }
+ }
+ 
++/// The session half of the system prompt, carried as a user message so a
++/// warmup request has exactly the same wire prefix shape as a real turn:
++/// system(global) → tools → session context → history.
++fn session_prefix_message(system: Option<&SystemPrompt>) -> Option<Message> {
++    let instructions = system_to_instructions(system.cloned())?;
++    let (_, session) = split_global_system_prefix(&instructions);
++    // A warmup must not replay a previous session's relay: it is one-shot
++    // dynamic state, and paying to warm it would not help the next real turn.
++    let session = session?.split("## Previous Session Relay").next()?;
++    let session = session.trim();
++    if session.is_empty() {
++        return None;
++    }
++    Some(Message {
++        role: Role::User,
++        content: vec![ContentBlock::Text {
++            text: format!("{SESSION_CONTEXT_OPEN}{session}{SESSION_CONTEXT_CLOSE}"),
++            cache_control: None,
++        }],
++    })
++}
++
+ fn stable_history_messages(messages: &[Message]) -> Vec<Message> {
+     let mut end = messages.len();
+     if messages
+@@ -2824,6 +3104,60 @@ fn merge_adjacent_user_content(previous: Value, current: Value) -> Value {
+     }
+ }
+ 
++/// Byte markers that begin session-scoped material in the flattened system
++/// prompt. Everything before the earliest marker is shared by every session
++/// and every workspace, so it can stay in the `system` slot and be cached
++/// together with the tool catalog. Session material is emitted as the first
++/// user message instead, after the tools (DeepSeek renders system → tools →
++/// messages). See `docs/CACHE-ARCHITECTURE.md` in the hiq repository.
++const SESSION_PREFIX_MARKERS: &[&str] = &[
++    "<project_instructions",
++    "## Project Context Pack",
++    "<!-- cw:ctx:workspace -->",
++    "<!-- cw:ctx:permissions -->",
++    "<!-- cw:ctx:route -->",
++    "<!-- cw:ctx:agent_topology -->",
++    "<!-- cw:ctx:skills_tools -->",
++    "<!-- cw:ctx:token_budget -->",
++    "<!-- cw:ctx:project_instructions -->",
++    "## User Memory",
++    "## Current Session Goal",
++    "## Skills",
++    "## Previous Session Relay",
++    "## Compact",
++];
++
++/// Split the flattened system prompt into `(global, session)` at the first
++/// session-scoped marker. The global slice is returned verbatim so its bytes
++/// stay identical across workspaces and sessions.
++fn split_global_system_prefix(content: &str) -> (&str, Option<&str>) {
++    let boundary = SESSION_PREFIX_MARKERS
++        .iter()
++        .filter_map(|marker| content.find(marker))
++        .min();
++    match boundary {
++        Some(0) => ("", Some(content)),
++        Some(index) => (&content[..index], Some(&content[index..])),
++        None => (content, None),
++    }
++}
++
++/// Escape hatch for the cache-layout split. `HIQ_CACHE_LAYOUT=legacy` keeps
++/// the pre-patch wire shape (all system layers inline) without rebuilding.
++fn cache_layout_legacy() -> bool {
++    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *LEGACY.get_or_init(|| {
++        matches!(
++            std::env::var("HIQ_CACHE_LAYOUT").as_deref(),
++            Ok("legacy") | Ok("Legacy") | Ok("LEGACY")
++        )
++    })
++}
++
++pub(crate) const SESSION_CONTEXT_OPEN: &str =
++    "<codewhale:runtime_event kind=\"session_context\" visibility=\"internal\">\n<system-reminder>\n";
++pub(crate) const SESSION_CONTEXT_CLOSE: &str = "\n</system-reminder>\n</codewhale:runtime_event>";
++
+ fn build_chat_messages_with_reasoning(
+     system: Option<&SystemPrompt>,
+     messages: &[Message],
+@@ -2843,10 +3177,41 @@ fn build_chat_messages_with_reasoning(
+     if let Some(instructions) = system_to_instructions(system.cloned())
+         && !instructions.trim().is_empty()
+     {
+-        out.push(json!({
+-            "role": "system",
+-            "content": instructions,
+-        }));
++        if cache_layout_legacy() {
++            out.push(json!({
++                "role": "system",
++                "content": instructions,
++            }));
++        } else {
++            let (global, session) = split_global_system_prefix(&instructions);
++            if global.trim().is_empty() {
++                out.push(json!({
++                    "role": "system",
++                    "content": instructions,
++                }));
++            } else {
++                out.push(json!({
++                    "role": "system",
++                    "content": global,
++                }));
++            }
++            if let Some(session) = session.filter(|body| !body.trim().is_empty()) {
++                out.push(json!({
++                    "role": "user",
++                    "content": format!(
++                        "{SESSION_CONTEXT_OPEN}{}{SESSION_CONTEXT_CLOSE}",
++                        session.trim()
++                    ),
++                }));
++            }
++            tracing::debug!(
++                target: "codewhale::cache_layout",
++                global_bytes = global.len(),
++                session_bytes = session.map_or(0, str::len),
++                history_messages = messages.len(),
++                "cache_layout"
++            );
++        }
+     }
+ 
+     // Persisted compaction keeps its summary after the bounded last round.
+@@ -3016,13 +3381,24 @@ fn build_chat_messages_with_reasoning(
+             // never of later history. DeepSeek's prefix cache hashes the raw
+             // bytes of every message; flipping `reasoning_content` on/off
+             // depending on whether a follow-up user turn exists rewrites a
+-            // historical message between turns and busts the cache from that
+-            // point onwards. Always emit `reasoning_content` when the model
+-            // requires replay AND the stored message carries thinking text.
+-            // Tool-call messages with empty thinking still need a placeholder
+-            // (DeepSeek 400s without it), but text-only assistant messages
+-            // simply omit the field when there's nothing to replay.
+-            let mut has_reasoning = include_reasoning && !reasoning_content.trim().is_empty();
++            // historical message between turns and busts the cache.
++            //
++            // The field is also model input the provider does not need on an
++            // ordinary completed assistant turn: DeepSeek documents that a
++            // previous round's CoT is not concatenated into the next context,
++            // and its function-calling contract only requires the field on
++            // assistant messages that carry tool calls. Feeding every past
++            // `reasoning_content` back made each turn's new bytes grow with
++            // that turn's thinking budget (measured 2026-11-23: a trivial
++            // two-turn probe grew by ~105 prompt tokens per turn, of which
++            // ~30 were replayed thinking; real coding turns replay thousands).
++            // Text-only turns now omit it deterministically; tool-call turns
++            // keep it (placeholder when empty) and reasoning-only turns keep
++            // it because they have no visible content.
++            let replay_scope_needs_reasoning = has_tool_calls || has_server_tool_calls || !has_text;
++            let mut has_reasoning = include_reasoning
++                && replay_scope_needs_reasoning
++                && !reasoning_content.trim().is_empty();
+             if include_reasoning && has_tool_calls && !has_reasoning {
+                 logging::warn(
+                     "Substituting placeholder reasoning_content for DeepSeek tool-call assistant message",
+diff --git a/crates/engine/src/client/prepared.rs b/crates/engine/src/client/prepared.rs
+index 4a68c89..cfccf68 100644
+--- a/crates/engine/src/client/prepared.rs
++++ b/crates/engine/src/client/prepared.rs
+@@ -304,6 +304,10 @@ pub struct PreparedOutboundRequest {
+     pub omitted_tool_names: Vec<String>,
+     pub image_omission_notice: Option<String>,
+     pub image_projection: Option<crate::llm_client::ImageProjectionReceipt>,
++    /// Stable provider cache identity carried from the engine session. It is
++    /// never part of the wire body by itself; each dialect decides whether it
++    /// belongs in `prompt_cache_key`, in a native session header, or nowhere.
++    pub prompt_cache_key: Option<String>,
+ }
+ 
+ impl PreparedOutboundRequest {
+@@ -329,6 +333,7 @@ impl PreparedOutboundRequest {
+             omitted_tool_names: Vec::new(),
+             image_omission_notice: None,
+             image_projection: None,
++            prompt_cache_key: None,
+         }
+     }
+ 
+diff --git a/crates/engine/src/client/responses.rs b/crates/engine/src/client/responses.rs
+index 7fcc646..866a21d 100644
+--- a/crates/engine/src/client/responses.rs
++++ b/crates/engine/src/client/responses.rs
+@@ -50,6 +50,7 @@ use crate::llm_client::LlmError;
+ #[derive(Clone, Copy)]
+ pub(super) struct ResponsesReplayContext<'a> {
+     pub(super) provider_id: &'a str,
++    pub(super) base_url: &'a str,
+     pub(super) wire_model_id: &'a str,
+     pub(super) reasoning_api_id: Option<&'a str>,
+ }
+@@ -77,6 +78,7 @@ pub(super) fn build_responses_body_for_provider(
+         profile_for_provider(provider),
+         ResponsesReplayContext {
+             provider_id: provider.as_str(),
++            base_url: "",
+             wire_model_id: request.model.as_str(),
+             reasoning_api_id: reasoning_api,
+         },
+@@ -96,6 +98,7 @@ pub(super) fn responses_input_for_provider(
+         profile_for_provider(provider),
+         ResponsesReplayContext {
+             provider_id: provider.as_str(),
++            base_url: "",
+             wire_model_id: request.model.as_str(),
+             reasoning_api_id: reasoning_api,
+         },
+@@ -129,6 +132,14 @@ pub(super) fn build_responses_wire_body(
+     {
+         body["max_output_tokens"] = json!(request.max_tokens);
+     }
++    if let Some(cache_key) = super::chat::prompt_cache_key_from_request(request)
++        && super::chat::prompt_cache_key_body_enabled(
++            ProviderKind::parse(context.provider_id).unwrap_or(ProviderKind::Custom),
++            context.base_url,
++        )
++    {
++        body["prompt_cache_key"] = json!(cache_key);
++    }
+     if profile.request.sampling == SamplingPolicy::TemperatureAndTopP {
+         if let Some(temperature) = request.temperature {
+             body["temperature"] = json!(temperature);
+@@ -357,9 +368,13 @@ impl CodewhaleClient {
+         // returned SSE body carries no reqwest total timeout.
+         let request_body =
+             serde_json::to_vec(&body).context("Failed to serialize Responses API request body")?;
++        let native_session = prepared.prompt_cache_key.as_deref().filter(|key| {
++            super::chat::session_id_header_enabled(self.api_provider, &self.base_url)
++                && !key.is_empty()
++        });
+         let response = self
+             .send_stream_open_with_retry(|policy| {
+-                super::stream_entry::client_for_policy(
++                let mut builder = super::stream_entry::client_for_policy(
+                     &self.http_client,
+                     self.http1_fallback_client(),
+                     policy,
+@@ -367,7 +382,15 @@ impl CodewhaleClient {
+                 .post(&url)
+                 .header("Content-Type", "application/json")
+                 .header("Accept", "text/event-stream")
+-                .body(request_body.clone())
++                .body(request_body.clone());
++                if let Some(key) = native_session
++                    && let Ok(value) = reqwest::header::HeaderValue::from_str(key)
++                {
++                    builder = builder
++                        .header(reqwest::header::HeaderName::from_static("session_id"), value.clone())
++                        .header(reqwest::header::HeaderName::from_static("session-id"), value);
++                }
++                builder
+             })
+             .await
+             .context("Responses API request failed")?;
+diff --git a/crates/engine/src/client/responses/tests.rs b/crates/engine/src/client/responses/tests.rs
+index 1ea7525..e4c98b5 100644
+--- a/crates/engine/src/client/responses/tests.rs
++++ b/crates/engine/src/client/responses/tests.rs
+@@ -791,6 +791,7 @@ fn over_long_encoded_tool_names_are_withheld_from_responses_at_64() {
+         profile_for_provider(ProviderKind::Openai),
+         ResponsesReplayContext {
+             provider_id: ProviderKind::Openai.as_str(),
++            base_url: "https://api.openai.com/v1",
+             wire_model_id: request.model.as_str(),
+             reasoning_api_id: None,
+         },
+@@ -1947,6 +1948,7 @@ fn deepseek_responses_web_tools_guards_options_and_replay() {
+     let profile = profile_for_provider(ProviderKind::Deepseek);
+     let context = ResponsesReplayContext {
+         provider_id: "deepseek",
++        base_url: "https://api.deepseek.com",
+         wire_model_id: "deepseek-v4",
+         reasoning_api_id: None,
+     };
+@@ -1965,6 +1967,7 @@ fn deepseek_responses_web_tools_guards_options_and_replay() {
+     let openai_profile = profile_for_provider(ProviderKind::OpenaiCodex);
+     let openai_context = ResponsesReplayContext {
+         provider_id: "openai-codex",
++        base_url: "https://chatgpt.com/backend-api/codex",
+         wire_model_id: "gpt-5.4",
+         reasoning_api_id: None,
+     };
+diff --git a/crates/engine/src/client/test_cases_04.rs b/crates/engine/src/client/test_cases_04.rs
+index a1b2e99..500e26e 100644
+--- a/crates/engine/src/client/test_cases_04.rs
++++ b/crates/engine/src/client/test_cases_04.rs
+@@ -23,6 +23,59 @@
+         }
+     }
+ 
++    #[test]
++    fn session_id_header_covers_openai_compatible_relays() {
++        assert!(super::chat::session_id_header_enabled(
++            ProviderKind::Custom,
++            "http://127.0.0.1:3425/v1"
++        ));
++        assert!(super::chat::session_id_header_enabled(
++            ProviderKind::Openai,
++            "https://api.openai.com/v1"
++        ));
++        assert!(super::chat::session_id_header_enabled(
++            ProviderKind::OpenaiCodex,
++            "https://chatgpt.com/backend-api"
++        ));
++    }
++
++    #[test]
++    fn prompt_inspection_separates_session_and_history_layers() {
++        let messages = vec![
++            json!({"role": "system", "content": "GLOBAL"}),
++            json!({
++                "role": "user",
++                "content": format!(
++                    "{}SESSION-BODY{}",
++                    super::chat::SESSION_CONTEXT_OPEN,
++                    super::chat::SESSION_CONTEXT_CLOSE
++                ),
++            }),
++            json!({"role": "user", "content": "one"}),
++            json!({"role": "assistant", "content": "two"}),
++        ];
++        let first = super::chat::inspect_wire_request(None, &messages);
++
++        let mut appended = messages.clone();
++        appended.push(json!({"role": "user", "content": "three"}));
++        let grown = super::chat::inspect_wire_request(None, &appended);
++        assert_eq!(
++            &grown.history_message_hashes[..first.history_message_hashes.len()],
++            &first.history_message_hashes[..],
++            "an append must keep the old message hashes byte-identical"
++        );
++
++        let mut rewritten = appended.clone();
++        rewritten[3] = json!({"role": "assistant", "content": "TWO"});
++        let rewrite = super::chat::inspect_wire_request(None, &rewritten);
++        assert_ne!(
++            rewrite.history_message_hashes[1], first.history_message_hashes[1],
++            "rewriting an already-sent assistant message must be visible"
++        );
++        assert_eq!(first.session_prefix_hash, grown.session_prefix_hash);
++        assert_ne!(first.session_prefix_hash, String::new());
++    }
++
+     #[test]
+     fn disabled_auth_strips_every_auth_header_dialect_at_client_sink() {
+         let mut extra = HashMap::new();
+@@ -701,7 +754,7 @@
+     }
+ 
+     #[test]
+-    fn chat_messages_keep_current_turn_reasoning_content() {
++    fn chat_messages_drop_completed_turn_reasoning_content() {
+         let message = Message {
+             role: Role::Assistant,
+             content: vec![
+@@ -726,10 +779,9 @@
+             assistant.get("content").and_then(Value::as_str),
+             Some("done")
+         );
+-        assert_eq!(
+-            assistant.get("reasoning_content").and_then(Value::as_str),
+-            Some("plan"),
+-            "thinking-mode models keep reasoning_content while still in the current turn"
++        assert!(
++            assistant.get("reasoning_content").is_none(),
++            "a completed text-only turn is history; DeepSeek does not carry its CoT forward"
+         );
+     }
+ 
+@@ -916,12 +968,12 @@
+     }
+ 
+     #[test]
+-    fn chat_messages_keep_prior_non_tool_reasoning_after_new_user_turn() {
+-        // The serialized JSON for a stored assistant message MUST be a pure
+-        // function of that message — never of what comes after it. DeepSeek's
+-        // prompt cache hashes the leading bytes of every request; flipping
+-        // `reasoning_content` on/off across turns rewrites historical bytes
+-        // and busts the prefix cache from that message onwards. (#583)
++    fn chat_messages_drop_prior_non_tool_reasoning_after_new_user_turn() {
++        // Dropping is still a pure function of the stored message: every
++        // text-only assistant turn omits the field on turn N and N+1, so the
++        // historical bytes never toggle. DeepSeek documents that a previous
++        // round's CoT is not concatenated into the next context; only
++        // tool-call assistant messages need the field replayed.
+         let messages = vec![
+             Message {
+                 role: Role::User,
+@@ -964,10 +1016,9 @@
+             assistant.get("content").and_then(Value::as_str),
+             Some("Final answer")
+         );
+-        assert_eq!(
+-            assistant.get("reasoning_content").and_then(Value::as_str),
+-            Some("Internal explanation plan"),
+-            "reasoning_content must be preserved across follow-up user turns to keep DeepSeek's prefix cache warm"
++        assert!(
++            assistant.get("reasoning_content").is_none(),
++            "text-only history must not replay stale CoT (it is neither required nor cached input)"
+         );
+     }
+ 
+@@ -1339,7 +1390,7 @@
+     }
+ 
+     #[test]
+-    fn cache_warmup_request_reuses_stable_prefix_and_fixed_user_tail() {
++    fn cache_warmup_request_replays_the_real_request_exactly() {
+         let request = MessageRequest {
+                 model: "deepseek-v4-pro".to_string(),
+                 messages: vec![
+@@ -1377,21 +1428,36 @@
+ 
+         let warmup = build_cache_warmup_request(&request);
+ 
+-        assert_eq!(warmup.max_tokens, 8);
+-        assert_eq!(warmup.temperature, None);
++        assert_eq!(warmup.max_tokens, 1);
++        assert_eq!(warmup.temperature, Some(0.7));
+         assert_eq!(warmup.top_p, None);
+-        assert_eq!(warmup.reasoning_effort.as_deref(), Some("off"));
++        assert_eq!(
++            warmup.reasoning_effort.as_deref(),
++            Some("max"),
++            "warm must reuse the real request's reasoning tier; provider preambles differ per tier"
++        );
+         assert_eq!(warmup.tools.as_ref().map(Vec::len), Some(1));
+-        assert_eq!(warmup.tool_choice, Some(json!("none")));
+-        assert_eq!(warmup.messages.len(), 2);
+-        assert_eq!(warmup.messages[0].role, "assistant");
+-        assert_eq!(warmup.messages[1].role, "user");
+         assert_eq!(
+-            warmup.messages[1].content,
+-            vec![ContentBlock::Text {
+-                text: "请只回复 OK".to_string(),
+-                cache_control: None,
+-            }]
++            warmup.tool_choice, None,
++            "warm must not invent a tool choice the real request did not use"
++        );
++        // Octet's replay contract: the warm is the real request with only the
++        // output cap changed. No synthetic tail, no dropped latest user turn,
++        // no stripping of the relay. Any of those makes the warmed bytes a
++        // different prefix from the request we actually want to cache.
++        assert_eq!(warmup.messages, request.messages);
++        assert_eq!(warmup.system, request.system);
++        assert_eq!(warmup.metadata, request.metadata);
++        assert_eq!(warmup.stream, None);
++        assert!(
++            warmup
++                .messages
++                .iter()
++                .any(|message| matches!(
++                    &message.content[0],
++                    ContentBlock::Text { text, .. } if text == "Dynamic latest user task"
++                )),
++            "the real first user turn must be part of the warmed prefix"
+         );
+ 
+         let wire = build_chat_messages_for_request(&warmup);
+@@ -1400,16 +1466,211 @@
+             .and_then(|value| value.get("content"))
+             .and_then(Value::as_str)
+             .expect("warmup system prompt");
+-        assert!(system.contains("Stable project rules"));
+-        assert!(!system.contains("Dynamic relay"));
++        assert!(system.contains("Base policy"));
++        assert!(
++            !system.contains("Stable project rules"),
++            "project instructions belong to the session block, not the global system prefix"
++        );
++        assert!(
++            wire
++                .iter()
++                .any(|value| value.to_string().contains("Stable project rules")),
++            "the session block must still carry project instructions"
++        );
++        assert!(
++            system.contains("Dynamic relay") || wire.iter().any(|value| value.to_string().contains("Dynamic relay")),
++            "exact replay must keep the relay bytes the real request will send"
++        );
+         assert!(
+-            !wire
++            wire
+                 .iter()
+                 .any(|value| value.to_string().contains("Dynamic latest user task")),
+-            "warmup must not include the dynamic latest user task"
++            "warmup must include the dynamic latest user task"
+         );
+     }
+ 
++    #[test]
++    fn cache_warmup_preserves_tool_choice_and_reasoning_effort() {
++        let request = MessageRequest {
++            model: "deepseek-v4-pro".to_string(),
++            messages: vec![Message {
++                role: Role::User,
++                content: vec![ContentBlock::Text {
++                    text: "current task".to_string(),
++                    cache_control: None,
++                }],
++            }],
++            max_tokens: 4096,
++            system: Some(SystemPrompt::Text("Base policy".to_string())),
++            tools: Some(vec![test_tool("read_file")]),
++            tool_choice: Some(json!("auto")),
++            metadata: Some(json!({"hiq_prompt_cache_key": "hiq-test"})),
++            thinking: None,
++            reasoning_effort: Some("high".to_string()),
++            stream: Some(true),
++            temperature: Some(0.2),
++            top_p: Some(0.9),
++            safety_check: None,
++            title: None,
++        };
++
++        let warmup = build_cache_warmup_request(&request);
++        assert_eq!(warmup.tool_choice, Some(json!("auto")));
++        assert_eq!(warmup.reasoning_effort.as_deref(), Some("high"));
++        assert_eq!(warmup.temperature, Some(0.2));
++        assert_eq!(warmup.top_p, Some(0.9));
++        assert_eq!(warmup.max_tokens, 1);
++        assert_eq!(
++            warmup
++                .metadata
++                .as_ref()
++                .and_then(|metadata| metadata.get("hiq_prompt_cache_key"))
++                .and_then(Value::as_str),
++            Some("hiq-test")
++        );
++    }
++
++    #[test]
++    fn chat_body_carries_the_session_prompt_cache_key() {
++        let request = MessageRequest {
++            model: "deepseek-v4-pro".to_string(),
++            messages: vec![Message {
++                role: Role::User,
++                content: vec![ContentBlock::Text {
++                    text: "hi".to_string(),
++                    cache_control: None,
++                }],
++            }],
++            max_tokens: 16,
++            system: None,
++            tools: None,
++            tool_choice: None,
++            metadata: Some(json!({"hiq_prompt_cache_key": "hiq-abc"})),
++            thinking: None,
++            reasoning_effort: None,
++            stream: Some(false),
++            temperature: None,
++            top_p: None,
++            safety_check: None,
++            title: None,
++        };
++        let wire = crate::client::chat::build_chat_wire_body(
++            &request,
++            ProviderKind::Custom,
++            "http://127.0.0.1:3425/v1",
++            false,
++            None,
++        )
++        .expect("chat body builds");
++        assert_eq!(wire.body["prompt_cache_key"], json!("hiq-abc"));
++    }
++
++    #[test]
++    fn prefix_cache_key_is_stable_across_sessions_and_tracks_model_and_prefix() {
++        let key = cache_key_for_prefix("deepseek-v4.1-flash", "system+tools");
++        assert_eq!(
++            key,
++            cache_key_for_prefix("deepseek-v4.1-flash", "system+tools"),
++            "identical stable prefixes must share one key across sessions"
++        );
++        assert_eq!(key.len(), 36, "hiq- plus 32 hex characters stays under 64");
++        assert_ne!(
++            key,
++            cache_key_for_prefix("deepseek-v4.1-flash", "system+tools-v2"),
++            "a different tool/system prefix must not share the namespace"
++        );
++        assert_ne!(
++            key,
++            cache_key_for_prefix("another-model", "system+tools"),
++            "the model is part of the provider cache identity"
++        );
++    }
++
++    #[test]
++    fn non_chat_cache_warm_keeps_the_real_output_cap_for_request_shape() {
++        let request = MessageRequest {
++            model: "claude-sonnet-4-6".to_string(),
++            messages: vec![Message {
++                role: Role::User,
++                content: vec![ContentBlock::Text {
++                    text: "hello".to_string(),
++                    cache_control: None,
++                }],
++            }],
++            max_tokens: 8_192,
++            system: Some(SystemPrompt::Text("be helpful".to_string())),
++            tools: None,
++            tool_choice: None,
++            metadata: None,
++            thinking: None,
++            reasoning_effort: Some("high".to_string()),
++            stream: Some(true),
++            temperature: None,
++            top_p: None,
++            safety_check: None,
++            title: None,
++        };
++        let warm = build_cache_warmup_request_for_wire(&request, false);
++        assert_eq!(warm.max_tokens, 8_192);
++        assert_eq!(warm.reasoning_effort.as_deref(), Some("high"));
++        assert_eq!(warm.system, request.system);
++        let chat = build_cache_warmup_request_for_wire(&request, true);
++        assert_eq!(chat.max_tokens, CACHE_WARMUP_MAX_TOKENS);
++    }
++
++    #[test]
++    fn cache_layout_keeps_global_prefix_identical_across_workspaces() {
++        fn system(platform: &str) -> SystemPrompt {
++            SystemPrompt::Text(format!(
++                "GLOBAL RULES\n\n## Core Execution\n\nDo the work.\n\n<!-- cw:ctx:workspace -->\n## Environment\n\n- platform: {platform}\n\n<!-- cw:ctx:route -->\nmodel: deepseek-v4.1-flash\n"
++            ))
++        }
++        fn user(text: &str) -> Message {
++            Message {
++                role: Role::User,
++                content: vec![ContentBlock::Text {
++                    text: text.to_string(),
++                    cache_control: None,
++                }],
++            }
++        }
++
++        let request_a = build_chat_messages(
++            Some(&system("macos-a")),
++            &[user("hello a")],
++            "deepseek-v4.1-flash",
++        );
++        let request_b = build_chat_messages(
++            Some(&system("macos-b")),
++            &[user("hello b")],
++            "deepseek-v4.1-flash",
++        );
++
++        assert_eq!(request_a[0]["role"], "system");
++        assert_eq!(
++            request_a[0]["content"],
++            Value::String("GLOBAL RULES\n\n## Core Execution\n\nDo the work.\n\n".to_string())
++        );
++        assert_eq!(
++            request_a[0]["content"], request_b[0]["content"],
++            "the global system prefix must not contain workspace facts"
++        );
++
++        assert_eq!(request_a[1]["role"], "user");
++        let session = request_a[1]["content"].as_str().expect("session text");
++        assert!(session.starts_with("<codewhale:runtime_event kind=\"session_context\""));
++        assert!(session.contains("platform: macos-a"));
++        assert!(
++            session.contains("<!-- cw:ctx:route -->"),
++            "route facts are session-scoped and must not invalidate the global prefix"
++        );
++        assert!(!session.contains("GLOBAL RULES"));
++
++        assert_eq!(request_a[2]["role"], "user");
++        assert_eq!(request_a[2]["content"], "hello a");
++        assert_ne!(request_a[1]["content"], request_b[1]["content"]);
++    }
++
+     #[test]
+     fn reasoning_effort_scenario() {
+         // Scenario consolidation of: reasoning_effort_uses_deepseek_top_level_thinking_parameter, reasoning_effort_off_disables_top_level_thinking, reasoning_effort_off_is_omitted_for_strict_openai_like_providers, reasoning_effort_atlascloud_speaks_deepseek_dialect, reasoning_effort_modelstudio_writes_nothing_without_a_verified_route, reasoning_effort_moonshot_toggles_thinking, reasoning_effort_edenai_does_not_guess_a_model_dialect, reasoning_effort_ollama_toggles_think_flag
+diff --git a/crates/engine/src/core/engine.rs b/crates/engine/src/core/engine.rs
+index 6912808..4fb0666 100644
+--- a/crates/engine/src/core/engine.rs
++++ b/crates/engine/src/core/engine.rs
+@@ -1263,6 +1263,16 @@ pub struct Engine {
+     /// emitted only when the snapshot actually changed.
+     last_turn_meta_git_snapshot: StdMutex<Option<String>>,
+     turn_meta_git_snapshot: StdMutex<Option<Option<String>>>,
++    /// Session-stable facts last written into `<turn_meta>`.
++    ///
++    /// The block is append-only history: once the first turn names the
++    /// workspace, date, and posture, every later turn that repeats them pays
++    /// tokens without telling the model anything new. Deva's long sessions
++    /// carry no per-turn environment block at all, and Reasonix treats host
++    /// facts as a per-request projection rather than transcript. Emit only
++    /// what changed, keep the first copy in history, and let the common turn
++    /// add nothing but the user's own bytes.
++    last_turn_meta_diet: StdMutex<Option<TurnMetaDietState>>,
+     /// Process-local cache for `estimated_input_tokens`. Memoizes the most
+     /// recent token estimate keyed on `(session.messages_revision,
+     /// system_prompt_fingerprint)`. Five call sites per turn consult this
+@@ -2313,11 +2323,24 @@ impl Engine {
+     }
+ 
+     fn current_runtime_route(&self) -> Result<ResolvedRuntimeRoute, String> {
+-        let config = self
++        let mut config = self
+             .authoritative_route_config
+             .as_ref()
+             .map(|config| config.read().clone())
+             .unwrap_or_else(|| self.api_config.clone());
++        if let Some(session_id) = self
++            .config
++            .session_id
++            .as_deref()
++            .map(str::trim)
++            .filter(|id| !id.is_empty())
++        {
++            config
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| session_id.to_string());
++        }
+         let identity = self
+             .api_provider_identity
+             .as_ref()
+@@ -2347,6 +2370,29 @@ impl Engine {
+     ) -> (Self, EngineHandle) {
+         let _timing = codewhale_runtime::logging::PhaseTimer::start("engine_init");
+         codewhale_release::tls::ensure_rustls_crypto_provider();
++        // OpenCode sends `x-session-affinity: <sessionID>` on every provider
++        // request (packages/opencode/src/session/llm/request.ts). Mirror that
++        // at the engine boundary so a gateway can pin one conversation to one
++        // upstream; otherwise every Runtime thread shares the process-wide
++        // default and a rebalance invalidates DeepSeek's prefix cache. The
++        // Runtime thread id is stable across turns and engine rebuilds.
++        let mut scoped_api_config = None;
++        let api_config = if let Some(session_id) = config
++            .session_id
++            .as_deref()
++            .map(str::trim)
++            .filter(|id| !id.is_empty())
++        {
++            let scoped = scoped_api_config.insert(api_config.clone());
++            scoped
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| session_id.to_string());
++            scoped
++        } else {
++            api_config
++        };
+         let mut instruction_settings =
+             crate::project_context::InstructionSettings::from_config(api_config);
+         let instruction_budget_error = instruction_settings.budget.validate().err();
+@@ -2897,6 +2943,7 @@ impl Engine {
+             last_policy_narrowing: None,
+             last_turn_meta_git_snapshot: StdMutex::new(None),
+             turn_meta_git_snapshot: StdMutex::new(None),
++            last_turn_meta_diet: StdMutex::new(None),
+             token_estimate_cache: TokenEstimateCache::new(),
+             shared_paused: shared_paused.clone(),
+             advisor_emission_guard: None,
+@@ -5509,7 +5556,7 @@ impl Engine {
+         provenance: UserInputProvenance,
+         current_text: &str,
+         snapshot: TurnMetadataSnapshot<'_>,
+-    ) -> ContentBlock {
++    ) -> Option<ContentBlock> {
+         let TurnMetadataSnapshot {
+             planned_compaction,
+             prompt_context,
+@@ -5519,7 +5566,6 @@ impl Engine {
+             policy_narrowing,
+             messages,
+         } = snapshot;
+-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+         let working_set_summary = working_set
+             .summary_block(
+                 &self.config.workspace,
+@@ -5527,6 +5573,12 @@ impl Engine {
+             )
+             .map(|s| s.trim().to_string())
+             .filter(|s| !s.is_empty());
++        let stable = self.stable_turn_meta_state(prompt_context, approval_mode);
++        let previous = self
++            .last_turn_meta_diet
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .clone();
+ 
+         // Facts only (#4780 + turn-meta diet). Mode behavior lives in runtime
+         // policy and the tool catalog, not prose. Preserve the compact
+@@ -5541,33 +5593,33 @@ impl Engine {
+         // external backend, or unavailable. External raw-command backends do
+         // not inherit local workspace/network enforcement claims. Stable per
+         // session, so ordinary turns stay byte-identical.
+-        let sandbox_posture = crate::core::authority::sandbox_policy_for_turn(
+-            prompt_context.mode,
+-            approval_mode,
+-            self.api_config.sandbox_mode.as_deref(),
+-            &self.config.workspace,
+-            crate::core::authority::SandboxNetworkAccess::from_config(
+-                self.api_config.sandbox_network_access,
+-            ),
+-        );
+-        let mut lines = vec![
+-            format!("Current local date: {today}"),
+-            // Workspace path moved here from the static `## Environment` block so
+-            // the static system prefix stays byte-stable across sessions (see
+-            // `render_environment_block` for the prefix-cache rationale).
+-            format!("Current workspace: {}", self.config.workspace.display()),
+-            format!(
+-                "{PERMISSION_POSTURE_LINE}{}",
+-                approval_mode.permission_chip_label()
+-            ),
+-            format!(
+-                "Current sandbox posture: {}",
+-                sandbox_posture.posture_label_with_enforcement_and_no_new_privs(
+-                    self.sandbox_enforcement,
+-                    self.no_new_privs_active,
+-                )
+-            ),
+-        ];
++        let mut lines = Vec::new();
++        if previous.as_ref().map_or(true, |state| state.date != stable.date) {
++            lines.push(format!("Current local date: {}", stable.date));
++        }
++        // Workspace path moved here from the static `## Environment` block so
++        // the static system prefix stays byte-stable across sessions (see
++        // `render_environment_block` for the prefix-cache rationale). It is
++        // session-pinned, so only the first turn (or a workspace reset) needs
++        // to carry it.
++        if previous
++            .as_ref()
++            .map_or(true, |state| state.workspace != stable.workspace)
++        {
++            lines.push(format!("Current workspace: {}", stable.workspace));
++        }
++        if previous
++            .as_ref()
++            .map_or(true, |state| state.permission != stable.permission)
++        {
++            lines.push(format!("{PERMISSION_POSTURE_LINE}{}", stable.permission));
++        }
++        if previous
++            .as_ref()
++            .map_or(true, |state| state.sandbox != stable.sandbox)
++        {
++            lines.push(format!("Current sandbox posture: {}", stable.sandbox));
++        }
+         if approval_mode == ApprovalMode::Never {
+             lines.push(
+                 "Approval prompts are disabled; do not request escalation for this turn."
+@@ -5605,7 +5657,11 @@ impl Engine {
+         if let Some(line) = self.active_goal_token_budget_line(prompt_context) {
+             lines.push(line);
+         }
+-        if let Some(working_set_summary) = working_set_summary {
++        if previous
++            .as_ref()
++            .map_or(true, |state| state.working_set == working_set_summary)
++            && let Some(working_set_summary) = working_set_summary
++        {
+             lines.push(working_set_summary);
+         }
+         // #5187 (k3-gap F3): the git snapshot re-collects branch/dirty state
+@@ -5632,12 +5688,71 @@ impl Engine {
+                 lines.push(format!("Git workspace: {git_snapshot}"));
+             }
+         }
++        if lines.is_empty() {
++            return None;
++        }
+         let summary = lines.join("\n");
+ 
+-        ContentBlock::Text {
++        Some(ContentBlock::Text {
+             text: format!("<turn_meta>\n{summary}\n</turn_meta>"),
+             cache_control: None,
++        })
++    }
++
++    /// The session-stable facts `<turn_meta>` may carry. Pure: preview and
++    /// the real turn both derive the same value from the same snapshot.
++    fn stable_turn_meta_state(
++        &self,
++        prompt_context: &NextTurnPromptContext,
++        approval_mode: ApprovalMode,
++    ) -> TurnMetaDietState {
++        let sandbox_posture = crate::core::authority::sandbox_policy_for_turn(
++            prompt_context.mode,
++            approval_mode,
++            self.api_config.sandbox_mode.as_deref(),
++            &self.config.workspace,
++            crate::core::authority::SandboxNetworkAccess::from_config(
++                self.api_config.sandbox_network_access,
++            ),
++        );
++        TurnMetaDietState {
++            date: chrono::Local::now().format("%Y-%m-%d").to_string(),
++            workspace: self.config.workspace.display().to_string(),
++            permission: approval_mode.permission_chip_label().to_string(),
++            sandbox: sandbox_posture.posture_label_with_enforcement_and_no_new_privs(
++                self.sandbox_enforcement,
++                self.no_new_privs_active,
++            ),
++            working_set: None,
++        }
++    }
++
++    /// Remember the stable facts this turn actually wrote into history.
++    ///
++    /// Called after the user message is appended, never from preview: a
++    /// hypothetical turn must not make the next real turn believe it already
++    /// told the model a fact it never received.
++    fn record_turn_meta_diet(
++        &self,
++        prompt_context: &NextTurnPromptContext,
++        approval_mode: ApprovalMode,
++        working_set: &codewhale_runtime::working_set::WorkingSet,
++    ) {
++        if self.api_config.runtime_chat_isolated {
++            return;
+         }
++        let mut state = self.stable_turn_meta_state(prompt_context, approval_mode);
++        state.working_set = working_set
++            .summary_block(
++                &self.config.workspace,
++                &crate::tools::file::working_set_read_allowed,
++            )
++            .map(|s| s.trim().to_string())
++            .filter(|s| !s.is_empty());
++        *self
++            .last_turn_meta_diet
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+     }
+ 
+     async fn capture_turn_meta_git_snapshot(&self) -> Option<String> {
+@@ -5759,17 +5874,19 @@ impl Engine {
+         {
+             crate::tools::goal::omit_repeated_goal_objective(&mut text, snapshot.messages);
+         }
+-        let turn_metadata = (!self.api_config.runtime_chat_isolated).then(|| {
+-            self.turn_metadata_block_from_snapshot(
+-                routed_model,
+-                auto_model,
+-                reasoning_effort,
+-                reasoning_effort_auto,
+-                provenance,
+-                &text,
+-                snapshot,
+-            )
+-        });
++        let turn_metadata = (!self.api_config.runtime_chat_isolated)
++            .then(|| {
++                self.turn_metadata_block_from_snapshot(
++                    routed_model,
++                    auto_model,
++                    reasoning_effort,
++                    reasoning_effort_auto,
++                    provenance,
++                    &text,
++                    snapshot,
++                )
++            })
++            .flatten();
+         let mut content = self.user_content_blocks(text);
+         if let Some(turn_metadata) = turn_metadata {
+             content.push(turn_metadata);
+@@ -8030,6 +8147,11 @@ impl Engine {
+             };
+             user_msg.content.splice(image_index..image_index, images);
+             self.session.add_message(user_msg);
++            self.record_turn_meta_diet(
++                &prompt_context,
++                self.session.approval_mode,
++                &self.session.working_set,
++            );
+             let user_msg_index = self.session.messages.len().saturating_sub(1);
+             if self.accepts_owner_turn_input(provenance, false) {
+                 match input_authorship {
+@@ -12040,6 +12162,16 @@ pub struct TurnMetadataSnapshot<'a> {
+     pub messages: &'a [Message],
+ }
+ 
++/// Session-stable facts last written into a `<turn_meta>` block.
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct TurnMetaDietState {
++    date: String,
++    workspace: String,
++    permission: String,
++    sandbox: String,
++    working_set: Option<String>,
++}
++
+ /// Immutable prompt facts for the next accepted turn.
+ ///
+ /// Both production and `/preview-request` compose through this value. It owns
+@@ -12527,10 +12659,12 @@ use self::streaming::{
+ };
+ use self::tool_catalog::{
+     CODE_EXECUTION_TOOL_NAME, EXECUTE_TOOLS_TOOL_NAME, JS_EXECUTION_TOOL_NAME, ToolSurfacePolicy,
+-    active_tools_for_request, build_model_tool_catalog_with_surface,
++    active_tools_for_request_ordered, build_model_tool_catalog_with_surface,
+     default_synthetic_catalog_tool_names, default_tool_choice, execute_code_execution_tool,
+     maybe_hydrate_requested_deferred_tool, missing_tool_error_message,
+ };
++#[cfg(any(test, feature = "test-support"))]
++use self::tool_catalog::active_tools_for_request;
+ #[cfg(test)]
+ use self::tool_catalog::{
+     active_tools_for_step, build_model_tool_catalog, ensure_advanced_tooling, execute_tool_search,
+diff --git a/crates/engine/src/core/engine/compaction.rs b/crates/engine/src/core/engine/compaction.rs
+index b433e2b..1baf211 100644
+--- a/crates/engine/src/core/engine/compaction.rs
++++ b/crates/engine/src/core/engine/compaction.rs
+@@ -259,6 +259,24 @@ impl Engine {
+             prompt_context.context_window.map(|window| window.tokens),
+             input_tokens,
+         )?;
++        let conservative =
++            self.active_input_tokens_with_current_text(current_text, system_prompt, messages);
++        let pressure = codewhale_runtime::context_budget::usage_percent(
++            budget.window_tokens,
++            conservative as u64,
++        );
++        // The estimate is a continuously changing number. Sending it every
++        // turn adds bytes the model cannot act on and is exactly what the
++        // `context_pressure_message` contract forbids (threshold labels, not
++        // percentages). Below the warning threshold the host's UI already
++        // owns this telemetry; emit it only when the model has a decision to
++        // make (planned compaction) or is near the limit.
++        if planned_compaction.is_none()
++            && pressure
++                < codewhale_runtime::context_budget::CONTEXT_WARNING_THRESHOLD_PERCENT
++        {
++            return None;
++        }
+         let estimate = format!(
+             "Estimated conversation input: {input_tokens} / {} context tokens ({:.1}%).",
+             budget.window_tokens,
+@@ -280,12 +298,6 @@ impl Engine {
+             }
+             return Some(format!("{estimate} Automatic compaction is enabled."));
+         }
+-        let conservative =
+-            self.active_input_tokens_with_current_text(current_text, system_prompt, messages);
+-        let pressure = codewhale_runtime::context_budget::usage_percent(
+-            budget.window_tokens,
+-            conservative as u64,
+-        );
+         Some(context_pressure_message(pressure).map_or_else(
+             || format!("{estimate} Automatic compaction is off."),
+             |warning| format!("{warning}. {estimate} Making room automatically is off for this session. /compact saves the original conversation and its model-written handoff before replacing context."),
+diff --git a/crates/engine/src/core/engine/context.rs b/crates/engine/src/core/engine/context.rs
+index 29a350a..a86ef5b 100644
+--- a/crates/engine/src/core/engine/context.rs
++++ b/crates/engine/src/core/engine/context.rs
+@@ -743,6 +743,275 @@ pub fn tool_result_context_view_with_window(
+     }
+ }
+ 
++/// Share of the last parent prompt a whole tool batch may add, in percent.
++///
++/// Cache hit is `1 - new / prefix`, so a step that adds 1% of the reported
++/// prompt keeps the following request at ~99%. The completion and framing of
++/// the same step spend the remainder; this is a ceiling, not a target.
++/// Arithmetic and project evidence: `docs/CACHE-RESEARCH-V4.md` §2.
++const TOOL_BATCH_BUDGET_PREFIX_PERCENT: u64 = 1;
++
++/// Floor for small sessions: the smallest view that still holds a complete
++/// recovery receipt (Deva's measured `DiskRef` text is ~110 characters; a
++/// head/tail window adds the rest). A 2,000-character floor was the first
++/// draft, but at a 12K-token prefix that is ~500 tokens (~4%) and caps the
++/// next request at 96%, which contradicts the 99% target. Capability is kept
++/// by the artifact plus `retrieve_tool_result`, the same Full → Summary →
++/// DiskRef ladder Deva uses, not by inflating the inline view.
++const TOOL_BATCH_BUDGET_MIN_CHARS: usize = 320;
++/// A tool result block cannot be dropped (every `tool_use` needs its
++/// `tool_result`), so a batch of `n` results can never cost less than `n`
++/// receipts. This is the per-receipt reserve the shared budget grows to when
++/// a step calls many tools at once.
++const TOOL_RESULT_RECEIPT_FLOOR_CHARS: usize = 128;
++
++/// Characters one model step's tool results may add to the conversation.
++///
++/// Two ceilings that are already in force elsewhere:
++/// - [`crate::route_budget::route_inline_char_budget`] (3% of the window),
++///   because a batch should never exceed what one result may occupy;
++/// - 1% of the last parent prompt's reported tokens, because that is what the
++///   cache arithmetic allows without dropping the next call below 99%.
++///
++/// `HIQ_TOOL_BUDGET=off` disables the aggregate cap; a numeric value pins it
++/// in characters for benchmarks. An unknown prefix falls back to the inline
++/// ceiling, which is what a first request has to work with.
++pub(super) fn tool_batch_char_budget_with_override(
++    window_tokens: Option<u32>,
++    prefix_tokens: Option<u32>,
++    override_raw: Option<&str>,
++) -> Option<usize> {
++    if let Some(raw) = override_raw {
++        let raw = raw.trim();
++        if matches!(raw, "off" | "0" | "false" | "no") {
++            return None;
++        }
++        if let Ok(chars) = raw.parse::<usize>() {
++            return Some(chars.max(1));
++        }
++    }
++    let inline = crate::route_budget::route_inline_char_budget(window_tokens);
++    // Four characters per token is the same estimate the inline budget and
++    // the compaction pressure gate use.
++    let prefix_chars = prefix_tokens
++        .map(|tokens| {
++            let chars = u64::from(tokens).saturating_mul(4);
++            usize::try_from(chars.saturating_mul(TOOL_BATCH_BUDGET_PREFIX_PERCENT) / 100)
++                .unwrap_or(usize::MAX)
++        })
++        .unwrap_or(inline);
++    Some(inline.min(prefix_chars).max(TOOL_BATCH_BUDGET_MIN_CHARS))
++}
++
++pub(super) fn tool_batch_char_budget(
++    window_tokens: Option<u32>,
++    prefix_tokens: Option<u32>,
++) -> Option<usize> {
++    tool_batch_char_budget_with_override(
++        window_tokens,
++        prefix_tokens,
++        std::env::var("HIQ_TOOL_BUDGET").ok().as_deref(),
++    )
++}
++
++/// One model step's shared tool-result allowance.
++///
++/// All results of a step append to the same request prefix, so they share one
++/// budget instead of each getting the full per-result inline cap. Results are
++/// spent in call order: each sees `remaining / results_left`, so a small
++/// result leaves room for the next one and a large one cannot consume the
++/// whole batch. Every second cut names an artifact holding the full bytes
++/// first, matching Reasonix's `MaxToolOutputBytes` rule: project to head/tail
++/// only after the full output is durable.
++pub(super) struct ToolResultBatchBudget {
++    remaining: Option<usize>,
++    results_left: usize,
++}
++
++impl ToolResultBatchBudget {
++    pub(super) fn new(
++        window_tokens: Option<u32>,
++        prefix_tokens: Option<u32>,
++        results: usize,
++    ) -> Self {
++        let results = results.max(1);
++        // Keep the bound `new content <= budget` true even when the 1% share
++        // is smaller than the receipts themselves would be.
++        let receipt_floor = TOOL_RESULT_RECEIPT_FLOOR_CHARS.saturating_mul(results);
++        Self {
++            remaining: tool_batch_char_budget(window_tokens, prefix_tokens)
++                .map(|chars| chars.max(receipt_floor)),
++            results_left: results,
++        }
++    }
++
++    pub(super) fn budget_chars(&self) -> Option<usize> {
++        self.remaining
++    }
++
++    #[cfg(test)]
++    pub(super) fn with_budget(chars: usize, results: usize) -> Self {
++        Self {
++            remaining: Some(chars),
++            results_left: results.max(1),
++        }
++    }
++
++    fn next_cap(&mut self) -> Option<usize> {
++        let cap = self.remaining? / self.results_left.max(1);
++        self.results_left = self.results_left.saturating_sub(1);
++        Some(cap)
++    }
++
++    fn charge(&mut self, chars: usize) {
++        if let Some(remaining) = self.remaining.as_mut() {
++            *remaining = remaining.saturating_sub(chars);
++        }
++    }
++
++    /// The model's view of one successful result under this batch allowance.
++    ///
++    /// The per-result projection runs first (structured summaries, `read`
++    /// passthrough, 3% inline cap). Only a view that would still push the
++    /// batch over budget is cut again, and that cut writes the full output to
++    /// a session artifact before naming its `retrieve_tool_result` ref.
++    pub(super) fn view(
++        &mut self,
++        provider: ProviderKind,
++        model: &str,
++        route_limits: Option<RouteLimits>,
++        effective_window: Option<u32>,
++        tool_id: &str,
++        tool_name: &str,
++        session_id: &str,
++        output: &mut ToolResult,
++    ) -> String {
++        let mut view = tool_result_context_view_with_window(
++            provider,
++            model,
++            route_limits,
++            effective_window,
++            tool_name,
++            output,
++        );
++        // `retrieve_tool_result` is the expansion path for everything this
++        // budget cut. Re-cutting it would save the excerpt as yet another
++        // artifact and hand the model a new ref to chase: the V5 probe saw an
++        // 8,301-character summary become a 91-character receipt, and the model
++        // spent five more calls walking the chain. The tool already bounds
++        // itself (`max_bytes`: 8 KiB default, 128 KiB hard) and the projection
++        // above still applies the route's 3% inline ceiling, so that declared
++        // window is the authority for this one tool — the same "already
++        // bounded output passes through" rule as `read_budget_bytes` and
++        // `evidence_available`.
++        if tool_name == super::tool_catalog::TOOL_RESULT_RETRIEVAL_NAME {
++            let chars = view.text.chars().count();
++            self.results_left = self.results_left.saturating_sub(1);
++            self.charge(chars);
++            tracing::debug!(
++                target: "tool_budget",
++                tool_id,
++                tool_name,
++                context_chars = chars,
++                "retrieval result passes the step budget: its schema already bounds it"
++            );
++            return view.text;
++        }
++        let Some(cap) = self.next_cap() else {
++            return view.text;
++        };
++        let chars = view.text.chars().count();
++        if chars <= cap {
++            self.charge(chars);
++            return view.text;
++        }
++
++        // The second cut drops bytes the first projection may have kept. Save
++        // the untouched output first so the footer can name a ref, then
++        // rebuild the view if it had given up on an artifact.
++        let saved = crate::tools::truncate::preserve_full_output_for_model_context(
++            output, tool_id, tool_name, session_id,
++        );
++        if view.needs_full_output_artifact && saved {
++            view = tool_result_context_view_with_window(
++                provider,
++                model,
++                route_limits,
++                effective_window,
++                tool_name,
++                output,
++            );
++        }
++        let recovery = recovery_ref(output.metadata.as_ref());
++        let recovery_path = recovery.as_ref().map(|recovery| recovery.path);
++        let retrieval_ref = recovery.as_ref().and_then(|recovery| recovery.artifact_id);
++        tracing::debug!(
++            target: "tool_budget",
++            tool_id,
++            tool_name,
++            original_chars = chars,
++            budget_chars = cap,
++            artifact = retrieval_ref.unwrap_or("none"),
++            "tool result projected to the step's shared cache budget"
++        );
++        let fitted = crate::tools::truncate::fit_to_inline_budget(
++            &view.text,
++            cap,
++            recovery_path,
++            retrieval_ref,
++        );
++        self.charge(fitted.chars().count());
++        fitted
++    }
++
++    /// The model's view of one failed result under the same allowance.
++    ///
++    /// A failure payload is capped at 100 KiB by the existing spillover
++    /// threshold, which is still far above one step's 1% share on a long
++    /// session. Treat it exactly like a successful result: save the full
++    /// message, then project it.
++    pub(super) fn error_text(
++        &mut self,
++        error: &str,
++        tool_id: &str,
++        tool_name: &str,
++        session_id: &str,
++    ) -> String {
++        let text = format!("Error: {error}");
++        let Some(cap) = self.next_cap() else {
++            return text;
++        };
++        let chars = text.chars().count();
++        if chars <= cap {
++            self.charge(chars);
++            return text;
++        }
++        let mut projected = ToolResult::error(error.to_string());
++        crate::tools::truncate::preserve_full_output_for_model_context(
++            &mut projected,
++            tool_id,
++            tool_name,
++            session_id,
++        );
++        let recovery = recovery_ref(projected.metadata.as_ref());
++        let recovery_path = recovery.as_ref().map(|recovery| recovery.path);
++        let retrieval_ref = recovery.as_ref().and_then(|recovery| recovery.artifact_id);
++        tracing::debug!(
++            target: "tool_budget",
++            tool_id,
++            tool_name,
++            original_chars = chars,
++            budget_chars = cap,
++            artifact = retrieval_ref.unwrap_or("none"),
++            "tool error projected to the step's shared cache budget"
++        );
++        let fitted =
++            crate::tools::truncate::fit_to_inline_budget(&text, cap, recovery_path, retrieval_ref);
++        self.charge(fitted.chars().count());
++        fitted
++    }
++}
++
+ /// Finish a structured summary: when it left anything out, end it with the
+ /// same recovery instruction every other cut carries.
+ fn summary_view(
+diff --git a/crates/engine/src/core/engine/preview/tests.rs b/crates/engine/src/core/engine/preview/tests.rs
+index 7f3388a..bc67fd3 100644
+--- a/crates/engine/src/core/engine/preview/tests.rs
++++ b/crates/engine/src/core/engine/preview/tests.rs
+@@ -278,6 +278,9 @@ fn turn_metadata_uses_planned_cross_route_limits_not_installed_limits() {
+         None,
+     );
+     let system_prompt = engine.compose_stable_system_prompt(&prompt_context);
++    // 20K chars is ~5K tokens: below the warning threshold on the planned
++    // 123K route, so the estimate line is deliberately absent. The installed
++    // 4K route below still proves which limits were consulted.
+     let planned_pressure = engine
+         .context_pressure_line(
+             "cross-route budget",
+@@ -285,10 +288,11 @@ fn turn_metadata_uses_planned_cross_route_limits_not_installed_limits() {
+             system_prompt.as_ref(),
+             &engine.session.messages,
+             None,
+-        )
+-        .unwrap();
+-    assert!(planned_pressure.contains("/ 123456 context tokens"));
+-    assert!(!planned_pressure.contains("Context pressure:"));
++        );
++    assert!(
++        planned_pressure.is_none(),
++        "below-threshold turns must not carry a changing estimate: {planned_pressure:?}"
++    );
+     let installed_context = NextTurnPromptContext::for_planned_turn(
+         ProviderKind::Deepseek,
+         "deepseek-v4-flash".to_string(),
+@@ -342,7 +346,7 @@ fn turn_metadata_uses_planned_cross_route_limits_not_installed_limits() {
+         !metadata.contains("Context pressure:"),
+         "planned route metadata must remain below warning: {metadata}"
+     );
+-    assert!(metadata.contains("/ 123456 context tokens"), "{metadata}");
++    assert!(!metadata.contains("context tokens"), "{metadata}");
+     assert!(!metadata.contains("/ 4096 context tokens"), "{metadata}");
+ }
+ 
+diff --git a/crates/engine/src/core/engine/tests/test_cases_10.rs b/crates/engine/src/core/engine/tests/test_cases_10.rs
+index feecc36..bc77b21 100644
+--- a/crates/engine/src/core/engine/tests/test_cases_10.rs
++++ b/crates/engine/src/core/engine/tests/test_cases_10.rs
+@@ -62,6 +62,9 @@ fn non_yolo_mode_retains_default_defer_policy() {
+         "agent",
+         "todo_write",
+         "load_skill",
++        // Named by every disk-ref receipt; deferring it would force a
++        // tool_search activation before the model can read a result back.
++        "retrieve_tool_result",
+     ] {
+         assert!(!should_default_defer_tool(core, &always_load));
+     }
+diff --git a/crates/engine/src/core/engine/tests/test_cases_14.rs b/crates/engine/src/core/engine/tests/test_cases_14.rs
+index 380ca21..b63157b 100644
+--- a/crates/engine/src/core/engine/tests/test_cases_14.rs
++++ b/crates/engine/src/core/engine/tests/test_cases_14.rs
+@@ -1648,3 +1648,163 @@ fn codex_tool_retention_uses_oauth_route_window_not_asmall_contract_model_window
+ 
+     assert_eq!(context, content.trim());
+ }
++
++#[test]
++fn tool_batch_budget_is_the_smaller_of_inline_and_one_percent_of_the_prefix() {
++    use super::context::tool_batch_char_budget_with_override as budget;
++
++    // 128K window -> 15,360-character inline ceiling; 50K prompt -> 2,000.
++    assert_eq!(budget(Some(128_000), Some(50_000), None), Some(2_000));
++    // A large enough prefix stops being the binding constraint.
++    assert_eq!(budget(Some(128_000), Some(200_000), None), Some(8_000));
++    // First request: no reported prompt, fall back to the inline ceiling.
++    assert_eq!(budget(Some(128_000), None, None), Some(budget_128k()));
++    // Floor is the smallest complete recovery receipt, not a capability
++    // allowance: 12K prompt -> 480 characters (~1%, 99% hit).
++    assert_eq!(budget(Some(128_000), Some(12_000), None), Some(480));
++    assert_eq!(budget(Some(128_000), Some(1_000), None), Some(320));
++    // Operator switches.
++    assert_eq!(budget(Some(128_000), Some(50_000), Some("off")), None);
++    assert_eq!(budget(Some(128_000), Some(50_000), Some("777")), Some(777));
++}
++
++#[test]
++fn one_model_step_spends_a_shared_budget_in_call_order() {
++    with_artifact_home(|_home| {
++        let mut budget = super::context::ToolResultBatchBudget::with_budget(1_000, 2);
++        let first_raw = "a".repeat(400);
++        let second_raw = "b".repeat(5_000);
++        let mut first = ToolResult::success(first_raw.clone());
++        let mut second = ToolResult::success(second_raw.clone());
++
++        // Half the budget is reserved for each remaining result.
++        let first_view = budget.view(
++            ProviderKind::Deepseek,
++            ROUTE_128K,
++            None,
++            None,
++            "call-batch-1",
++            "exec_shell",
++            "session-batch",
++            &mut first,
++        );
++        assert_eq!(first_view, first_raw);
++        assert_eq!(first.content, first_raw);
++
++        let second_view = budget.view(
++            ProviderKind::Deepseek,
++            ROUTE_128K,
++            None,
++            None,
++            "call-batch-2",
++            "exec_shell",
++            "session-batch",
++            &mut second,
++        );
++        assert!(
++            second_view.chars().count() <= 600,
++            "second result must fit what the first left: {} chars",
++            second_view.chars().count()
++        );
++        assert!(second_view.contains("retrieve_tool_result"));
++        assert!(second_view.contains("art_call-batch-2"));
++        // The UI cell keeps the whole result; only the model view is cut.
++        assert_eq!(second.content, second_raw);
++        let metadata = second.metadata.as_ref().expect("artifact stamped");
++        let path = metadata["artifact_path"].as_str().expect("artifact path");
++        assert_eq!(fs::read(path).unwrap(), second_raw.as_bytes());
++    });
++}
++
++#[test]
++fn aggregate_budget_outranks_a_read_that_honored_its_own_budget() {
++    let raw = "line of a deliberately large read\n".repeat(400);
++    let mut output = ToolResult::success(raw.clone()).with_metadata(json!({
++        "read_budget_bytes": raw.len()
++    }));
++
++    // The per-result projection still passes a bounded read through whole.
++    let mut roomy = super::context::ToolResultBatchBudget::with_budget(1_000_000, 1);
++    let whole = roomy.view(
++        ProviderKind::Deepseek,
++        ROUTE_128K,
++        None,
++        None,
++        "call-read-1",
++        "read",
++        "session-read",
++        &mut output,
++    );
++    // The projection trims surrounding whitespace; the bytes themselves pass
++    // through unchanged.
++    assert_eq!(whole, raw.trim());
++
++    // A tight step budget cuts it anyway, after saving the full bytes.
++    let mut tight = super::context::ToolResultBatchBudget::with_budget(1_000, 1);
++    let cut = tight.view(
++        ProviderKind::Deepseek,
++        ROUTE_128K,
++        None,
++        None,
++        "call-read-2",
++        "read",
++        "session-read",
++        &mut output,
++    );
++    assert!(cut.chars().count() <= 1_000, "{}", cut.chars().count());
++    assert!(cut.contains("retrieve_tool_result"));
++    assert!(cut.contains("art_call-read-2"));
++    assert_eq!(output.content, raw);
++}
++
++#[test]
++fn retrieval_result_passes_through_the_step_budget_instead_of_re_artifacting() {
++    with_artifact_home(|_home| {
++        // The default `summary` window: 4 KiB head + 4 KiB tail plus framing.
++        let raw = "0123456789abcdef".repeat(519);
++        assert!(raw.chars().count() > 8_000);
++        let mut retrieval = ToolResult::success(raw.clone());
++
++        // A 391-character step budget is what the V5 probe measured at a
++        // ~9.8K-token prefix. Re-cutting this excerpt turned it into a
++        // 91-character receipt naming a brand-new artifact, and the model
++        // spent five more calls walking that chain.
++        let mut budget = super::context::ToolResultBatchBudget::with_budget(391, 2);
++        let view = budget.view(
++            ProviderKind::Deepseek,
++            ROUTE_128K,
++            None,
++            None,
++            "call-retrieval-1",
++            "retrieve_tool_result",
++            "session-retrieval",
++            &mut retrieval,
++        );
++        assert_eq!(view, raw);
++        assert_eq!(retrieval.content, raw);
++        assert!(
++            retrieval
++                .metadata
++                .as_ref()
++                .and_then(|metadata| metadata.get("artifact_id"))
++                .is_none(),
++            "retrieval must not save its own excerpt as another artifact"
++        );
++
++        // The expansion still spends the step's allowance: the next result in
++        // the same step gets a receipt, never another full payload.
++        let mut following = ToolResult::success("y".repeat(5_000));
++        let following_view = budget.view(
++            ProviderKind::Deepseek,
++            ROUTE_128K,
++            None,
++            None,
++            "call-retrieval-2",
++            "exec_shell",
++            "session-retrieval",
++            &mut following,
++        );
++        assert!(following_view.contains("retrieve_tool_result"));
++        assert!(following_view.contains("art_call-retrieval-2"));
++    });
++}
+diff --git a/crates/engine/src/core/engine/tests/test_cases_15.rs b/crates/engine/src/core/engine/tests/test_cases_15.rs
+index 4510d73..394fc01 100644
+--- a/crates/engine/src/core/engine/tests/test_cases_15.rs
++++ b/crates/engine/src/core/engine/tests/test_cases_15.rs
+@@ -410,6 +410,62 @@ fn turn_metadata_includes_current_local_date_without_working_set() {
+     }
+ }
+ 
++/// The stable half of `<turn_meta>` is append-only history: once turn 1
++/// names the workspace, date, and posture, repeating them on every turn is
++/// pure per-turn miss (the 2026-11-23 cache probe measured ~130 added
++/// tokens per trivial turn, ~85 of them this block). Deva's 99.9% sessions
++/// carry no per-turn environment block; Reasonix keeps host facts out of
++/// the transcript. Emit on change only.
++#[test]
++fn turn_meta_stable_fields_are_emitted_once_until_they_change() {
++    let tmp = tempdir().expect("tempdir");
++    let config = EngineConfig {
++        model: "deepseek-v4-flash".to_string(),
++        workspace: tmp.path().to_path_buf(),
++        ..Default::default()
++    };
++    let (mut engine, _handle) = Engine::new(config, &Config::default());
++
++    let first_context = engine.installed_next_turn_prompt_context();
++    let first = engine.user_text_message_with_turn_metadata("first turn".to_string());
++    let ContentBlock::Text {
++        text: first_meta, ..
++    } = first.content.last().expect("first turn metadata")
++    else {
++        panic!("expected text metadata block");
++    };
++    assert!(first_meta.contains("Current local date:"));
++    assert!(first_meta.contains("Current workspace:"));
++    assert!(first_meta.contains("Current permission posture:"));
++    engine.session.add_message(first);
++    engine.record_turn_meta_diet(
++        &first_context,
++        engine.session.approval_mode,
++        &engine.session.working_set,
++    );
++
++    let second = engine.user_text_message_with_turn_metadata("second turn".to_string());
++    assert_eq!(
++        second.content.len(),
++        1,
++        "unchanged stable facts must not be repeated: {second:?}"
++    );
++
++    // A posture change is new information and must be named, without
++    // dragging the unchanged date/workspace along.
++    engine.session.approval_mode = ApprovalMode::Never;
++    let third = engine.user_text_message_with_turn_metadata("third turn".to_string());
++    let ContentBlock::Text { text: third_meta, .. } =
++        third.content.last().expect("third turn metadata")
++    else {
++        panic!("expected text metadata block");
++    };
++    assert!(third_meta.contains("Current permission posture: Never"));
++    assert!(third_meta.contains("Approval prompts are disabled"));
++    assert!(!third_meta.contains("Current local date:"));
++    assert!(!third_meta.contains("Current workspace:"));
++}
++
+ #[test]
+ fn turn_metadata_surfaces_goal_budget_only_while_goal_active() {
+     let tmp = tempdir().expect("tempdir");
+diff --git a/crates/engine/src/core/engine/tool_catalog.rs b/crates/engine/src/core/engine/tool_catalog.rs
+index 591e3d0..620b6ee 100644
+--- a/crates/engine/src/core/engine/tool_catalog.rs
++++ b/crates/engine/src/core/engine/tool_catalog.rs
+@@ -35,7 +35,7 @@ const CODE_EXECUTION_TOOL_TYPE: &str = "code_execution_20250825";
+ const CODE_EXECUTION_DESCRIPTION: &str = "Execute Python code with the local Python interpreter using this call's execution policy and return stdout/stderr/return_code as JSON.";
+ pub(super) use crate::tools::codemode::EXECUTE_TOOLS_TOOL_NAME;
+ pub(super) use crate::tools::js_execution::JS_EXECUTION_TOOL_NAME;
+-const TOOL_RESULT_RETRIEVAL_NAME: &str = "retrieve_tool_result";
++pub(super) const TOOL_RESULT_RETRIEVAL_NAME: &str = "retrieve_tool_result";
+ const TOOL_SEARCH_TYPE: &str = "tool_search_20251119";
+ const TOOL_SEARCH_DEFAULT_MAX_RESULTS: usize = 8;
+ const TOOL_SEARCH_MAX_RESULTS_LIMIT: usize = 8;
+@@ -135,6 +135,15 @@ pub(super) fn should_default_defer_tool(name: &str, always_load: &HashSet<String
+         return false;
+     }
+ 
++    // Every disk-ref receipt ends by naming this tool. Deferring it makes the
++    // model call `tool_search` first, and each activation rewrites the tool
++    // block ahead of the messages — two full prefix invalidations to read back
++    // one result. Keeping it active costs one small schema once; the receipt
++    // path then appends only messages and leaves the cache prefix intact.
++    if name == TOOL_RESULT_RETRIEVAL_NAME {
++        return false;
++    }
++
+     // Membership-only test (no ordering dependency): the side set built from
+     // DEFAULT_ACTIVE_NATIVE_TOOLS returns identical hit/miss results as the
+     // former `.iter().any(...)` linear scan.
+@@ -578,31 +587,69 @@ pub fn activate_result_dependencies(
+     Ok(!delta.admitted.is_empty() || !delta.evicted.is_empty())
+ }
+ 
+-fn active_tool_list_from_catalog(catalog: &[Tool], active: &HashSet<String>) -> Vec<Tool> {
++fn active_tool_list_from_catalog(
++    catalog: &[Tool],
++    active: &HashSet<String>,
++    activation_order: &[String],
++) -> Vec<Tool> {
+     // Two-pass for prefix-cache stability (#263). Always-loaded tools come
+     // first in their stable catalog order; tools that started life deferred
+     // and were activated mid-conversation by ToolSearch get appended at the
+-    // tail. Otherwise activating a deferred tool shifts every later tool's
++    // tail. Their tail order is the session's first-admission order, not the
++    // catalog's alphabetical order: activating `Git` and then `Web` must not
++    // insert `Git` ahead of `Web` just because `G < W`. Reasonix measured
++    // that only a tail position is free (`benchmarks/tool-surface-cache`):
++    // every byte before an append stays cached, any insert invalidates the
++    // suffix. Otherwise activating a deferred tool shifts every later tool's
+     // byte offset and busts the cached prefix from that point onwards.
+     let catalog_len = catalog.len();
+     let mut head: Vec<Tool> = Vec::with_capacity(catalog_len);
+     let mut tail: Vec<Tool> = Vec::with_capacity(catalog_len);
+     for tool in catalog {
+-        if !active.contains(&tool.name) {
++        if !active.contains(&tool.name) || tool.defer_loading.unwrap_or(false) {
++            continue;
++        }
++        head.push(tool.clone());
++    }
++    for name in activation_order {
++        if !active.contains(name) {
+             continue;
+         }
+-        if tool.defer_loading.unwrap_or(false) {
++        if let Some(tool) = catalog
++            .iter()
++            .find(|tool| tool.name == *name && tool.defer_loading.unwrap_or(false))
++        {
++            tail.push(tool.clone());
++        }
++    }
++    // Active deferred tools with no admission record (config-seeded
++    // `dynamic_active_tools`, restored sessions) keep catalog order after the
++    // admitted ones. A stable fallback beats dropping them from the surface.
++    for tool in catalog {
++        if active.contains(&tool.name)
++            && tool.defer_loading.unwrap_or(false)
++            && !activation_order
++                .iter()
++                .any(|name| name == &tool.name)
++        {
+             tail.push(tool.clone());
+-        } else {
+-            head.push(tool.clone());
+         }
+     }
+     head.extend(tail);
+     head
+ }
+ 
++#[cfg(any(test, feature = "test-support"))]
+ pub(super) fn active_tools_for_step(catalog: &[Tool], active: &HashSet<String>) -> Vec<Tool> {
+-    active_tool_list_from_catalog(catalog, active)
++    active_tool_list_from_catalog(catalog, active, &[])
++}
++
++pub(super) fn active_tools_for_step_ordered(
++    catalog: &[Tool],
++    active: &HashSet<String>,
++    activation_order: &[String],
++) -> Vec<Tool> {
++    active_tool_list_from_catalog(catalog, active, activation_order)
+ }
+ 
+ /// One turn's executable and model-visible tool contract.
+@@ -818,11 +865,22 @@ pub fn active_tools_for_request(
+     catalog: &[Tool],
+     active: &HashSet<String>,
+     strict_tool_mode: bool,
++) -> Option<Vec<Tool>> {
++    active_tools_for_request_ordered(catalog, active, &[], strict_tool_mode)
++}
++
++/// [`active_tools_for_request`] with the session's first-admission order for
++/// deferred tools, so a newly activated tool lands at the tail.
++pub fn active_tools_for_request_ordered(
++    catalog: &[Tool],
++    active: &HashSet<String>,
++    activation_order: &[String],
++    strict_tool_mode: bool,
+ ) -> Option<Vec<Tool>> {
+     if catalog.is_empty() {
+         return None;
+     }
+-    let mut tools = active_tools_for_step(catalog, active);
++    let mut tools = active_tools_for_step_ordered(catalog, active, activation_order);
+     if strict_tool_mode {
+         prepare_tools_for_strict_mode(&mut tools);
+     }
+diff --git a/crates/engine/src/core/engine/tool_catalog/tests.rs b/crates/engine/src/core/engine/tool_catalog/tests.rs
+index 8736898..f22eaf6 100644
+--- a/crates/engine/src/core/engine/tool_catalog/tests.rs
++++ b/crates/engine/src/core/engine/tool_catalog/tests.rs
+@@ -623,3 +623,44 @@ fn strict_mode_marks_compatible_tools_strict() {
+     assert_eq!(tools[0].input_schema["required"], json!([]));
+     assert!(tools[0].input_schema.get("additionalProperties").is_none());
+ }
++
++#[test]
++fn activated_deferred_tools_append_in_first_admission_order() {
++    let mut catalog = vec![tool("bash"), tool("read")];
++    for name in ["Git", "Run", "Web"] {
++        let mut definition = tool(name);
++        definition.defer_loading = Some(true);
++        catalog.push(definition);
++    }
++    fn names(tools: &[Tool]) -> Vec<&str> {
++        tools
++            .iter()
++            .map(|tool| tool.name.as_str())
++            .collect::<Vec<_>>()
++    }
++
++    let mut active = ["bash", "read", "Web"]
++        .into_iter()
++        .map(str::to_string)
++        .collect::<HashSet<_>>();
++    let one = super::active_tools_for_step_ordered(&catalog, &active, &["Web".to_string()]);
++    assert_eq!(names(&one), ["bash", "read", "Web"]);
++
++    // `Git` sorts before `Web` in the catalog, but it was admitted second.
++    // Inserting it by name would shift `Web` and invalidate the cached tail;
++    // first-admission order appends it instead.
++    active.insert("Git".to_string());
++    let two = super::active_tools_for_step_ordered(
++        &catalog,
++        &active,
++        &["Web".to_string(), "Git".to_string()],
++    );
++    assert_eq!(names(&two), ["bash", "read", "Web", "Git"]);
++
++    let one_json = serde_json::to_string(&one).expect("serialize first surface");
++    let two_json = serde_json::to_string(&two).expect("serialize second surface");
++    assert!(
++        two_json.starts_with(&one_json[..one_json.len() - 1]),
++        "the earlier tool surface must stay a byte prefix of the later one"
++    );
++}
+diff --git a/crates/engine/src/core/engine/turn_loop.rs b/crates/engine/src/core/engine/turn_loop.rs
+index 03b7698..9022a3d 100644
+--- a/crates/engine/src/core/engine/turn_loop.rs
++++ b/crates/engine/src/core/engine/turn_loop.rs
+@@ -1824,9 +1824,10 @@ impl Engine {
+                 .as_ref()
+                 .and_then(|manager| manager.pinned_fingerprint())
+         {
+-            let admitted_tools = active_tools_for_request(
++            let admitted_tools = active_tools_for_request_ordered(
+                 &tool_catalog,
+                 &active_tool_names,
++                self.session.tool_activation_cache.activation_order(),
+                 tool_policy.strict_tool_mode,
+             );
+             let admitted = codewhale_core::prefix_cache::PrefixFingerprint::compute_with_tool_cache(
+@@ -5372,6 +5373,25 @@ impl Engine {
+         // sidebar "Goal:" line stays stale for the whole (possibly long)
+         // goal-loop turn while get_goal already reflects the new objective.
+         let mut goal_tool_ran = false;
++        // Every result of this model step lands in the same request prefix, so
++        // they share one added-character budget. A per-result cap alone lets a
++        // parallel batch append several full 3%-of-window results at once and
++        // drops the next request's cache hit below 99%
++        // (`docs/CACHE-RESEARCH-V4.md` §6).
++        let result_count = outcomes.iter().flatten().count();
++        let mut batch_budget = super::context::ToolResultBatchBudget::new(
++            self.active_context_window.map(|window| window.tokens),
++            turn.latest_parent_input_tokens,
++            result_count,
++        );
++        emit_tool_audit(json!({
++            "event": "tool.budget",
++            "prefix_tokens": turn.latest_parent_input_tokens,
++            "window_tokens": self.active_context_window.map(|window| window.tokens),
++            "results": result_count,
++            "budget_chars": batch_budget.budget_chars(),
++        }))
++        .await;
+ 
+         for outcome in outcomes.into_iter().flatten() {
+             let tool_input = outcome.input.clone();
+@@ -5482,15 +5502,24 @@ impl Engine {
+                         "success": output.success,
+                     }))
+                     .await;
+-                    let output_for_context =
+-                        super::context::compact_tool_result_for_route_with_window(
+-                            self.api_provider,
+-                            &self.session.model,
+-                            self.active_route_limits,
+-                            self.active_context_window.map(|window| window.tokens),
+-                            &outcome.name,
+-                            &output,
+-                        );
++                    let output_for_context = batch_budget.view(
++                        self.api_provider,
++                        &self.session.model,
++                        self.active_route_limits,
++                        self.active_context_window.map(|window| window.tokens),
++                        &outcome.id,
++                        &outcome.name,
++                        &self.session.id,
++                        &mut output,
++                    );
++                    emit_tool_audit(json!({
++                        "event": "tool.context",
++                        "tool_id": outcome.id.clone(),
++                        "tool_name": outcome.name.clone(),
++                        "output_chars": output.content.chars().count(),
++                        "context_chars": output_for_context.chars().count(),
++                    }))
++                    .await;
+                     let tool_was_executed = output
+                         .metadata
+                         .as_ref()
+@@ -5614,6 +5643,12 @@ impl Engine {
+                         .find(|tool| tool.name == outcome.name)
+                         .map(|tool| &tool.input_schema);
+                     let error = format_tool_error_with_schema(&e, &outcome.name, input_schema);
++                    let error = batch_budget.error_text(
++                        &error,
++                        &outcome.id,
++                        &outcome.name,
++                        &self.session.id,
++                    );
+                     self.session.working_set.observe_tool_call(
+                         &tool_name_for_ws,
+                         &tool_input,
+@@ -5626,7 +5661,7 @@ impl Engine {
+                             content: vec![ContentBlock::ToolResult {
+                                 execution_id: Some(outcome.id),
+                                 tool_use_id: model_call.provider_id,
+-                                content: format!("Error: {error}"),
++                                content: error,
+                                 is_error: Some(true),
+                                 content_blocks: None,
+                             }],
+diff --git a/crates/engine/src/core/engine/turn_loop/model_step.rs b/crates/engine/src/core/engine/turn_loop/model_step.rs
+index 2e4d714..5319c6e 100644
+--- a/crates/engine/src/core/engine/turn_loop/model_step.rs
++++ b/crates/engine/src/core/engine/turn_loop/model_step.rs
+@@ -79,6 +79,98 @@ impl Engine {
+                 ));
+             }
+         }
++        // First request of a thread: persist the exact cacheable prefix with
++        // the same key/tools/tool_choice/reasoning_effort before the real
++        // request. The warm is synchronous because sending it in the
++        // background races the real request and usually loses; one extra
++        // round-trip on turn 1 is the price of turn-1 cache hits.
++        //
++        // Only `max_tokens` differs between warm and real. Measured on
++        // DeepSeek-compatible routes: same key + same prefix => 99.1% hit on
++        // a 775-token prompt; a different `tool_choice` or `reasoning_effort`
++        // => 0%.
++        // The warm key is local bookkeeping, not the provider key. Include the
++        // resolved route because prefix caches are per upstream namespace: the
++        // same model on another base URL has never seen this key's bytes.
++        // (Octet `cache_warmer.rs` keys its run by endpoint + model; pi
++        // `cache-warmer.ts` cancels a run when the model changes.)
++        let warm_key = crate::client::prompt_cache_key_from_request(&stream_request).map(|key| {
++            format!(
++                "{key}\u{0}{}\u{0}{}",
++                self.api_provider.as_str(),
++                self.api_config.active_route_base_url()
++            )
++        });
++        let rewarm_disabled = matches!(
++            std::env::var("HIQ_CACHE_REWARM").ok().as_deref(),
++            Some("off" | "0" | "false")
++        );
++        let key_changed =
++            warm_key.is_some() && self.session.cache_warm_key.as_deref() != warm_key.as_deref();
++        // A failed warm is not a success. Retry it on a later turn after a
++        // short backoff; otherwise one transient 429/network error leaves the
++        // session cold for the whole 24h TTL. Octet stops warming on failure,
++        // but its warm is a keepalive after a real hit; a first-turn prewarm
++        // has no earlier entry to fall back to, so bounded retry is the safer
++        // contract here.
++        let warm_needed = cache_warm_due(
++            self.session.cache_warm_attempted,
++            self.session.cache_warm_ok,
++            self.session.cache_warmed_at,
++            cache_warm_delay(self.api_provider, &self.api_config.active_route_base_url()),
++            key_changed,
++            rewarm_disabled,
++        );
++        if self.child_host.is_none()
++            && self.rlm_host.is_none()
++            && warm_needed
++            && std::env::var("HIQ_CACHE_PREWARM").ok().as_deref() != Some("off")
++        {
++            self.session.cache_warm_attempted = true;
++            self.session.cache_warmed_at = Some(Instant::now());
++            self.session.cache_warm_key = warm_key;
++            let warm = client.cache_warmup_request(stream_request.clone());
++            let started = Instant::now();
++            match tokio::time::timeout(
++                std::time::Duration::from_secs(20),
++                client.create_message_uncached(warm),
++            )
++            .await
++            {
++                Ok(Ok(response)) => {
++                    self.session.cache_warm_ok = true;
++                    let usage = &response.usage;
++                    let hit = usage.prompt_cache_hit_tokens.unwrap_or(0);
++                    let miss = usage
++                        .prompt_cache_miss_tokens
++                        .unwrap_or_else(|| usage.input_tokens.saturating_sub(hit));
++                    tracing::debug!(
++                        session = %self.session.id,
++                        cache_hit_tokens = hit,
++                        cache_miss_tokens = miss,
++                        elapsed_ms = started.elapsed().as_millis(),
++                        "[cache] prewarm completed"
++                    );
++                }
++                Ok(Err(error)) => {
++                    self.session.cache_warm_ok = false;
++                    tracing::debug!(
++                        session = %self.session.id,
++                        elapsed_ms = started.elapsed().as_millis(),
++                        error = %error,
++                        "[cache] prewarm failed; continuing with the real request"
++                    );
++                }
++                Err(_) => {
++                    self.session.cache_warm_ok = false;
++                    tracing::debug!(
++                        session = %self.session.id,
++                        elapsed_ms = started.elapsed().as_millis(),
++                        "[cache] prewarm timed out; continuing with the real request"
++                    );
++                }
++            }
++        }
+         // Session metrics: the model call is measured from this dispatch
+         // instant (connection setup included), and time-to-first-token is
+         // the gap to the first content-bearing stream event.
+@@ -1169,3 +1261,170 @@ impl Engine {
+         }
+     }
+ }
++
++/// Retry a failed first-turn warm after this long.
++///
++/// One minute is longer than a normal retry storm and shorter than the gap
++/// between most user turns, so a transient failure gets exactly one extra
++/// attempt per following turn instead of burning a warm call every step.
++const CACHE_WARM_FAILURE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
++
++/// Whether a warm request is due for this turn.
++///
++/// The four positive cases are deliberately distinct: first turn, a changed
++/// reusable prefix/route, an expiring TTL, and a retry after a failed warm.
++/// Keeping them in one pure function makes the "do not warm every turn"
++/// property testable.
++fn cache_warm_due(
++    attempted: bool,
++    last_ok: bool,
++    warmed_at: Option<std::time::Instant>,
++    ttl: std::time::Duration,
++    key_changed: bool,
++    rewarm_disabled: bool,
++) -> bool {
++    if !attempted || key_changed {
++        return true;
++    }
++    let Some(at) = warmed_at else {
++        return true;
++    };
++    if !last_ok {
++        return at.elapsed() >= CACHE_WARM_FAILURE_BACKOFF;
++    }
++    !rewarm_disabled && at.elapsed() >= ttl
++}
++
++/// How long to wait before refreshing a prefix that is about to expire.
++///
++/// Pi and Octet both refresh at 90% of the declared TTL with a ten-second
++/// floor (`cache-warming.ts`, `cache_warmer.rs`); refreshing earlier burns
++/// requests, refreshing later loses the prefix. DeepSeek's automatic cache
++/// is documented as long-lived, Anthropic's ephemeral default is five
++/// minutes, and the OpenAI-compatible routes observed here expire within
++/// minutes. `HIQ_CACHE_REWARM_SECS` overrides the table.
++fn cache_warm_delay(
++    provider: codewhale_config::ProviderKind,
++    base_url: &str,
++) -> std::time::Duration {
++    let ttl_secs = std::env::var("HIQ_CACHE_REWARM_SECS")
++        .ok()
++        .and_then(|raw| raw.trim().parse::<u64>().ok())
++        .unwrap_or_else(|| {
++            let provider_name = provider.as_str();
++            let host = base_url.to_ascii_lowercase();
++            if provider_name.contains("deepseek") {
++                86_400
++            } else if provider_name.contains("anthropic") || host.contains("anthropic") {
++                300
++            } else {
++                300
++            }
++        });
++    std::time::Duration::from_secs((ttl_secs.saturating_mul(9) / 10).max(10))
++}
++
++#[cfg(test)]
++mod cache_warm_tests {
++    use super::*;
++    use std::time::{Duration, Instant};
++
++    const TTL: Duration = Duration::from_secs(3_600);
++
++    #[test]
++    fn first_turn_always_warms() {
++        assert!(cache_warm_due(
++            false,
++            false,
++            None,
++            TTL,
++            false,
++            false
++        ));
++    }
++
++    #[test]
++    fn successful_warm_is_not_repeated_inside_the_ttl() {
++        assert!(!cache_warm_due(
++            true,
++            true,
++            Some(Instant::now()),
++            TTL,
++            false,
++            false
++        ));
++    }
++
++    #[test]
++    fn successful_warm_refreshes_after_the_ttl() {
++        let expired = Instant::now()
++            .checked_sub(TTL + Duration::from_secs(1))
++            .expect("test clock has enough history");
++        assert!(cache_warm_due(
++            true,
++            true,
++            Some(expired),
++            TTL,
++            false,
++            false
++        ));
++    }
++
++    #[test]
++    fn failed_warm_waits_for_backoff_before_retrying() {
++        assert!(!cache_warm_due(
++            true,
++            false,
++            Some(Instant::now()),
++            TTL,
++            false,
++            false
++        ));
++        let cooled = Instant::now()
++            .checked_sub(CACHE_WARM_FAILURE_BACKOFF + Duration::from_secs(1))
++            .expect("test clock has enough history");
++        assert!(cache_warm_due(
++            true,
++            false,
++            Some(cooled),
++            TTL,
++            false,
++            false
++        ));
++    }
++
++    #[test]
++    fn key_or_route_change_warms_even_inside_the_ttl() {
++        assert!(cache_warm_due(
++            true,
++            true,
++            Some(Instant::now()),
++            TTL,
++            true,
++            false
++        ));
++    }
++
++    #[test]
++    fn disable_switch_keeps_a_live_entry_but_does_not_block_the_first_turn() {
++        let expired = Instant::now()
++            .checked_sub(TTL + Duration::from_secs(1))
++            .expect("test clock has enough history");
++        assert!(!cache_warm_due(
++            true,
++            true,
++            Some(expired),
++            TTL,
++            false,
++            true
++        ));
++        assert!(cache_warm_due(
++            false,
++            false,
++            None,
++            TTL,
++            false,
++            true
++        ));
++    }
++}
+diff --git a/crates/engine/src/core/engine/turn_loop/preparation.rs b/crates/engine/src/core/engine/turn_loop/preparation.rs
+index b2b0a20..ac2fd22 100644
+--- a/crates/engine/src/core/engine/turn_loop/preparation.rs
++++ b/crates/engine/src/core/engine/turn_loop/preparation.rs
+@@ -191,9 +191,10 @@ impl Engine {
+                     .await;
+         }
+ 
+-        let active_tools = active_tools_for_request(
++        let active_tools = crate::core::engine::tool_catalog::active_tools_for_request_ordered(
+             &progress.tool_catalog,
+             &progress.active_tool_names,
++            self.session.tool_activation_cache.activation_order(),
+             strict_tool_mode,
+         );
+         let guard_effort = resolve_auto_effort(
+@@ -565,6 +566,7 @@ impl Engine {
+             },
+             reasoning_effort: effective_reasoning_effort,
+         });
++        self.attach_cache_identity(&mut request);
+         if turn.max_output_tokens.is_some() {
+             request.max_tokens = request
+                 .max_tokens
+@@ -902,6 +904,7 @@ impl Engine {
+             tool_choice: None,
+             reasoning_effort,
+         });
++        self.attach_cache_identity(&mut request);
+         let Some(output_cap) = crate::route_budget::request_output_cap_for_input_with_window(
+             self.api_provider,
+             &self.session.model,
+@@ -935,3 +938,93 @@ impl Engine {
+         })
+     }
+ }
++
++impl Engine {
++    /// Attach the request's stable cache identity to every model-bound request.
++    ///
++    /// The key lives in `metadata` because that is the only provider-neutral slot
++    /// the request DTO already carries across Chat, Messages, Responses, warmup,
++    /// and preview without changing every constructor. Each wire builder decides
++    /// whether it becomes `prompt_cache_key`, a native session header, or nothing.
++    ///
++    /// OpenAI-compatible routes use a prefix-derived key so a brand-new session
++    /// can read the G+T blocks another session already warmed. The ChatGPT/Codex
++    /// subscription backend is the exception: it routes by session identity
++    /// (Galley issue 08, Codex `prompt_cache_key.rs`), so there the session id is
++    /// the correct key.
++    fn attach_cache_identity(&mut self, request: &mut codewhale_core::request::MessageRequest) {
++        let inspection = crate::client::inspect_prompt_for_request(request);
++        let prefix_key = crate::client::cache_key_for_prefix(
++            &request.model,
++            &inspection.base_static_prefix_hash,
++        );
++        let key = if self.api_provider == codewhale_config::ProviderKind::OpenaiCodex {
++            crate::client::cache_key_for_session(&self.session.id)
++        } else {
++            prefix_key
++        };
++        let mut metadata = match request.metadata.take() {
++            Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
++            Some(_) | None => serde_json::json!({}),
++        };
++        if let Some(object) = metadata.as_object_mut() {
++            object.insert(
++                crate::client::PROMPT_CACHE_KEY_METADATA.to_string(),
++                serde_json::Value::String(key),
++            );
++        }
++        request.metadata = Some(metadata);
++        self.audit_cache_prefix(&inspection);
++    }
++
++    /// Attribute a local prefix change *before* the provider answers.
++    ///
++    /// `PrefixStabilityManager` covers only the system/tool pair. A miss can
++    /// still come from the session-context message or from rewriting history
++    /// in place. Report each layer separately so "we changed the prefix" is
++    /// never confused with "the provider returned less cache than the bytes
++    /// allow" (Reasonix `cache_shape.go`, Tianshu `cache-diagnostic.ts`).
++    fn audit_cache_prefix(&mut self, inspection: &crate::client::PromptInspection) {
++        let current = crate::core::session::CacheAuditSnapshot {
++            base_static_prefix_hash: inspection.base_static_prefix_hash.clone(),
++            tool_catalog_hash: inspection.tool_catalog_hash.clone(),
++            session_prefix_hash: inspection.session_prefix_hash.clone(),
++            history_message_hashes: inspection.history_message_hashes.clone(),
++            message_count: inspection.layers.len(),
++        };
++        if let Some(previous) = self.session.last_cache_audit.take() {
++            if previous.base_static_prefix_hash != current.base_static_prefix_hash
++                || previous.tool_catalog_hash != current.tool_catalog_hash
++            {
++                tracing::warn!(
++                    target: "prefix_cache",
++                    static_changed = previous.base_static_prefix_hash != current.base_static_prefix_hash,
++                    tools_changed = previous.tool_catalog_hash != current.tool_catalog_hash,
++                    "cache audit: static system/tools changed; every request starts cold"
++                );
++            } else if previous.session_prefix_hash != current.session_prefix_hash {
++                tracing::warn!(
++                    target: "prefix_cache",
++                    "cache audit: session-context message changed in place; every token after \
++                     tools misses even though system/tools are stable"
++                );
++            } else if let Some(index) = previous
++                .history_message_hashes
++                .iter()
++                .enumerate()
++                .find(|(index, hash)| current.history_message_hashes.get(*index) != Some(*hash))
++                .map(|(index, _)| index)
++            {
++                tracing::warn!(
++                    target: "prefix_cache",
++                    first_rewritten_message = index,
++                    previous_messages = previous.history_message_hashes.len(),
++                    current_messages = current.history_message_hashes.len(),
++                    "cache audit: already-sent history was rewritten or truncated; the provider \
++                     cannot reuse the old prefix"
++                );
++            }
++        }
++        self.session.last_cache_audit = Some(current);
++    }
++}
+diff --git a/crates/engine/src/core/runtime_contract/model.rs b/crates/engine/src/core/runtime_contract/model.rs
+index 7a0b18f..bcafccc 100644
+--- a/crates/engine/src/core/runtime_contract/model.rs
++++ b/crates/engine/src/core/runtime_contract/model.rs
+@@ -66,6 +66,10 @@ pub trait ModelClient: Send + Sync {
+         self.billing_base_url()
+             .is_some_and(|url| codewhale_config::provider_base_url_is_official(provider, url))
+     }
++    /// Build the warm request on this client's real wire layout.
++    fn cache_warmup_request(&self, request: MessageRequest) -> MessageRequest {
++        crate::client::build_cache_warmup_request(&request)
++    }
+     async fn create_message(&self, request: MessageRequest) -> Result<MessageResponse>;
+     /// Fresh authorization evidence; cache-owning adapters must bypass it.
+     async fn create_message_uncached(&self, request: MessageRequest) -> Result<MessageResponse> {
+@@ -128,6 +132,10 @@ where
+         LlmClient::supports_catalog_reviewer_model(self, candidate)
+     }
+ 
++    fn cache_warmup_request(&self, request: MessageRequest) -> MessageRequest {
++        LlmClient::cache_warmup_request(self, request)
++    }
++
+     async fn create_message(&self, request: MessageRequest) -> Result<MessageResponse> {
+         LlmClient::create_message(self, request).await
+     }
+diff --git a/crates/engine/src/core/session.rs b/crates/engine/src/core/session.rs
+index 2912f36..86c2982 100644
+--- a/crates/engine/src/core/session.rs
++++ b/crates/engine/src/core/session.rs
+@@ -46,6 +46,17 @@ pub const TOOL_ACTIVATION_CACHE_MAX_SCHEMA_BYTES: usize = 16 * 1024;
+ pub struct ToolActivationCache {
+     /// Least-recently used at the front, most-recently used at the back.
+     names: VecDeque<String>,
++    /// Deferred tools in first-admission order, never reordered by later use.
++    ///
++    /// The outbound `tools` array appends deferred activations in this order.
++    /// `names` is an LRU and moves a tool to the back every time it is used,
++    /// so ordering the wire by `names` would rewrite the tail whenever the
++    /// model called an already-visible tool. Reasonix
++    /// `benchmarks/tool-surface-cache/README.md` measured the difference:
++    /// appending at the tail keeps every earlier byte cached, while any other
++    /// position invalidates the suffix. First-admission order makes every new
++    /// activation an append.
++    order: Vec<String>,
+     last_use: HashMap<String, u64>,
+     uses: u64,
+     current_turn_floor: u64,
+@@ -163,6 +174,7 @@ impl ToolActivationCache {
+             };
+             if !keep {
+                 next.names.retain(|cached| cached != name);
++                next.order.retain(|cached| cached != name);
+                 next.last_use.remove(name);
+                 evicted.push(name.clone());
+             }
+@@ -176,6 +188,7 @@ impl ToolActivationCache {
+             return;
+         }
+         self.names.retain(|name| !removed.contains(name));
++        self.order.retain(|name| !removed.contains(name));
+         self.last_use.retain(|name, _| !removed.contains(name));
+     }
+ 
+@@ -272,12 +285,16 @@ impl ToolActivationCache {
+             }
+             batch.push(name.clone());
+             self.names.push_back(name.clone());
++            if !self.order.iter().any(|admitted| admitted == name) {
++                self.order.push(name.clone());
++            }
+             while Self::exceeds_budget(&self.names.iter().cloned().collect::<Vec<_>>(), measure)? {
+                 let Some(index) = self.eviction_candidate(&batch) else {
+                     break;
+                 };
+                 if let Some(evicted) = self.names.remove(index) {
+                     self.last_use.remove(&evicted);
++                    self.order.retain(|admitted| admitted != &evicted);
+                     delta.evicted.push(evicted);
+                 }
+             }
+@@ -318,6 +335,11 @@ impl ToolActivationCache {
+     pub fn names(&self) -> impl Iterator<Item = &str> {
+         self.names.iter().map(String::as_str)
+     }
++
++    /// Deferred tools in the order they were first admitted this session.
++    pub fn activation_order(&self) -> &[String] {
++        &self.order
++    }
+ }
+ 
+ /// Session state for the engine.
+@@ -416,6 +438,35 @@ pub struct Session {
+     /// state before every subsequent request. None until the first turn.
+     pub frozen_prefix: Option<FrozenPrefix>,
+ 
++    /// Whether this session has already sent its one cache-warm request.
++    ///
++    /// The warm request must share the real first request's exact
++    /// `tools`/`tool_choice`/`reasoning_effort` bytes: DeepSeek-class
++    /// providers inject different preambles for `tool_choice=auto` and for
++    /// each reasoning tier, so a warm built with different parameters lands
++    /// on a different prefix and buys nothing. One attempt per session keeps
++    /// a broken provider from paying a warm round-trip on every turn.
++    pub cache_warm_attempted: bool,
++
++    /// Cache key used by the last warm attempt. A key change means the
++    /// reusable prefix changed (model, tools, or the stable system half),
++    /// so the warm must run again even inside the TTL window.
++    pub cache_warm_key: Option<String>,
++
++    /// Wall-clock time of the last warm attempt. Used to refresh an expiring
++    /// prefix before the next real turn instead of paying a full cold miss.
++    pub cache_warmed_at: Option<std::time::Instant>,
++
++    /// Whether the last warm attempt actually completed. A failed warm is
++    /// retried after a short backoff instead of being treated as a 24-hour
++    /// success, which would leave the session cold for the whole TTL.
++    pub cache_warm_ok: bool,
++
++    /// Cache identity of the previous model request. Compared before every
++    /// dispatch; a changed layer explains a local prefix miss, and "all equal"
++    /// explains an upstream/naming-space miss.
++    pub last_cache_audit: Option<CacheAuditSnapshot>,
++
+     /// Deferred tools explicitly discovered during this conversation. Names
+     /// are revalidated against the live catalog before each request.
+     pub(super) tool_activation_cache: ToolActivationCache,
+@@ -451,6 +502,22 @@ pub struct SessionUsage {
+     pub cache_read_input_tokens: Option<u64>,
+ }
+ 
++/// Byte-level cache identity of the last request this session sent.
++///
++/// `PrefixStabilityManager` only covers system + tools. A prompt can keep that
++/// pair stable and still miss every token after it because the session-context
++/// message or the history projection changed. This snapshot names the four
++/// layers separately so a provider miss can be attributed locally first
++/// (Reasonix `cache_shape.go`, Tianshu `cache-diagnostic.ts`).
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct CacheAuditSnapshot {
++    pub base_static_prefix_hash: String,
++    pub tool_catalog_hash: String,
++    pub session_prefix_hash: String,
++    pub history_message_hashes: Vec<String>,
++    pub message_count: usize,
++}
++
+ impl SessionUsage {
+     /// Add usage from a turn
+     pub fn add(&mut self, usage: &Usage) {
+@@ -507,6 +574,11 @@ impl Session {
+             working_set: WorkingSet::default(),
+             prefix_stability: None,
+             frozen_prefix: None,
++            cache_warm_attempted: false,
++            cache_warm_key: None,
++            cache_warmed_at: None,
++            cache_warm_ok: false,
++            last_cache_audit: None,
+             tool_activation_cache: ToolActivationCache::default(),
+             messages_revision: 0,
+             latest_parent_input_tokens: None,
+@@ -723,6 +795,24 @@ mod tests {
+         assert_eq!(delta.held, vec!["tool_8", "tool_9"]);
+     }
+ 
++    #[test]
++    fn activation_order_keeps_first_admission_and_ignores_lru_touch() {
++        let catalog = ["Git", "Run", "Web"]
++            .into_iter()
++            .map(|name| deferred_tool(name, 16))
++            .collect::<Vec<_>>();
++        let mut cache = ToolActivationCache::default();
++        assert_eq!(cache.activate(&catalog, &["Web".to_string()]).admitted, ["Web"]);
++        assert_eq!(cache.activate(&catalog, &["Git".to_string()]).admitted, ["Git"]);
++
++        // Using a tool reorders the LRU ...
++        assert!(cache.record_use("Web"));
++        assert_eq!(cache.names().collect::<Vec<_>>(), ["Git", "Web"]);
++        // ... but never the outbound append order, or every use would rewrite
++        // the cached tools tail.
++        assert_eq!(cache.activation_order(), ["Web", "Git"]);
++    }
++
+     #[test]
+     fn best_match_survives_byte_overflow_eviction() {
+         let mut catalog = vec![deferred_tool("big_best", 12_000)];
+diff --git a/crates/engine/src/llm_client/mod.rs b/crates/engine/src/llm_client/mod.rs
+index 3a7b59e..e2e6802 100644
+--- a/crates/engine/src/llm_client/mod.rs
++++ b/crates/engine/src/llm_client/mod.rs
+@@ -69,6 +69,13 @@ pub trait LlmClient: Send + Sync {
+     /// Returns the model identifier being used
+     fn model(&self) -> &str;
+ 
++    /// Build this provider's cache-warm request. Default is the Chat layout;
++    /// wire-specific clients override it so a warm never mismatches the real
++    /// session-prefix placement.
++    fn cache_warmup_request(&self, request: MessageRequest) -> MessageRequest {
++        crate::client::build_cache_warmup_request(&request)
++    }
++
+     fn measure_outbound_tools(
+         &self,
+         _request: MessageRequest,
+diff --git a/crates/engine/src/prompts.rs b/crates/engine/src/prompts.rs
+index 16ef5e5..eead280 100644
+--- a/crates/engine/src/prompts.rs
++++ b/crates/engine/src/prompts.rs
+@@ -1315,6 +1315,19 @@ pub fn system_prompt_with_instruction_assembly_for_host(
+     }
+     let mut full_prompt = composed.trim().to_string();
+ 
++    // 4. Lean, runtime-only coding discipline. Context pressure, prompt-cache
++    // accounting, footer presentation, and automatic compaction are host
++    // responsibilities; teaching their UI to the model dilutes the task.
++    //
++    // Keep this immediately after the constitution: it is compile-time static
++    // and belongs to the globally shared cache prefix. The locale preamble,
++    // project pack and translation instruction below are session-scoped, so
++    // anything after them must not sit in the global prefix.
++    if !headless {
++        full_prompt.push_str("\n\n");
++        full_prompt.push_str(CORE_EXECUTION_PROFILE_PROMPT.trim());
++    }
++
+     if let Some(preamble) = preamble {
+         full_prompt = format!("{preamble}\n\n{full_prompt}");
+     }
+@@ -1340,14 +1353,6 @@ pub fn system_prompt_with_instruction_assembly_for_host(
+         );
+     }
+ 
+-    // 4. Lean, runtime-only coding discipline. Context pressure, prompt-cache
+-    // accounting, footer presentation, and automatic compaction are host
+-    // responsibilities; teaching their UI to the model dilutes the task.
+-    if !headless {
+-        full_prompt.push_str("\n\n");
+-        full_prompt.push_str(CORE_EXECUTION_PROFILE_PROMPT.trim());
+-    }
+-
+     // The compaction/relay format is action-specific context. Automatic
+     // compaction owns its structured successor brief, while `/relay` appends
+     // `COMPACT_TEMPLATE` to that command's user message. Keeping the template
+diff --git a/crates/engine/src/runtime_threads/manager.rs b/crates/engine/src/runtime_threads/manager.rs
+index 72313e7..1481219 100644
+--- a/crates/engine/src/runtime_threads/manager.rs
++++ b/crates/engine/src/runtime_threads/manager.rs
+@@ -4107,6 +4107,22 @@ impl RuntimeThreadManager {
+         config: &Config,
+         thread: &ThreadRecord,
+     ) -> Result<ResolvedRuntimeRoute> {
++        // The Runtime turn carries its own resolved route into the engine, so
++        // this is the authoritative place to pin the conversation. OpenCode
++        // does the same with `x-session-affinity: <sessionID>`
++        // (packages/opencode/src/session/llm/request.ts).
++        let mut scoped_config = None;
++        let config = if thread.id.trim().is_empty() {
++            config
++        } else {
++            let scoped = scoped_config.insert(config.clone());
++            scoped
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| thread.id.clone());
++            scoped
++        };
+         let provider_identity = self.provider_identity_for_thread(config, thread)?;
+         if !thread.model.trim().eq_ignore_ascii_case("auto") {
+             return resolve_runtime_thread_route_for_identity(
+@@ -14610,6 +14626,19 @@ impl RuntimeThreadManager {
+                 cfg_snapshot.extra_trusted_paths.push(path.clone());
+             }
+         }
++        // Pin this conversation to one upstream for the whole turn. `start_turn`
++        // rebuilds the HTTP client from this snapshot (route.preflight_async),
++        // so the header has to live here rather than only on the engine-level
++        // config. OpenCode pins the same way with
++        // `x-session-affinity: <sessionID>` in
++        // packages/opencode/src/session/llm/request.ts.
++        if let Some(affinity) = Some(thread.id.trim()).filter(|id| !id.is_empty()) {
++            cfg_snapshot
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| affinity.to_string());
++        }
+         // Optional per-turn provider override: routes this turn only. The
+         // saved thread keeps its provider; `route_thread` is the view the
+         // route, fingerprint and turn receipt are resolved from.
+diff --git a/crates/tui/src/commands/contract/debug_diagnostics.rs b/crates/tui/src/commands/contract/debug_diagnostics.rs
+index 01cd298..a4e04b2 100644
+--- a/crates/tui/src/commands/contract/debug_diagnostics.rs
++++ b/crates/tui/src/commands/contract/debug_diagnostics.rs
+@@ -600,6 +600,9 @@ fn host_inspection(inspection: DebugPromptInspection) -> PromptInspection {
+     PromptInspection {
+         base_static_prefix_hash: inspection.base_static_prefix_hash,
+         full_request_prefix_hash: inspection.full_request_prefix_hash,
++        // Host/debug payloads describe layers, not the exact wire history.
++        history_message_hashes: Vec::new(),
++        session_prefix_hash: String::new(),
+         tool_catalog_hash: inspection.tool_catalog_hash,
+         layers: inspection
+             .layers
+diff --git a/crates/tui/src/commands/groups/core/core.rs b/crates/tui/src/commands/groups/core/core.rs
+index 7bb185e..705c9e5 100644
+--- a/crates/tui/src/commands/groups/core/core.rs
++++ b/crates/tui/src/commands/groups/core/core.rs
+@@ -611,6 +611,8 @@ mod tests {
+         app.session.last_cache_inspection = Some(PromptInspection {
+             base_static_prefix_hash: "base".to_string(),
+             full_request_prefix_hash: "full".to_string(),
++            history_message_hashes: Vec::new(),
++            session_prefix_hash: String::new(),
+             tool_catalog_hash: String::new(),
+             layers: Vec::new(),
+         });

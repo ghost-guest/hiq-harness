@@ -38,8 +38,14 @@ fn tool_calls_and_rework_are_measured_from_http_shaped_events() {
     let _ = sup.pump().unwrap();
 
     let once = read(&path);
-    assert!(once.contains("\"kind\":\"tool.call\""), "tool call not logged: {once}");
-    assert!(once.contains("\"repeat\":false"), "first call must not be a rework: {once}");
+    assert!(
+        once.contains("\"kind\":\"tool.call\""),
+        "tool call not logged: {once}"
+    );
+    assert!(
+        once.contains("\"repeat\":false"),
+        "first call must not be a rework: {once}"
+    );
 
     // 同一条命令再来一次 —— 这才是返工。
     sup.engine.emit("item/completed", call);
@@ -63,17 +69,33 @@ fn cache_hit_inputs_are_recorded_when_the_engine_reports_them() {
     let mut sup = Supervisor::new(engine, log, 128_000);
 
     // HTTP/SSE 形状（蛇形）
-    sup.engine.emit("thread/tokenUsage/updated", json!({ "input_tokens": 2000, "cached_tokens": 1800 }));
+    sup.engine.emit(
+        "thread/tokenUsage/updated",
+        json!({ "input_tokens": 2000, "cached_tokens": 1800 }),
+    );
     let _ = sup.pump().unwrap();
     let body = read(&path);
-    assert!(body.contains("\"kind\":\"usage\""), "usage event not logged: {body}");
-    assert!(body.contains("\"cached_tokens\":1800"), "cached tokens dropped: {body}");
+    assert!(
+        body.contains("\"kind\":\"usage\""),
+        "usage event not logged: {body}"
+    );
+    assert!(
+        body.contains("\"cached_tokens\":1800"),
+        "cached tokens dropped: {body}"
+    );
 
     // stdio 形状（驼峰）
-    sup.engine.emit("thread/tokenUsage/updated", json!({ "promptTokens": 1000, "cachedTokens": 900 }));
+    sup.engine.emit(
+        "thread/tokenUsage/updated",
+        json!({ "promptTokens": 1000, "cachedTokens": 900 }),
+    );
     let _ = sup.pump().unwrap();
     let body = read(&path);
-    assert_eq!(body.matches("\"kind\":\"usage\"").count(), 2, "camelCase usage dropped: {body}");
+    assert_eq!(
+        body.matches("\"kind\":\"usage\"").count(),
+        2,
+        "camelCase usage dropped: {body}"
+    );
 
     let _ = std::fs::remove_file(&path);
 }

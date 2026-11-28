@@ -17,17 +17,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::helpers::*;
 use super::*;
 use crate::mcp::config::{self as mcp_config, SecretUpdate};
 use crate::mcp::manager::McpProbe;
 use crate::mcp::{
     McpError, McpExposure, McpOAuth, McpScope, McpServer, McpServerDef, McpServerStatus,
-    McpTransport, McpTransportKind,
+    McpTransport, McpTransportKind, MASK,
 };
 use crate::theme::tokens::{
     button, input, list_item, modal, panel, ButtonSize, DynamicSpacing, IconSize, Radius, TextSize,
 };
+use crate::ui::banner::{Banner, BannerTone};
+use crate::ui::button::IconButton;
+use crate::ui::button::{Button, ButtonVariant};
+use crate::ui::chip::Pill;
+use crate::ui::chip::{ChipButton, ChipStyle};
+use crate::ui::dialog::modal_button;
+use crate::ui::field::search_field;
+use crate::ui::prelude::*;
 
 /// How long after a configuration change the probe is debounced, so several
 /// quick edits share one `pi mcp list` run.
@@ -54,6 +61,9 @@ pub(super) struct McpEditor {
     pub(super) headers: Entity<ComposerInput>,
     pub(super) exposure: McpExposure,
     pub(super) scope: McpScope,
+    /// Dima hides stored argv values. Editing with `Keep` omits `args` from
+    /// the patch; `Replace` sends the textarea verbatim (including empty).
+    pub(super) args_action: McpArgsAction,
     /// OAuth client settings are opt-in and collapsed by default; most OAuth
     /// servers need none of them (Pi registers itself dynamically).
     pub(super) oauth_open: bool,
@@ -64,6 +74,12 @@ pub(super) struct McpEditor {
     pub(super) oauth_scope: Entity<ComposerInput>,
     /// Validation/save error shown inside the modal.
     pub(super) error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum McpArgsAction {
+    Keep,
+    Replace,
 }
 
 impl McpEditor {
@@ -96,6 +112,20 @@ impl McpEditor {
 pub(super) struct McpAuthJob {
     pub(super) server: String,
     cancel: Arc<AtomicBool>,
+}
+
+/// Dima's OAuth flow is two-step by design: start returns the authorization
+/// URL, then the user pastes the full loopback callback after approving in
+/// the browser. The panel owns the one in-flight attempt so two servers can
+/// never share a callback.
+pub(super) struct McpDimaAuth {
+    pub(super) server: String,
+    pub(super) attempt_id: String,
+    pub(super) authorization_url: String,
+    pub(super) redirect_uri: String,
+    pub(super) callback: Entity<ComposerInput>,
+    pub(super) busy: bool,
+    pub(super) error: Option<String>,
 }
 
 impl OrbitApp {
@@ -170,12 +200,18 @@ impl OrbitApp {
             .workspace()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.workspace_dir());
-        let env = self.mcp.secret_env();
         self.mcp.begin_probe();
+        let use_dima = self.mcp.is_dima();
         cx.spawn(async move |this, cx| {
             let probe = cx
                 .background_executor()
-                .spawn(async move { crate::mcp::manager::probe(&workspace, &env) })
+                .spawn(async move {
+                    if use_dima {
+                        crate::mcp::manager::probe_dima(&workspace)
+                    } else {
+                        crate::mcp::manager::probe(&workspace, &[])
+                    }
+                })
                 .await;
             let _ = this.update(cx, |app, cx| app.on_mcp_probe(probe, cx));
         })
@@ -240,6 +276,16 @@ impl OrbitApp {
     pub(super) fn mcp_apply_now(&mut self, cx: &mut Context<Self>) {
         self.mcp_apply_pending = false;
         let forced = std::mem::take(&mut self.mcp_apply_forced);
+        if !self.mcp.requires_restart() {
+            // Dima applies MCP catalog changes in-process. The probe reflects
+            // them on the next refresh; restarting the bridge would only
+            // interrupt the active conversation.
+            self.mcp_apply_at = None;
+            self.mcp_apply_pending = false;
+            self.mcp_apply_forced = false;
+            cx.notify();
+            return;
+        }
         if self.client.is_none() || !self.runtime_is_live() {
             // Nothing running to refresh; the next spawn reads the new config.
             return;
@@ -275,10 +321,7 @@ impl OrbitApp {
         }
         let workspace = self.workspace_dir();
         self.drop_client();
-        match self
-            .extensions
-            .spawn(&workspace, false, &self.mcp.secret_env())
-        {
+        match self.spawn_pi(&workspace, false) {
             Ok(client) => {
                 self.adopt_client(client);
                 self.mcp_stamp = self.mcp.fingerprint_for(Some(&workspace));
@@ -317,7 +360,8 @@ impl OrbitApp {
 
     /// Whether a running Pi process is behind the on-disk MCP configuration.
     pub(super) fn mcp_restart_needed(&self) -> bool {
-        self.client.is_some()
+        self.mcp.requires_restart()
+            && self.client.is_some()
             && self.runtime_is_live()
             && !self.mcp.fingerprint_matches(self.mcp_stamp)
     }
@@ -348,6 +392,55 @@ impl OrbitApp {
         self.schedule_mcp_probe(Duration::ZERO, cx);
     }
 
+    /// Import the legacy Pi `mcp.json` files once. Dima refuses to overwrite
+    /// an existing catalog and records its own marker, so this is safe to
+    /// expose as an explicit recovery action on an empty page.
+    pub(super) fn mcp_import_pi(&mut self, cx: &mut Context<Self>) {
+        let workspace = self
+            .mcp
+            .workspace()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.workspace_dir());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::mcp::dima::import_pi(&workspace) })
+                .await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(result) => {
+                    let imported = result
+                        .get("imported")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    let skipped = result
+                        .get("skipped")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    if imported.is_empty() {
+                        app.toast_info(if skipped.is_empty() {
+                            tr!("mcp.import_pi_empty").to_string()
+                        } else {
+                            tr!("mcp.import_pi_skipped", reason = skipped).to_string()
+                        });
+                    } else {
+                        app.toast_success(tr!("mcp.import_pi_done", names = imported));
+                    }
+                    app.schedule_mcp_probe(Duration::ZERO, cx);
+                }
+                Err(error) => app.toast_error(error.user_message()),
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn mcp_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_mcp_editor(None, McpTransportKind::Stdio, window, cx);
     }
@@ -356,6 +449,10 @@ impl OrbitApp {
         let Some(server) = self.mcp.server(name).cloned() else {
             return;
         };
+        if server.scope == McpScope::Plugin {
+            self.toast_info(tr!("mcp.scope_plugin_hint"));
+            return;
+        }
         let kind = server.def.transport.kind();
         self.open_mcp_editor(Some(server), kind, window, cx);
     }
@@ -385,7 +482,13 @@ impl OrbitApp {
                             command, args, env, ..
                         } => (
                             command.clone(),
-                            args.join("\n"),
+                            if let Some(info) =
+                                server.dima.as_ref().filter(|info| info.args_count > 0)
+                            {
+                                vec![MASK.to_string(); info.args_count].join("\n")
+                            } else {
+                                args.join("\n")
+                            },
                             mcp_config::env_lines(env),
                             String::new(),
                             String::new(),
@@ -413,6 +516,12 @@ impl OrbitApp {
                     McpScope::Global,
                 ),
             };
+        let args_action = server
+            .as_ref()
+            .and_then(|server| server.dima.as_ref().map(|info| info.args_count))
+            .filter(|count| *count > 0)
+            .map(|_| McpArgsAction::Keep)
+            .unwrap_or(McpArgsAction::Replace);
 
         let oauth = server
             .as_ref()
@@ -504,7 +613,8 @@ impl OrbitApp {
             oauth_text(&oauth.scope),
             cx,
         );
-        window.focus(&name.read(cx).focus_handle(cx));
+        let target = name.read(cx).focus_handle(cx);
+        self.mcp_editor_focus.open(&target, window, cx);
         self.mcp_editor = Some(McpEditor {
             original: server,
             kind,
@@ -517,6 +627,7 @@ impl OrbitApp {
             headers,
             exposure,
             scope,
+            args_action,
             oauth_open,
             oauth_client_id,
             oauth_client_secret,
@@ -625,6 +736,7 @@ impl OrbitApp {
                 .map(|headers| (BTreeMap::new(), headers)),
         };
         let (env, headers) = match parsed {
+            Ok(parts) if self.mcp.is_dima() => parts,
             Ok(parts) => (resolve_map(parts.0), resolve_map(parts.1)),
             Err(error) => {
                 self.set_mcp_editor_error(error, cx);
@@ -729,6 +841,8 @@ impl OrbitApp {
             description: Some(description),
             def,
             new_secrets,
+            replace_args: self.mcp.is_dima() && editor.args_action == McpArgsAction::Replace
+                || !self.mcp.is_dima(),
         };
         match self.mcp.define(&draft) {
             Ok(()) => {
@@ -751,6 +865,11 @@ impl OrbitApp {
         let Some(server) = self.mcp.server(&name) else {
             return;
         };
+        if server.scope == McpScope::Plugin {
+            self.toast_info(tr!("mcp.scope_plugin_hint"));
+            cx.notify();
+            return;
+        }
         let enabled = !server.def.enabled;
         match self.mcp.set_enabled(&name, enabled) {
             Ok(()) => {
@@ -834,6 +953,10 @@ impl OrbitApp {
     /// Pi's; Orbit waits (and can cancel) and refreshes the probe when the
     /// tokens land.
     pub(super) fn mcp_sign_in(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.mcp.is_dima() {
+            self.mcp_dima_sign_in(name, cx);
+            return;
+        }
         if self.mcp_auth.is_some() {
             return;
         }
@@ -844,7 +967,12 @@ impl OrbitApp {
             return;
         }
         let workspace = self.workspace_dir();
-        let env = self.mcp.secret_env();
+        let approve_project = self.local_project_trust_for(&workspace).is_trusted();
+        let env = if approve_project {
+            self.mcp.secret_env()
+        } else {
+            Vec::new()
+        };
         let cancel = Arc::new(AtomicBool::new(false));
         self.mcp_auth = Some(McpAuthJob {
             server: name.clone(),
@@ -865,6 +993,146 @@ impl OrbitApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| app.on_mcp_auth(result, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Dima's sign-in cannot be waited on like Pi's process: it returns an
+    /// authorization URL, and the browser eventually redirects to a loopback
+    /// URI that the user pastes back. Keep that attempt visible inline.
+    fn mcp_dima_sign_in(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.mcp_dima_auth.is_some() {
+            return;
+        }
+        let Some(server) = self.mcp.server(&name).cloned() else {
+            return;
+        };
+        if !server.def.enabled {
+            self.toast_info(tr!("mcp.disabled_toast", name = name));
+            return;
+        }
+        if !server.oauth_candidate() {
+            return;
+        }
+        let workspace = self.workspace_dir();
+        let scope = server.scope;
+        let task_name = name.clone();
+        self.toast_info(tr!("mcp.dima_sign_in_starting", name = name));
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::mcp::dima::auth_start(&workspace, &task_name, scope) })
+                .await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(value) => {
+                    let field = |key: &str| {
+                        value
+                            .get(key)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    let (Some(attempt_id), Some(authorization_url), Some(redirect_uri)) = (
+                        field("attemptId"),
+                        field("authorizationUrl"),
+                        field("redirectUri"),
+                    ) else {
+                        app.toast_error(tr!("mcp.dima_sign_in_bad_reply"));
+                        return;
+                    };
+                    let callback = cx.new(|cx| {
+                        ComposerInput::new(cx)
+                            .with_element_id("mcp-dima-auth-callback")
+                            .with_key_context("Composer Picker")
+                            .with_max_lines(2)
+                            .with_placeholder_key("mcp.dima_callback_placeholder")
+                    });
+                    app.mcp_dima_auth = Some(McpDimaAuth {
+                        server: name.clone(),
+                        attempt_id,
+                        authorization_url,
+                        redirect_uri,
+                        callback,
+                        busy: false,
+                        error: None,
+                    });
+                    cx.notify();
+                }
+                Err(error) => {
+                    let error = error.redacted(|text| app.mcp.redact_text(text));
+                    app.toast_error(error.user_message());
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn mcp_dima_auth_complete(&mut self, cx: &mut Context<Self>) {
+        let (attempt_id, server, callback_url) = {
+            let Some(auth) = self.mcp_dima_auth.as_mut() else {
+                return;
+            };
+            if auth.busy {
+                return;
+            }
+            let callback_url = auth.callback.read(cx).text().trim().to_string();
+            if callback_url.is_empty() {
+                auth.error = Some(tr!("mcp.dima_callback_required").to_string());
+                cx.notify();
+                return;
+            }
+            auth.busy = true;
+            auth.error = None;
+            (auth.attempt_id.clone(), auth.server.clone(), callback_url)
+        };
+        let workspace = self.workspace_dir();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::mcp::dima::auth_complete(&workspace, &attempt_id, &callback_url)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(()) => {
+                    app.mcp_dima_auth = None;
+                    app.toast_success(tr!("mcp.signed_in_toast", name = server));
+                    app.mcp.refresh();
+                    app.schedule_mcp_probe(Duration::from_millis(250), cx);
+                }
+                Err(error) => {
+                    if let Some(auth) = app.mcp_dima_auth.as_mut() {
+                        auth.busy = false;
+                        auth.error = Some(error.user_message());
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn mcp_dima_auth_cancel(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = self.mcp_dima_auth.take() else {
+            return;
+        };
+        let workspace = self.workspace_dir();
+        let attempt_id = auth.attempt_id;
+        let server = auth.server;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::mcp::dima::auth_cancel(&workspace, &attempt_id) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Err(error) = result {
+                    app.toast_error(error.user_message());
+                } else {
+                    app.toast_info(tr!("mcp.sign_in_cancelled", name = server));
+                }
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -894,6 +1162,10 @@ impl OrbitApp {
 
     /// Abort a waiting sign-in; the background task kills Pi's process.
     pub(super) fn mcp_cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.is_dima() {
+            self.mcp_dima_auth_cancel(cx);
+            return;
+        }
         if let Some(job) = &self.mcp_auth {
             job.cancel.store(true, Ordering::Relaxed);
             self.toast_info(tr!("mcp.sign_in_cancelling", name = job.server.clone()));
@@ -903,11 +1175,46 @@ impl OrbitApp {
 
     /// Delete Pi's stored OAuth credentials for one server.
     pub(super) fn mcp_sign_out(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.mcp.is_dima() {
+            let Some(server) = self.mcp.server(&name).cloned() else {
+                return;
+            };
+            let workspace = self.workspace_dir();
+            let scope = server.scope;
+            let task_name = name.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(
+                        async move { crate::mcp::dima::auth_logout(&workspace, &task_name, scope) },
+                    )
+                    .await;
+                let _ = this.update(cx, |app, cx| match result {
+                    Ok(()) => {
+                        app.toast_success(tr!("mcp.signed_out_toast", name = name));
+                        app.mcp.refresh();
+                        app.schedule_mcp_probe(Duration::from_millis(250), cx);
+                    }
+                    Err(error) => {
+                        let error = error.redacted(|text| app.mcp.redact_text(text));
+                        app.toast_error(error.user_message());
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         if self.mcp_auth.is_some() {
             return;
         }
         let workspace = self.workspace_dir();
-        let env = self.mcp.secret_env();
+        let approve_project = self.local_project_trust_for(&workspace).is_trusted();
+        let env = if approve_project {
+            self.mcp.secret_env()
+        } else {
+            Vec::new()
+        };
         let task_name = name.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -952,24 +1259,29 @@ impl OrbitApp {
         }
         let entity = cx.entity();
         Some(
-            button_frame(div().id("status-mcp"), &theme, ButtonSize::Default)
-                .cursor_pointer()
-                .hover_quiet(&theme)
+            Button::new("status-mcp", ButtonVariant::Ghost)
+                .size(ButtonSize::Default)
+                .leading(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(crate::theme::tokens::button::gap(&theme))
+                        .child(icon(
+                            "icons/tools/mcp.svg",
+                            ButtonSize::Default.icon_size().px(&theme),
+                            theme.text_muted,
+                        ))
+                        .child(div().size(px(6.)).rounded_full().bg(dot)),
+                )
+                .label(label)
                 .tip(tr!("mcp.command_open"))
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                .on_mouse_up(&theme, move |_, _, cx| {
                     entity.update(cx, |app, cx| {
                         app.settings_open = true;
                         app.set_settings_section(SettingsSection::Mcp, cx);
                         app.sync_terminal_active(cx);
                     });
                 })
-                .child(icon(
-                    "icons/tools/mcp.svg",
-                    ButtonSize::Default.icon_size().px(&theme),
-                    theme.text_muted,
-                ))
-                .child(div().size(px(6.)).rounded_full().bg(dot))
-                .child(div().text_color(theme.text_secondary).child(label))
                 .into_any_element(),
         )
     }
@@ -1053,41 +1365,32 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         _cx: &Context<Self>,
     ) -> AnyElement {
-        let search = picker_search_frame(div(), &theme)
-            .w_full()
-            .child(icon(
-                "icons/search.svg",
-                input::ICON.px(&theme),
-                theme.text_muted,
-            ))
-            .child(div().flex_1().min_w_0().child(self.mcp_filter.clone()));
+        let search = search_field(self.mcp_filter.clone(), &theme).w_full();
 
-        let refresh = icon_button_frame(div().id("mcp-refresh"), &theme, ButtonSize::Large)
-            .border_1()
-            .border_color(theme.border)
-            .raised(theme.surface_elevated, &theme)
-            .cursor_pointer()
-            .hover_state(&theme)
-            .tip(tr!("mcp.refresh"))
-            .on_mouse_up(MouseButton::Left, {
-                let this = this.clone();
-                move |_, _, cx| this.update(cx, |app, cx| app.mcp_refresh(cx))
-            })
-            .child(refresh_glyph(
+        let refresh = IconButton::glyph(
+            "mcp-refresh",
+            refresh_glyph(
                 "mcp-refresh-spin",
                 ButtonSize::Large.icon_size().px(&theme),
                 self.mcp.is_probing(),
                 theme.text_secondary,
                 theme,
-            ));
+            ),
+        )
+        .size(ButtonSize::Large)
+        .tip(tr!("mcp.refresh"))
+        .on_mouse_up(&theme, {
+            let this = this.clone();
+            move |_, _, cx| this.update(cx, |app, cx| app.mcp_refresh(cx))
+        })
+        // Outlined to sit beside the labelled Add button at the same weight.
+        .border_1()
+        .border_color(theme.hairline())
+        .raised(theme.control_face(theme.surface_elevated), &theme);
 
-        let add = button_frame(div().id("mcp-add"), &theme, ButtonSize::Large)
-            .cursor_pointer()
-            .font_weight(FontWeight::MEDIUM)
-            .raised(theme.action, &theme)
-            .text_color(theme.action_fg)
-            .hover_action(&theme)
-            .pressed_state(&theme, PressedRamp::Action)
+        let add = Button::keyed("mcp-add", ButtonVariant::Primary)
+            .size(ButtonSize::Large)
+            .render(&theme)
             .on_mouse_up(MouseButton::Left, {
                 let this = this.clone();
                 move |_, window, cx| this.update(cx, |app, cx| app.mcp_add(window, cx))
@@ -1148,17 +1451,9 @@ impl OrbitApp {
             .when(!self.mcp.servers().is_empty(), |row| {
                 row.child(tr!("mcp.keys_hint"))
             })
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(mcp_config_dir_label(self.mcp.global_path())),
-            )
-            .when_some(self.mcp.project_path(), |row, path| {
-                row.child(div().min_w_0().truncate().child(tr!(
-                    "mcp.project_dir_label",
-                    path = mcp_config_dir_label(path)
-                )))
+            .child(div().min_w_0().truncate().child(self.mcp.config_label()))
+            .when_some(self.mcp.project_config_label(), |row, label| {
+                row.child(div().min_w_0().truncate().child(label))
             })
             .into_any_element()
     }
@@ -1192,6 +1487,9 @@ impl OrbitApp {
         }
         if self.mcp_external_change {
             rows.push(self.mcp_external_change_card(theme, this.clone(), cx));
+        }
+        if self.mcp_dima_auth.is_some() {
+            rows.push(self.mcp_dima_auth_card(theme, this.clone()));
         }
         if self.mcp_restart_needed() {
             rows.push(self.mcp_restart_card(theme, this.clone(), cx));
@@ -1361,6 +1659,7 @@ impl OrbitApp {
         _cx: &Context<Self>,
     ) -> AnyElement {
         let name = server.name.clone();
+        let read_only = server.scope == McpScope::Plugin;
         let runtime = self.mcp.runtime(&name);
         let status = runtime.status;
         let selected = self.mcp_cursor == Some(server.name.clone());
@@ -1368,7 +1667,11 @@ impl OrbitApp {
         let pending = self
             .mcp_auth
             .as_ref()
-            .is_some_and(|job| job.server == server.name);
+            .is_some_and(|job| job.server == server.name)
+            || self
+                .mcp_dima_auth
+                .as_ref()
+                .is_some_and(|auth| auth.server == server.name);
 
         let mut row = div()
             .id(ElementId::Name(format!("mcp-row-{}", server.name).into()))
@@ -1384,7 +1687,7 @@ impl OrbitApp {
             .gap(DynamicSpacing::Base16.px(&theme))
             .when(first, |row| row.rounded_t(panel::RADIUS.px(&theme)))
             .when(last, |row| row.rounded_b(panel::RADIUS.px(&theme)))
-            .when(selected, |row| row.bg(theme.surface_selected))
+            .when(selected, |row| row.bg(theme.selected_wash()))
             .hover_state(&theme)
             .on_mouse_up(MouseButton::Left, {
                 let this = this.clone();
@@ -1419,7 +1722,9 @@ impl OrbitApp {
                             .child(server.name.clone()),
                     )
                     .child(mcp_chip(tr!(server.scope.label_key()), theme))
-                    .child(mcp_chip(tr!(server.def.exposure.label_key()), theme)),
+                    .when(server.dima.is_none(), |line| {
+                        line.child(mcp_chip(tr!(server.def.exposure.label_key()), theme))
+                    }),
             );
         if let Some(description) = &server.description {
             left = left.child(
@@ -1438,7 +1743,7 @@ impl OrbitApp {
                 .text_color(theme.text_muted)
                 .child(tr!(
                     "mcp.transport_label",
-                    transport = mcp_transport_summary(&server.def.transport)
+                    transport = mcp_transport_summary(server)
                 ))
                 .when(!server.def.enabled, |line| {
                     line.child(tr!("mcp.meta_disabled"))
@@ -1613,21 +1918,11 @@ impl OrbitApp {
                         move |app, _, cx| app.mcp_sign_in(name_sign_in.clone(), cx),
                     ));
                 }
-                let name_toggle = name.clone();
                 let name_test = name.clone();
-                let name_edit = name.clone();
-                let name_remove = name.clone();
-                let actions = div()
+                let mut actions = div()
                     .flex()
                     .items_center()
                     .gap(DynamicSpacing::Base06.px(&theme))
-                    .child(mcp_switch(
-                        format!("mcp-enable-{name}"),
-                        server.def.enabled,
-                        theme,
-                        this.clone(),
-                        move |app, cx| app.mcp_toggle_server(name_toggle.clone(), cx),
-                    ))
                     .child(mcp_icon_action(
                         format!("mcp-test-{name}"),
                         "icons/refresh.svg",
@@ -1635,23 +1930,36 @@ impl OrbitApp {
                         theme,
                         this.clone(),
                         move |app, _, cx| app.mcp_test_server(name_test.clone(), cx),
-                    ))
-                    .child(mcp_icon_action(
-                        format!("mcp-edit-{name}"),
-                        "icons/pencil.svg",
-                        tr!("mcp.edit"),
-                        theme,
-                        this.clone(),
-                        move |app, window, cx| app.mcp_edit(&name_edit, window, cx),
-                    ))
-                    .child(mcp_icon_action(
-                        format!("mcp-delete-{name}"),
-                        "icons/trash.svg",
-                        tr!("mcp.delete"),
-                        theme,
-                        this.clone(),
-                        move |app, _, cx| app.mcp_request_remove(name_remove.clone(), cx),
                     ));
+                if !read_only {
+                    let name_toggle = name.clone();
+                    let name_edit = name.clone();
+                    let name_remove = name.clone();
+                    actions = actions
+                        .child(mcp_switch(
+                            format!("mcp-enable-{name}"),
+                            server.def.enabled,
+                            theme,
+                            this.clone(),
+                            move |app, cx| app.mcp_toggle_server(name_toggle.clone(), cx),
+                        ))
+                        .child(mcp_icon_action(
+                            format!("mcp-edit-{name}"),
+                            "icons/pencil.svg",
+                            tr!("mcp.edit"),
+                            theme,
+                            this.clone(),
+                            move |app, window, cx| app.mcp_edit(&name_edit, window, cx),
+                        ))
+                        .child(mcp_icon_action(
+                            format!("mcp-delete-{name}"),
+                            "icons/trash.svg",
+                            tr!("mcp.delete"),
+                            theme,
+                            this.clone(),
+                            move |app, _, cx| app.mcp_request_remove(name_remove.clone(), cx),
+                        ));
+                }
                 right = right.child(actions);
             }
         }
@@ -1711,19 +2019,123 @@ impl OrbitApp {
                         .child(tr!("mcp.empty_hint")),
                 )
                 .child(
-                    button_frame(div().id("mcp-empty-add"), &theme, ButtonSize::Medium)
-                        .cursor_pointer()
-                        .font_weight(FontWeight::MEDIUM)
-                        .raised(theme.action, &theme)
-                        .text_color(theme.action_fg)
-                        .hover_action(&theme)
-                        .pressed_state(&theme, PressedRamp::Action)
+                    Button::keyed("mcp-empty-add", ButtonVariant::Primary)
+                        .size(ButtonSize::Medium)
+                        .render(&theme)
                         .on_mouse_up(MouseButton::Left, {
                             let this = this.clone();
                             move |_, window, cx| this.update(cx, |app, cx| app.mcp_add(window, cx))
                         })
                         .child(tr!("mcp.add_server")),
-                );
+                )
+                .when(self.mcp.is_dima(), |card| {
+                    card.child(
+                        Button::keyed("mcp-empty-import-pi", ButtonVariant::Secondary)
+                            .size(ButtonSize::Medium)
+                            .render(&theme)
+                            .on_mouse_up(MouseButton::Left, {
+                                let this = this.clone();
+                                move |_, _, cx| this.update(cx, |app, cx| app.mcp_import_pi(cx))
+                            })
+                            .child(tr!("mcp.import_pi")),
+                    )
+                });
+        }
+        card.into_any_element()
+    }
+
+    fn mcp_dima_auth_card(&self, theme: Theme, this: Entity<OrbitApp>) -> AnyElement {
+        let Some(auth) = self.mcp_dima_auth.as_ref() else {
+            return div().into_any_element();
+        };
+        let url = auth.authorization_url.clone();
+        let mut card = div()
+            .w_full()
+            .px(DynamicSpacing::Base16.px(&theme))
+            .py(DynamicSpacing::Base12.px(&theme))
+            .rounded(panel::RADIUS.px(&theme))
+            .border_1()
+            .border_color(theme.accent.opacity(0.4))
+            .bg(theme.accent.opacity(0.06))
+            .flex()
+            .flex_col()
+            .gap(DynamicSpacing::Base08.px(&theme))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(tr!("mcp.dima_auth_title", name = auth.server)),
+            )
+            .child(
+                div()
+                    .text_size(TextSize::Small.px(&theme))
+                    .text_color(theme.text_secondary)
+                    .child(tr!("mcp.dima_auth_body", callback = auth.redirect_uri)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(DynamicSpacing::Base08.px(&theme))
+                    .child(mcp_text_button(
+                        "mcp-dima-auth-open".into(),
+                        tr!("mcp.dima_open_browser"),
+                        theme,
+                        true,
+                        this.clone(),
+                        move |_, _, cx| cx.open_url(&url),
+                    ))
+                    .when(auth.busy, |row| {
+                        row.child(spinner(
+                            "mcp-dima-auth-busy",
+                            IconSize::XSmall.px(&theme),
+                            theme.accent_text,
+                            theme,
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(DynamicSpacing::Base06.px(&theme))
+                    .child(
+                        div()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child(tr!("mcp.dima_callback_label")),
+                    )
+                    .child(
+                        input_field_frame(div(), &theme)
+                            .w_full()
+                            .items_start()
+                            .child(auth.callback.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(DynamicSpacing::Base08.px(&theme))
+                    .child(mcp_text_button(
+                        "mcp-dima-auth-complete".into(),
+                        tr!("mcp.dima_complete"),
+                        theme,
+                        true,
+                        this.clone(),
+                        move |app, _, cx| app.mcp_dima_auth_complete(cx),
+                    ))
+                    .child(mcp_text_button(
+                        "mcp-dima-auth-cancel".into(),
+                        tr!("mcp.cancel"),
+                        theme,
+                        false,
+                        this,
+                        move |app, _, cx| app.mcp_dima_auth_cancel(cx),
+                    )),
+            );
+        if let Some(error) = &auth.error {
+            card = card.child(Banner::note(BannerTone::Error, error.clone(), &theme));
         }
         card.into_any_element()
     }
@@ -1752,7 +2164,7 @@ impl OrbitApp {
             .rounded(panel::RADIUS.px(&theme))
             .border_1()
             .border_color(theme.border_strong)
-            .bg(theme.surface_secondary)
+            .bg(theme.card_fill(theme.surface_secondary))
             .flex()
             .items_center()
             .gap(DynamicSpacing::Base12.px(&theme))
@@ -1844,6 +2256,7 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let theme = theme.for_floating();
         let editor = self.mcp_editor.as_ref()?;
         let editing = editor.original.is_some();
         let title = if editing {
@@ -1866,7 +2279,6 @@ impl OrbitApp {
                     .child(
                         input_field_frame(div(), &theme)
                             .w_full()
-                            .bg(theme.background)
                             .items_start()
                             .child(input),
                     );
@@ -1889,35 +2301,14 @@ impl OrbitApp {
         for kind in [McpTransportKind::Stdio, McpTransportKind::StreamableHttp] {
             let selected = editor.kind == kind;
             transport_chips = transport_chips.child(
-                button_frame(
-                    div().id(ElementId::Name(
-                        format!("mcp-editor-kind-{}", kind_label(kind)).into(),
-                    )),
-                    &theme,
-                    ButtonSize::Default,
+                ChipButton::new(
+                    format!("mcp-editor-kind-{}", kind_label(kind)),
+                    ChipStyle::Outlined { inset: false },
                 )
-                .border_1()
-                .border_color(if selected {
-                    theme.accent.opacity(0.5)
-                } else {
-                    theme.border
-                })
-                .raised(
-                    if selected {
-                        theme.accent.opacity(0.12)
-                    } else {
-                        theme.surface_elevated
-                    },
-                    &theme,
-                )
-                .text_color(if selected {
-                    theme.accent_text
-                } else {
-                    theme.text_secondary
-                })
-                .cursor_pointer()
-                .hover_state(&theme)
-                .on_mouse_up(MouseButton::Left, {
+                .size(ButtonSize::Default)
+                .label(tr!(kind.label_key()))
+                .selected(selected)
+                .on_mouse_up(&theme, {
                     let this = this.clone();
                     move |_, _, cx| {
                         this.update(cx, |app, cx| {
@@ -1927,8 +2318,7 @@ impl OrbitApp {
                             }
                         });
                     }
-                })
-                .child(tr!(kind.label_key())),
+                }),
             );
         }
 
@@ -1965,6 +2355,106 @@ impl OrbitApp {
             )
         };
 
+        let dima_hidden_args = editor
+            .original
+            .as_ref()
+            .and_then(|server| server.dima.as_ref())
+            .is_some_and(|info| info.args_count > 0);
+        let args_controls: AnyElement = if dima_hidden_args {
+            let mut actions = div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme));
+            for action in [McpArgsAction::Keep, McpArgsAction::Replace] {
+                let selected = editor.args_action == action;
+                let label = match action {
+                    McpArgsAction::Keep => tr!("mcp.args_keep"),
+                    McpArgsAction::Replace => tr!("mcp.args_replace"),
+                };
+                actions = actions.child(
+                    ChipButton::new(
+                        format!(
+                            "mcp-editor-args-{}",
+                            match action {
+                                McpArgsAction::Keep => "keep",
+                                McpArgsAction::Replace => "replace",
+                            }
+                        ),
+                        ChipStyle::Outlined { inset: false },
+                    )
+                    .size(ButtonSize::Default)
+                    .label(label)
+                    .selected(selected)
+                    .on_mouse_up(&theme, {
+                        let this = this.clone();
+                        move |_, _, cx| {
+                            this.update(cx, |app, cx| {
+                                let Some(editor) = app.mcp_editor.as_mut() else {
+                                    return;
+                                };
+                                editor.args_action = action;
+                                let args = editor.args.clone();
+                                match action {
+                                    McpArgsAction::Keep => {
+                                        let count = editor
+                                            .original
+                                            .as_ref()
+                                            .and_then(|server| server.dima.as_ref())
+                                            .map(|info| info.args_count)
+                                            .unwrap_or(0);
+                                        let masked = vec![MASK.to_string(); count].join("\n");
+                                        args.update(cx, |input, cx| {
+                                            input.set_text(masked, cx);
+                                        });
+                                    }
+                                    McpArgsAction::Replace => {
+                                        let current = args.read(cx).text();
+                                        if current.lines().all(|line| {
+                                            line.trim().is_empty() || line.trim() == MASK
+                                        }) {
+                                            args.update(cx, |input, cx| {
+                                                input.set_text("", cx);
+                                            });
+                                        }
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(DynamicSpacing::Base06.px(&theme))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(DynamicSpacing::Base08.px(&theme))
+                        .child(
+                            div()
+                                .text_size(TextSize::Small.px(&theme))
+                                .text_color(theme.text_secondary)
+                                .child(tr!("mcp.args_edit_mode")),
+                        )
+                        .child(actions),
+                )
+                .child(
+                    div()
+                        .text_size(TextSize::Small.px(&theme))
+                        .text_color(theme.text_muted)
+                        .child(tr!(match editor.args_action {
+                            McpArgsAction::Keep => "mcp.args_keep_hint",
+                            McpArgsAction::Replace => "mcp.args_replace_hint",
+                        })),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
         let transport_fields: AnyElement = match editor.kind {
             McpTransportKind::Stdio => div()
                 .flex()
@@ -1980,6 +2470,7 @@ impl OrbitApp {
                     Some(tr!("mcp.args_hint")),
                     editor.args.clone(),
                 ))
+                .child(args_controls)
                 .child(field(
                     tr!("mcp.environment"),
                     Some(tr!("mcp.env_hint")),
@@ -2103,10 +2594,9 @@ impl OrbitApp {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .focusable()
-                    .focus(|style| style.border_color(theme.focus_ring))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .cursor_pointer()
-                    .when(selected, |row| row.bg(theme.surface_selected))
+                    .when(selected, |row| row.bg(theme.selected_wash()))
                     .hover_state(&theme)
                     .on_key_down({
                         let this = this.clone();
@@ -2177,7 +2667,7 @@ impl OrbitApp {
             .flex()
             .flex_col()
             .gap(DynamicSpacing::Base06.px(&theme));
-        for scope in McpScope::ALL {
+        for scope in McpScope::WRITABLE {
             let selected = editor.scope == scope;
             scope_list = scope_list.child(
                 div()
@@ -2191,10 +2681,9 @@ impl OrbitApp {
                     .border_1()
                     .border_color(gpui::transparent_black())
                     .focusable()
-                    .focus(|style| style.border_color(theme.focus_ring))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .cursor_pointer()
-                    .when(selected, |row| row.bg(theme.surface_selected))
+                    .when(selected, |row| row.bg(theme.selected_wash()))
                     .hover_state(&theme)
                     .on_key_down({
                         let this = this.clone();
@@ -2258,6 +2747,7 @@ impl OrbitApp {
                             .child(tr!(match scope {
                                 McpScope::Global => "mcp.scope_global_hint",
                                 McpScope::Project => "mcp.scope_project_hint",
+                                McpScope::Plugin => "mcp.scope_plugin_hint",
                             })),
                     ),
             );
@@ -2291,8 +2781,9 @@ impl OrbitApp {
                 Some(tr!("mcp.description_hint")),
                 editor.description.clone(),
             ))
-            .child(transport_fields)
-            .child(
+            .child(transport_fields);
+        if !self.mcp.is_dima() {
+            body = body.child(
                 div()
                     .flex()
                     .flex_col()
@@ -2303,92 +2794,57 @@ impl OrbitApp {
                             .text_color(theme.text_secondary),
                     )
                     .child(exposure_list),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(DynamicSpacing::Base06.px(&theme))
-                    .child(
-                        input_label(tr!("mcp.scope"), &theme)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary),
-                    )
-                    .child(scope_list),
-            );
-        if let Some(error) = &editor.error {
-            body = body.child(
-                div()
-                    .px(DynamicSpacing::Base08.px(&theme))
-                    .py(DynamicSpacing::Base08.px(&theme))
-                    .rounded(panel::RADIUS.px(&theme))
-                    .bg(theme.error.opacity(0.1))
-                    .text_size(TextSize::Small.px(&theme))
-                    .text_color(theme.error)
-                    .child(error.clone()),
             );
         }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(DynamicSpacing::Base06.px(&theme))
+                .child(
+                    input_label(tr!("mcp.scope"), &theme)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary),
+                )
+                .child(scope_list),
+        );
+        if let Some(error) = &editor.error {
+            body = body.child(Banner::note(BannerTone::Error, error.clone(), &theme));
+        }
 
-        let cancel = button_frame(div().id("mcp-editor-cancel"), &theme, ButtonSize::Large)
-            .border_1()
-            .border_color(theme.border)
-            .raised(theme.surface_elevated, &theme)
-            .cursor_pointer()
-            .hover_state(&theme)
-            .on_mouse_up(MouseButton::Left, {
-                let this = this.clone();
-                move |_, _, cx| this.update(cx, |app, cx| app.mcp_editor_close(cx))
-            })
-            .child(
-                div()
-                    .text_color(theme.text_secondary)
-                    .child(tr!("mcp.cancel")),
-            );
-        let save = button_frame(div().id("mcp-editor-save"), &theme, ButtonSize::Large)
-            .cursor_pointer()
-            .font_weight(FontWeight::MEDIUM)
-            .raised(theme.action, &theme)
-            .text_color(theme.action_fg)
-            .hover_action(&theme)
-            .pressed_state(&theme, PressedRamp::Action)
-            .on_mouse_up(MouseButton::Left, {
-                let this = this.clone();
-                move |_, _, cx| this.update(cx, |app, cx| app.mcp_editor_save(cx))
-            })
-            .child(tr!("mcp.save"));
+        let cancel = modal_button(
+            "mcp-editor-cancel",
+            tr!("mcp.cancel"),
+            ButtonVariant::Secondary,
+            &self.modal_cancel_focus,
+        )
+        .size(ButtonSize::Large)
+        .on_click(&theme, {
+            let this = this.clone();
+            move |_, _, cx| this.update(cx, |app, cx| app.mcp_editor_close(cx))
+        });
+        let save = modal_button(
+            "mcp-editor-save",
+            tr!("mcp.save"),
+            ButtonVariant::Primary,
+            &self.modal_confirm_focus,
+        )
+        .size(ButtonSize::Large)
+        .on_click(&theme, {
+            let this = this.clone();
+            move |_, _, cx| this.update(cx, |app, cx| app.mcp_editor_save(cx))
+        });
 
         let card = modal_card(&theme)
-            .w_full()
-            .max_w(px(560.))
+            .modal_width(px(560.))
             .max_h(relative(1.))
             .on_action(cx.listener(Self::mcp_editor_cancel))
             .on_action(cx.listener(Self::mcp_editor_confirm))
-            .child(
-                div()
-                    .px(modal::header_padding_x(&theme))
-                    .pt(modal::header_padding_top(&theme))
-                    .pb(modal::header_padding_bottom(&theme))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(modal::header_gap(&theme))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_size(modal::HEADLINE.px(&theme))
-                            .line_height(modal::HEADLINE.line_height(&theme))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(TextSize::Small.px(&theme))
-                            .text_color(theme.text_muted)
-                            .child(tr!("mcp.editor_subtitle")),
-                    ),
-            )
+            .child(modal_header(
+                &theme,
+                title,
+                Some(ModalSubtitle::Text(tr!("mcp.editor_subtitle").into())),
+            ))
             .child(
                 div()
                     .id("mcp-editor-body")
@@ -2399,35 +2855,10 @@ impl OrbitApp {
                     .py(DynamicSpacing::Base16.px(&theme))
                     .child(body),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(modal::footer_padding(&theme))
-                    .py(modal::footer_padding(&theme))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(modal::footer_gap(&theme))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(cancel)
-                    .child(save),
-            );
+            .child(modal_footer(&theme).child(cancel).child(save));
 
-        let scrim = match theme.mode {
-            ThemeMode::Dark => Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.42,
-            },
-            ThemeMode::Light => Hsla {
-                h: 0.,
-                s: 0.,
-                l: 0.,
-                a: 0.22,
-            },
-        };
+        // The backdrop every modal shares (`ui::dialog::modal_scrim`'s role).
+        let scrim = theme.scrim_modal();
         Some(
             div()
                 .id("mcp-editor-layer")
@@ -2536,23 +2967,22 @@ impl OrbitApp {
             .iter()
             .filter(|server| self.mcp.runtime(&server.name).status == McpServerStatus::Connected)
             .count();
-        let refresh = icon_button_frame(div().id("quota-mcp-refresh"), &theme, ButtonSize::Medium)
-            .group(BUTTON_GROUP)
-            .cursor_pointer()
-            .hover_state(&theme)
-            .pressed_state(&theme, PressedRamp::Wash)
-            .tip(tr!("mcp.refresh"))
-            .on_mouse_up(MouseButton::Left, {
-                let this = this.clone();
-                move |_, _, cx| this.update(cx, |app, cx| app.mcp_refresh(cx))
-            })
-            .child(refresh_glyph(
+        let refresh = IconButton::glyph(
+            "quota-mcp-refresh",
+            refresh_glyph(
                 "quota-mcp-refresh-spin",
                 ButtonSize::Medium.icon_size().px(&theme),
                 self.mcp.is_probing(),
                 theme.text_secondary,
                 theme,
-            ));
+            ),
+        )
+        .size(ButtonSize::Medium)
+        .tip(tr!("mcp.refresh"))
+        .on_mouse_up(&theme, {
+            let this = this.clone();
+            move |_, _, cx| this.update(cx, |app, cx| app.mcp_refresh(cx))
+        });
         div()
             .flex()
             .items_center()
@@ -2659,7 +3089,11 @@ impl OrbitApp {
         let pending = self
             .mcp_auth
             .as_ref()
-            .is_some_and(|job| job.server == server.name);
+            .is_some_and(|job| job.server == server.name)
+            || self
+                .mcp_dima_auth
+                .as_ref()
+                .is_some_and(|auth| auth.server == server.name);
         let tone = if pending {
             theme.info
         } else {
@@ -2829,7 +3263,7 @@ impl OrbitApp {
             .mt(DynamicSpacing::Base04.px(&theme))
             .pt(DynamicSpacing::Base06.px(&theme))
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline())
             .flex()
             .items_center()
             .gap(DynamicSpacing::Base06.px(&theme))
@@ -2854,10 +3288,11 @@ impl OrbitApp {
 
 /// The row's muted fact line: exposure, scope, and OAuth capability.
 fn mcp_popup_meta(server: &McpServer) -> String {
-    let mut parts = vec![
-        tr!(server.def.exposure.label_key()),
-        tr!(server.scope.label_key()),
-    ];
+    let mut parts = Vec::new();
+    if server.dima.is_none() {
+        parts.push(tr!(server.def.exposure.label_key()));
+    }
+    parts.push(tr!(server.scope.label_key()));
     if !server.def.enabled {
         parts.push(tr!("mcp.disabled"));
     }
@@ -2886,29 +3321,15 @@ fn mcp_popup_action(
     this: Entity<OrbitApp>,
     action: impl Fn(&mut OrbitApp, &mut Context<OrbitApp>) + 'static,
 ) -> AnyElement {
-    let action = Rc::new(action);
-    let mut button = button_frame(
-        div().id(ElementId::Name(id.into())),
-        &theme,
-        ButtonSize::Compact,
-    )
-    .cursor_pointer()
-    .font_weight(FontWeight::MEDIUM);
-    button = if primary {
-        button
-            .raised(theme.action, &theme)
-            .text_color(theme.action_fg)
-            .hover_action(&theme)
-            .pressed_state(&theme, PressedRamp::Action)
+    let variant = if primary {
+        ButtonVariant::Primary
     } else {
-        button
-            .raised(theme.overlay, &theme)
-            .text_color(theme.text_secondary)
-            .hover_overlay_strong(&theme)
+        ButtonVariant::Glass
     };
-    press(button)
-        .child(label)
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+    Button::new(id, variant)
+        .size(ButtonSize::Compact)
+        .label(label)
+        .on_mouse_up(&theme, move |_, _, cx| {
             cx.stop_propagation();
             this.update(cx, |app, cx| action(app, cx));
         })
@@ -2961,14 +3382,9 @@ fn mcp_status_pill(id: &str, status: McpServerStatus, theme: Theme) -> AnyElemen
     } else {
         icon(mcp_status_glyph(status), IconSize::XSmall.px(&theme), color).into_any_element()
     };
-    div()
-        .flex()
-        .items_center()
-        .gap(DynamicSpacing::Base04.px(&theme))
-        .text_size(TextSize::Small.px(&theme))
-        .text_color(color)
-        .child(glyph)
-        .child(tr!(status.label_key()))
+    Pill::new(tr!(status.label_key()), color)
+        .leading(glyph)
+        .render(&theme)
         .into_any_element()
 }
 
@@ -2998,24 +3414,21 @@ fn mcp_error_hint(error: &str) -> Option<String> {
 }
 
 fn mcp_chip(label: String, theme: Theme) -> AnyElement {
-    div()
-        .flex_none()
-        .h(DynamicSpacing::Base20.px(&theme))
-        .px(DynamicSpacing::Base06.px(&theme))
-        .rounded(Radius::Medium.px(&theme))
-        .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
-        .flex()
-        .items_center()
-        .text_size(TextSize::XSmall.px(&theme))
-        .text_color(theme.text_muted)
-        .child(label)
-        .into_any_element()
+    // An informational tag (scope, exposure, a tool): the shared badge on a
+    // card-tinted face, so it is translucent on a glass page.
+    crate::ui::chip::Badge::new(
+        label,
+        theme.text_muted,
+        crate::ui::chip::BadgeFill::Framed {
+            face: theme.card_fill(theme.surface_elevated),
+            edge: theme.hairline(),
+        },
+    )
+    .render(&theme)
 }
 
-/// The per-row enable switch. Mirrors `settings_toggle` but routes through an
-/// app entity so a server name can ride along.
+/// The per-row enable switch: `settings_toggle`'s shared switch, with an
+/// action that can capture a server name.
 fn mcp_switch(
     id: String,
     on: bool,
@@ -3023,30 +3436,14 @@ fn mcp_switch(
     this: Entity<OrbitApp>,
     action: impl Fn(&mut OrbitApp, &mut Context<OrbitApp>) + 'static,
 ) -> AnyElement {
-    let action = std::rc::Rc::new(action);
-    div()
-        .id(ElementId::Name(id.into()))
-        .w(px(36.))
-        .h(DynamicSpacing::Base20.px(&theme))
-        .rounded_full()
-        .p(DynamicSpacing::Base02.px(&theme))
-        .border_1()
-        .border_color(theme.border)
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .when(on, |t| t.bg(theme.accent).justify_end())
-        .when(!on, |t| t.bg(theme.surface_elevated).justify_start())
-        .hover_border(&theme)
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            this.update(cx, |app, cx| action(app, cx));
-        })
-        .child(div().size(px(14.)).rounded_full().bg(theme.toggle_knob))
-        .into_any_element()
+    // The shared switch: focus ring, Space/Enter and the knob's motion.
+    crate::ui::switch::switch(id, on, &theme, move |_, cx| {
+        this.update(cx, |app, cx| action(app, cx));
+    })
 }
 
 /// An icon-only row action with a tooltip and press feedback.
-fn mcp_icon_action(
+pub(super) fn mcp_icon_action(
     id: String,
     glyph_path: &'static str,
     tip: String,
@@ -3081,7 +3478,7 @@ fn mcp_icon_action(
 
 /// A compact labelled button used by the notice cards and the remove
 /// confirmation.
-fn mcp_text_button(
+pub(super) fn mcp_text_button(
     id: String,
     label: String,
     theme: Theme,
@@ -3089,40 +3486,30 @@ fn mcp_text_button(
     this: Entity<OrbitApp>,
     action: impl Fn(&mut OrbitApp, &mut Window, &mut Context<OrbitApp>) + 'static,
 ) -> AnyElement {
-    let action = std::rc::Rc::new(action);
-    let mut button = button_frame(
-        div().id(ElementId::Name(id.into())),
-        &theme,
-        ButtonSize::Medium,
-    )
-    .cursor_pointer()
-    .font_weight(FontWeight::MEDIUM);
-    button = if primary {
-        button
-            .raised(theme.action, &theme)
-            .text_color(theme.action_fg)
-            .hover_action(&theme)
-            .pressed_state(&theme, PressedRamp::Action)
+    let variant = if primary {
+        ButtonVariant::Primary
     } else {
-        button
-            .border_1()
-            .border_color(theme.border)
-            .raised(theme.surface_elevated, &theme)
-            .text_color(theme.text_secondary)
-            .hover_state(&theme)
+        ButtonVariant::Secondary
     };
-    press(button)
-        .child(label)
-        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+    Button::new(id, variant)
+        .label(label)
+        .on_mouse_up(&theme, move |_, window, cx| {
             this.update(cx, |app, cx| action(app, window, cx));
         })
         .into_any_element()
 }
 
 /// Free function view of a server's transport, for the row's meta line.
-fn mcp_transport_summary(transport: &McpTransport) -> String {
-    match transport {
+fn mcp_transport_summary(server: &McpServer) -> String {
+    match &server.def.transport {
         McpTransport::Stdio { command, args, .. } => {
+            if let Some(info) = server.dima.as_ref().filter(|info| info.args_count > 0) {
+                return format!(
+                    "{} · {}",
+                    command,
+                    tr!("mcp.args_count", count = info.args_count)
+                );
+            }
             let mut parts = vec![command.clone()];
             parts.extend(args.iter().take(3).cloned());
             let mut text = parts.join(" ");
@@ -3133,13 +3520,6 @@ fn mcp_transport_summary(transport: &McpTransport) -> String {
         }
         McpTransport::StreamableHttp { url, .. } => url.clone(),
     }
-}
-
-/// The config directory label under the toolbar.
-fn mcp_config_dir_label(path: &Path) -> String {
-    path.parent()
-        .map(|dir| dir.display().to_string())
-        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// Whether a server matches the page filter (name, description, command, or
@@ -3186,6 +3566,7 @@ mod tests {
                 },
                 ..McpServerDef::default()
             },
+            dima: None,
         }
     }
 
@@ -3202,19 +3583,31 @@ mod tests {
 
     #[test]
     fn transport_summary_shortens_long_arg_lists() {
-        let server = server(McpScope::Global, "github");
-        let summary = mcp_transport_summary(&server.def.transport);
+        let github = server(McpScope::Global, "github");
+        let summary = mcp_transport_summary(&github);
         assert_eq!(summary, "npx -y @modelcontextprotocol/server-github");
-        let long = McpTransport::Stdio {
-            command: "npx".into(),
-            args: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
-            env: BTreeMap::new(),
-            cwd: None,
+        let long = McpServer {
+            def: McpServerDef {
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
+                    env: BTreeMap::new(),
+                    cwd: None,
+                },
+                ..McpServerDef::default()
+            },
+            ..server(McpScope::Global, "long")
         };
         assert!(mcp_transport_summary(&long).ends_with('…'));
-        let http = McpTransport::StreamableHttp {
-            url: "https://example.com/mcp".into(),
-            headers: BTreeMap::new(),
+        let http = McpServer {
+            def: McpServerDef {
+                transport: McpTransport::StreamableHttp {
+                    url: "https://example.com/mcp".into(),
+                    headers: BTreeMap::new(),
+                },
+                ..McpServerDef::default()
+            },
+            ..server(McpScope::Global, "http")
         };
         assert_eq!(mcp_transport_summary(&http), "https://example.com/mcp");
     }

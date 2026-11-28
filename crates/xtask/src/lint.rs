@@ -46,7 +46,8 @@ pub fn run(root: &Path) -> i32 {
     }
 
     // 规则 3：回合事件必须边产生边写出去（否则界面只在结束时一次性收到）。
-    let main = std::fs::read_to_string(root.join("crates/harnessd/src/main.rs")).unwrap_or_default();
+    let main =
+        std::fs::read_to_string(root.join("crates/harnessd/src/main.rs")).unwrap_or_default();
     if !main.contains("on_batch") {
         problems.push(
             "drain_async_events 没有 on_batch 回调：事件会被攒到回合结束才吐出去，\
@@ -56,8 +57,10 @@ pub fn run(root: &Path) -> i32 {
     }
 
     // 规则 4：起界面时线程体里不许是 auto_approve=false（探针除外）。
-    let bad_launchers = sh("grep -rln 'HARNESSD_THREAD_BODY=.*auto_approve.*false' scripts 2>/dev/null \
-         | grep -v '^scripts/probe-' || true");
+    let bad_launchers = sh(
+        "grep -rln 'HARNESSD_THREAD_BODY=.*auto_approve.*false' scripts 2>/dev/null \
+         | grep -v '^scripts/probe-' || true",
+    );
     for f in bad_launchers.lines().filter(|l| !l.trim().is_empty()) {
         problems.push(format!(
             "{f} 用 auto_approve=false 起界面：界面显示不出审批框，回合会卡死（探针请放 scripts/probe-*）"

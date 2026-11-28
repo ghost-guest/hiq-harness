@@ -1,0 +1,347 @@
+/*
+ * Layout follows the mobile session shell of `K9i-0/ccpocket`
+ * (`apps/ccpocket/lib/features/chat/chat_page.dart`): a fixed reconnect-safe
+ * header, a single scrolling transcript, approvals immediately above the
+ * composer, and a bottom composer that respects the safe-area inset.
+ * Pico CSS supplies the component language; this file only adds that shell.
+ */
+:root {
+  --hiq-bg: #101114;
+  --hiq-panel: #17191e;
+  --hiq-panel-2: #1e2128;
+  --hiq-line: #2a2e37;
+  --hiq-text: #f4f5f7;
+  --hiq-muted: #9ca3af;
+  --hiq-green: #58d68d;
+  --hiq-red: #ff6b6b;
+  --hiq-amber: #f6c85f;
+  --pico-background-color: var(--hiq-bg);
+  --pico-card-background-color: var(--hiq-panel);
+  --pico-card-border-color: var(--hiq-line);
+  --pico-form-element-background-color: var(--hiq-panel-2);
+  --pico-form-element-border-color: var(--hiq-line);
+  --pico-primary: #7aa2ff;
+  --pico-primary-background: #5678e8;
+  --pico-primary-border: #5678e8;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--hiq-bg);
+  color: var(--hiq-text);
+}
+
+body {
+  overflow: hidden;
+}
+
+.hiq-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  max-width: 56rem;
+  margin: 0 auto;
+  padding: 0;
+}
+
+.hiq-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  padding: calc(0.65rem + env(safe-area-inset-top)) 1rem 0.65rem;
+  border-bottom: 1px solid var(--hiq-line);
+  background: color-mix(in srgb, var(--hiq-bg) 92%, transparent);
+  backdrop-filter: blur(16px);
+}
+
+.hiq-brand {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.hiq-brand strong {
+  display: block;
+  font-size: 1rem;
+  letter-spacing: 0.08em;
+}
+
+.hiq-brand small {
+  display: block;
+  color: var(--hiq-muted);
+  font-size: 0.72rem;
+}
+
+.hiq-mark {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 0.7rem;
+  background: linear-gradient(145deg, #8aa8ff, #5f67dd);
+  color: white;
+  font-weight: 800;
+}
+
+.hiq-dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-right: 0.25rem;
+  border-radius: 50%;
+  background: var(--hiq-red);
+}
+
+.hiq-dot.connected {
+  background: var(--hiq-green);
+  box-shadow: 0 0 0 0.25rem color-mix(in srgb, var(--hiq-green) 20%, transparent);
+}
+
+.hiq-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1.25rem 1rem;
+  overflow: auto;
+}
+
+.hiq-setup article {
+  margin: 0;
+}
+
+.hiq-setup h2 {
+  font-size: 1.15rem;
+}
+
+.hiq-hint {
+  color: var(--hiq-muted);
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.hiq-chat {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.hiq-sessionbar {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex: none;
+  padding: 0.6rem 0.8rem;
+  border-bottom: 1px solid var(--hiq-line);
+}
+
+.hiq-sessionbar button {
+  width: auto;
+  margin: 0;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.82rem;
+}
+
+.hiq-session-title {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+}
+
+.hiq-session-title strong,
+.hiq-session-title small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hiq-session-title strong {
+  font-size: 0.9rem;
+}
+
+.hiq-session-title small {
+  color: var(--hiq-muted);
+  font-size: 0.68rem;
+}
+
+.hiq-transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1rem 0.85rem 1.5rem;
+  scroll-behavior: smooth;
+}
+
+.hiq-empty {
+  margin-top: 24vh;
+  text-align: center;
+  color: var(--hiq-muted);
+}
+
+.hiq-message {
+  display: flex;
+  margin: 0 0 0.8rem;
+}
+
+.hiq-message.user {
+  justify-content: flex-end;
+}
+
+.hiq-bubble {
+  max-width: min(88%, 42rem);
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--hiq-line);
+  border-radius: 1rem;
+  background: var(--hiq-panel);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  font-size: 0.94rem;
+}
+
+.hiq-message.user .hiq-bubble {
+  border-color: transparent;
+  background: #3452a5;
+}
+
+.hiq-tool {
+  max-width: min(88%, 42rem);
+  padding: 0.48rem 0.7rem;
+  border: 1px dashed var(--hiq-line);
+  border-radius: 0.75rem;
+  color: var(--hiq-muted);
+  font: 0.78rem ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}
+
+.hiq-tool.error {
+  border-color: color-mix(in srgb, var(--hiq-red) 60%, var(--hiq-line));
+  color: var(--hiq-red);
+}
+
+.hiq-approvals {
+  flex: none;
+  padding: 0 0.85rem;
+}
+
+.hiq-approval {
+  margin: 0 0 0.55rem;
+  padding: 0.7rem;
+  border: 1px solid color-mix(in srgb, var(--hiq-amber) 45%, var(--hiq-line));
+  border-radius: 0.85rem;
+  background: color-mix(in srgb, var(--hiq-amber) 8%, var(--hiq-panel));
+}
+
+.hiq-approval p {
+  margin: 0 0 0.55rem;
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.hiq-approval-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.hiq-approval-actions button {
+  flex: 1;
+  width: auto;
+  margin: 0;
+  padding: 0.5rem;
+  font-size: 0.8rem;
+}
+
+.hiq-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.5rem;
+  flex: none;
+  margin: 0;
+  padding: 0.65rem 0.8rem calc(0.65rem + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--hiq-line);
+  background: var(--hiq-bg);
+}
+
+.hiq-composer textarea,
+.hiq-composer button {
+  margin: 0;
+}
+
+.hiq-composer textarea {
+  flex: 1;
+  min-height: 2.65rem;
+  max-height: 9rem;
+  resize: none;
+  padding: 0.7rem 0.8rem;
+  font-size: 0.94rem;
+}
+
+.hiq-composer button {
+  width: auto;
+  min-width: 3.4rem;
+  min-height: 2.65rem;
+  padding: 0.55rem 0.75rem;
+}
+
+.hiq-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-height: 65vh;
+  overflow-y: auto;
+}
+
+.hiq-session-item {
+  width: 100%;
+  margin: 0;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--hiq-line);
+  border-radius: 0.7rem;
+  background: var(--hiq-panel-2);
+  color: var(--hiq-text);
+  text-align: left;
+}
+
+.hiq-session-item.active {
+  border-color: var(--pico-primary);
+}
+
+.hiq-session-item strong,
+.hiq-session-item small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hiq-session-item small {
+  margin-top: 0.2rem;
+  color: var(--hiq-muted);
+  font-size: 0.72rem;
+}
+
+.hiq-toast {
+  position: fixed;
+  right: 1rem;
+  bottom: calc(5rem + env(safe-area-inset-bottom));
+  left: 1rem;
+  z-index: 20;
+  margin: 0 auto;
+  max-width: 30rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--hiq-line);
+  border-radius: 0.7rem;
+  background: var(--hiq-panel-2);
+  color: var(--hiq-text);
+  box-shadow: 0 10px 40px rgb(0 0 0 / 40%);
+  font-size: 0.82rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hiq-transcript {
+    scroll-behavior: auto;
+  }
+}

@@ -1081,3 +1081,5 @@ mod tests {
         assert!(!a.allows_scope("proj"));
     }
 }
+
+pub mod project;

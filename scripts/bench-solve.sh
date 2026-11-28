@@ -20,7 +20,13 @@ if [ -n "${HARNESS_PLUGIN:-}" ]; then PLUGIN_ARGS=(--plugin "$HARNESS_PLUGIN"); 
 
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 export CODEWHALE_HOME
-"$HARNESS_ENGINE_BIN" app-server --http --insecure-no-auth --port "$PORT" >/tmp/bench-engine.log 2>&1 &
+# 自动预热默认关闭（它是库的显式开关，测试不该多发一次请求）；真上游
+# 探针要量「首请求是否已命中」，所以这里默认打开。
+# 每轮预热：工轮之后 body 长了，重放一次同体请求把这一轮的增量写进上游
+# 前缀缓存，正式请求即整段命中。来源见 docs/HANDOFF.md「缓存 V9」。
+HIQ_CACHE_PREWARM="${HIQ_CACHE_PREWARM:-on}" \
+  HIQ_CACHE_PRIME_TURNS="${HIQ_CACHE_PRIME_TURNS:-on}" \
+  "$HARNESS_ENGINE_BIN" app-server --http --insecure-no-auth --port "$PORT" >/tmp/bench-engine.log 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
 

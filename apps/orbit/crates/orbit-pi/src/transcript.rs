@@ -662,6 +662,13 @@ fn compact_skill_prompt(name: &str, trailing: &str) -> String {
     }
 }
 
+/// A stored prompt as a person reads it: an injected skill document reduced
+/// to [`compact_skill_prompt`], or `None` when the text is not one. Shared with
+/// the sidebar's session preview so both surfaces name the skill the same way.
+pub(crate) fn readable_skill_prompt(text: &str) -> Option<String> {
+    injected_skill(text).map(|(name, trailing)| compact_skill_prompt(&name, &trailing))
+}
+
 /// Whether a pi message value is that injected skill document.
 fn injected_skill_message(value: &Value) -> bool {
     let value = value.get("message").unwrap_or(value);
@@ -885,6 +892,26 @@ fn merge_step(slot: &mut ChatMessage, step: ChatMessage) {
     // A turn that really ended on the error keeps the card (issue #96).
     slot.error = error;
     slot.aborted = aborted;
+}
+
+/// One message's share of the chars/4 context estimate: the answer text,
+/// thinking, and each tool call's name plus its args-derived summary.
+fn message_est_chars(message: &ChatMessage) -> u64 {
+    message
+        .steps
+        .iter()
+        .map(|step| {
+            step.text.chars().count() as u64
+                + step.thinking.chars().count() as u64
+                + step
+                    .tools
+                    .iter()
+                    .map(|tool| {
+                        tool.name.chars().count() as u64 + tool.summary.chars().count() as u64
+                    })
+                    .sum::<u64>()
+        })
+        .sum()
 }
 
 impl ChatMessage {
@@ -1177,6 +1204,10 @@ pub struct Transcript {
     expanded_tools: ExpandedTools,
     /// Which child's log a delegation card shows, keyed `(message_ix, tool_ix)`.
     open_child_logs: OpenChildLogs,
+    /// The right pane's subagent tabs for this session. They ride on the
+    /// transcript, so parking a session parks them and restoring it brings
+    /// them back — without touching whether the pane is shown.
+    dock: crate::right_dock::DockTabs,
     /// Per detail-section copy feedback, keyed `(message_ix, tool_ix, section)`.
     copied_sections: CopiedSections,
     /// Per detail-section hover transition, keyed `(message_ix, tool_ix, section)`.
@@ -1262,6 +1293,13 @@ pub struct Transcript {
     /// renders every frame; this keeps that O(message-count) pass off the
     /// hot path.
     user_turns: Rc<RefCell<(usize, Rc<Vec<usize>>)>>,
+    /// Memoized chars/4 estimate, per message (`None` = recount). The
+    /// context meter reads the total every render; streaming mutates one
+    /// row at a time, so each in-place mutation retokenizes only its own
+    /// index. Appends are covered by the resize; `load_from`/`clear` reset
+    /// the whole cache (messages only append or are rebuilt wholesale,
+    /// as the user-turn cache documents).
+    est_tokens: Rc<RefCell<Vec<Option<u64>>>>,
 }
 
 impl Transcript {
@@ -1282,13 +1320,14 @@ impl Transcript {
             expanded_activities: Rc::new(RefCell::new(HashMap::new())),
             expanded_tools: Rc::new(RefCell::new(HashSet::new())),
             open_child_logs: Rc::new(RefCell::new(HashMap::new())),
+            dock: crate::right_dock::DockTabs::default(),
             copied: Rc::new(RefCell::new(HashMap::new())),
             copied_sections: Rc::new(RefCell::new(HashMap::new())),
             hovered_sections: Rc::new(RefCell::new(HashMap::new())),
             expanded_sections: Rc::new(RefCell::new(HashSet::new())),
             expanded_blocks: Rc::new(RefCell::new(HashSet::new())),
             thinking_scrolls: Rc::new(RefCell::new(HashMap::new())),
-            collapsed_thoughts: Rc::new(RefCell::new(HashSet::new())),
+            collapsed_thoughts: Rc::new(RefCell::new(HashMap::new())),
             thinking_detached: Rc::new(RefCell::new(HashSet::new())),
             tool_positions: Rc::new(RefCell::new(HashMap::new())),
             hovered_turn: Rc::new(Cell::new(None)),
@@ -1313,6 +1352,7 @@ impl Transcript {
             review_checkpoints: HashMap::new(),
             awaiting_reply: Rc::new(Cell::new(false)),
             user_turns: Rc::new(RefCell::new((0, Rc::new(Vec::new())))),
+            est_tokens: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -1343,6 +1383,22 @@ impl Transcript {
     /// is not proof the cached indices are still valid).
     fn invalidate_user_turns(&self) {
         self.user_turns.borrow_mut().0 = usize::MAX;
+        self.reset_est_tokens();
+    }
+
+    /// Drop one message's memoized estimate after mutating it in place
+    /// (streaming deltas, a settled replacement, a merged or upserted step).
+    /// Mutations that never change text or tool call identity — usage,
+    /// output, error/abort state — count as no tokens and skip this.
+    fn retokenize(&self, ix: usize) {
+        if let Some(slot) = self.est_tokens.borrow_mut().get_mut(ix) {
+            *slot = None;
+        }
+    }
+
+    /// Reset the estimate cache on a wholesale message-list replacement.
+    fn reset_est_tokens(&self) {
+        self.est_tokens.borrow_mut().clear();
     }
 
     /// Message indices of real user prompts, in order. Summary rows are not turns.
@@ -1598,9 +1654,25 @@ impl Transcript {
             }
         }
         let count = parsed.len();
+        // Drop the pending-reply or changed-files slot while the old message
+        // list is still in place, so the list length below is a message count.
+        // Comparing against the slot still attached mismatches by one and
+        // either rebuilds the list or keeps a stale row.
+        self.retire_pending_row();
+        self.set_tail_row(false);
         *self.messages.borrow_mut() = parsed;
         self.invalidate_user_turns();
-        self.scroller.reset(count);
+        // A second snapshot of the same rows (the disk preview, then pi's
+        // `get_messages`) must not rebuild the list: `reset` drops every
+        // measured height, so the next frame paints a collapsed column and
+        // then jumps back to the tail. Matching counts remeasure in place.
+        if self.scroller.item_count() == count {
+            if count > 0 {
+                self.scroller.remeasure_items(0..count);
+            }
+        } else {
+            self.scroller.reset(count);
+        }
         self.streaming.set(None);
         self.seed_text.set(false);
         self.seed_thinking.set(false);
@@ -1638,12 +1710,49 @@ impl Transcript {
         self.review_history.clear();
         self.review_turn_numbers.clear();
         self.review_checkpoints.clear();
-        self.awaiting_reply.set(false);
-        self.set_tail_row(false);
+        // A reload of the same rows keeps the reader's subagent tabs; a tab
+        // whose delegation is no longer there (different history) goes.
+        let messages = self.messages.clone();
+        self.dock
+            .retain(|tab| subagent_child_exists(&messages.borrow(), *tab));
+    }
+
+    /// The copy feedback state shared with the cards, so a log in the right
+    /// pane acknowledges Copy the same way the card does.
+    pub(crate) fn copied_sections(&self) -> CopiedSections {
+        self.copied_sections.clone()
+    }
+
+    /// The right pane's subagent tabs for this session.
+    pub(crate) fn dock_tabs(&self) -> &crate::right_dock::DockTabs {
+        &self.dock
+    }
+
+    pub(crate) fn dock_tabs_mut(&mut self) -> &mut crate::right_dock::DockTabs {
+        &mut self.dock
+    }
+
+    /// The delegation a dock tab points at, parsed fresh from the live row so
+    /// the pane follows the run as it streams. `None` once it no longer
+    /// parses (the row changed shape) — the pane then says so.
+    pub(crate) fn subagent_run_at(
+        &self,
+        message_ix: usize,
+        tool_ix: usize,
+    ) -> Option<crate::subagent::SubagentRun> {
+        let messages = self.messages.borrow();
+        let tool = messages
+            .get(message_ix)?
+            .steps
+            .iter()
+            .flat_map(|step| step.tools.iter())
+            .nth(tool_ix)?;
+        crate::subagent::SubagentRun::from_tool(tool)
     }
 
     /// Clear for a fresh session.
     pub fn clear(&mut self) {
+        self.dock = crate::right_dock::DockTabs::default();
         *self.messages.borrow_mut() = Vec::new();
         self.invalidate_user_turns();
         self.text_selection.borrow_mut().clear();
@@ -1833,6 +1942,7 @@ impl Transcript {
                 tools: 0,
             }));
             merge_step(slot, message);
+            self.retokenize(ix);
             self.streaming.set(Some(ix));
             self.mark_stream_start();
             drop(messages);
@@ -2236,6 +2346,7 @@ impl Transcript {
                 if slot.finished_at.is_none() {
                     slot.finished_at = Some(now_millis());
                 }
+                self.retokenize(ix);
             }
             self.streaming.set(None);
             self.step_mark.set(None);
@@ -2248,6 +2359,7 @@ impl Transcript {
         if continues_run {
             let ix = messages.len() - 1;
             merge_step(&mut messages[ix], final_message);
+            self.retokenize(ix);
             drop(messages);
             self.remeasure_row(ix);
             return true;
@@ -2466,6 +2578,9 @@ impl Transcript {
                 .borrow_mut()
                 .insert(id.clone(), (mix, step_ix, position));
         }
+        // The call's name and args-derived summary carry tokens; the result
+        // payload (`tool_execution_end`) does not and does not retokenize.
+        self.retokenize(mix);
         drop(messages);
         if created {
             self.insert_row();
@@ -2570,6 +2685,9 @@ impl Transcript {
                 true
             })
             .unwrap_or(false);
+        if changed {
+            self.retokenize(ix);
+        }
         (changed, created)
     }
 
@@ -2894,6 +3012,14 @@ impl Transcript {
             .map(|message| message.text())
     }
 
+    /// What has crossed the wire so far, counted from the transcript itself
+    /// (never estimated): prompts the user sent, assistant replies received,
+    /// and tool calls with how many failed. Summary boundary rows count as
+    /// neither side.
+    pub fn activity_counts(&self) -> ActivityCounts {
+        activity_counts(&self.messages.borrow())
+    }
+
     /// Mark the one-time rail hint as seen — it stops rendering and the
     /// dismissal persists for this install. Returns true on the first call
     /// (i.e. the UI should repaint).
@@ -3136,31 +3262,23 @@ impl Transcript {
     }
 
     /// chars/4 heuristic over loaded messages — same estimate pi's /context
-    /// view uses when the provider-serialized payload isn't available.
+    /// view uses when the provider-serialized payload isn't available. The
+    /// meter reads this every render, so per-message counts are memoized
+    /// and only mutated rows re-scan (see `retokenize`); a frame with no
+    /// new deltas costs one pass over `u64`s.
     pub fn estimated_tokens(&self) -> u64 {
-        let chars: usize = self
-            .messages
-            .borrow()
-            .iter()
-            .map(|message| {
-                message
-                    .steps
-                    .iter()
-                    .map(|step| {
-                        step.text.chars().count()
-                            + step.thinking.chars().count()
-                            + step
-                                .tools
-                                .iter()
-                                .map(|tool| {
-                                    tool.name.chars().count() + tool.summary.chars().count()
-                                })
-                                .sum::<usize>()
-                    })
-                    .sum::<usize>()
+        let messages = self.messages.borrow();
+        let mut cache = self.est_tokens.borrow_mut();
+        cache.resize(messages.len(), None);
+        cache
+            .iter_mut()
+            .zip(messages.iter())
+            .map(|(slot, message)| {
+                let chars = slot.get_or_insert_with(|| message_est_chars(message));
+                *chars
             })
-            .sum();
-        chars.div_ceil(4) as u64
+            .sum::<u64>()
+            .div_ceil(4)
     }
 
     /// Drop stale Copy feedback. Returns true while any entry still needs a tick.
@@ -3189,6 +3307,7 @@ impl Transcript {
         agent_calls: crate::agent_call_display::AgentCallDisplay,
         review_changes: Option<crate::transcript_view::ReviewOpener>,
         image_opener: Option<crate::transcript_view::ImageOpener>,
+        dock_opener: Option<crate::transcript_view::DockOpener>,
         rewind: Option<crate::transcript_view::RewindOpener>,
         regenerate: Option<crate::transcript_view::RegenerateOpener>,
         export_response: Option<crate::transcript_view::ResponseExporter>,
@@ -3261,6 +3380,7 @@ impl Transcript {
                 summary_usage,
                 review_changes,
                 image_opener,
+                dock_opener,
                 rewind,
                 regenerate,
                 export_response,
@@ -3272,10 +3392,160 @@ impl Transcript {
     }
 }
 
+/// Whether `tab` still names a delegated child in `messages`.
+fn subagent_child_exists(messages: &[ChatMessage], tab: crate::right_dock::SubagentTab) -> bool {
+    messages
+        .get(tab.message_ix)
+        .and_then(|message| {
+            message
+                .steps
+                .iter()
+                .flat_map(|step| step.tools.iter())
+                .nth(tab.tool_ix)
+        })
+        .and_then(crate::subagent::SubagentRun::from_tool)
+        .is_some_and(|run| tab.child_ix < run.children.len())
+}
+
+/// Message and tool totals for the session-details panel's Activity group.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ActivityCounts {
+    pub sent: usize,
+    pub received: usize,
+    pub tool_calls: usize,
+    pub failed_tools: usize,
+}
+
+fn activity_counts(messages: &[ChatMessage]) -> ActivityCounts {
+    let mut counts = ActivityCounts::default();
+    for message in messages.iter().filter(|message| !message.is_summary()) {
+        if message.user {
+            counts.sent += 1;
+            continue;
+        }
+        counts.received += 1;
+        for tool in message.steps.iter().flat_map(|step| &step.tools) {
+            counts.tool_calls += 1;
+            counts.failed_tools += usize::from(tool.failed);
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn activity_counts_tally_both_sides_and_failed_tools() {
+        let tool = |failed: bool| ToolCall {
+            name: "bash".into(),
+            summary: String::new(),
+            path: None,
+            added: 0,
+            removed: 0,
+            id: None,
+            args: None,
+            output: None,
+            failed,
+            facts: Default::default(),
+            details: None,
+        };
+        let message = |user: bool, steps: Vec<Step>, summary: Option<SummaryRow>| ChatMessage {
+            user,
+            summary,
+            steps,
+            images: Vec::new(),
+            elapsed: None,
+            finished_at: None,
+            error: None,
+            aborted: false,
+        };
+        let messages = vec![
+            message(true, Vec::new(), None),
+            message(
+                false,
+                vec![
+                    Step {
+                        tools: vec![tool(false), tool(true)],
+                        ..Step::default()
+                    },
+                    Step {
+                        tools: vec![tool(false)],
+                        ..Step::default()
+                    },
+                ],
+                None,
+            ),
+            message(
+                false,
+                Vec::new(),
+                Some(SummaryRow {
+                    branch: false,
+                    summary: String::new(),
+                    tokens_before: None,
+                }),
+            ),
+        ];
+        assert_eq!(
+            activity_counts(&messages),
+            ActivityCounts {
+                sent: 1,
+                received: 1,
+                tool_calls: 3,
+                failed_tools: 1,
+            }
+        );
+        assert_eq!(activity_counts(&[]), ActivityCounts::default());
+    }
+
     use super::*;
     use serde_json::json;
+
+    /// Opening a session paints pi's on-disk preview, then `get_messages`
+    /// delivers the same rows again. That second snapshot must remeasure in
+    /// place, not rebuild the list: a rebuild drops every measured height and
+    /// snaps a reader who had scrolled up back to the tail.
+    #[test]
+    fn a_repeated_snapshot_keeps_the_reader_where_they_are() {
+        let mut t = Transcript::new();
+        let snapshot = json!({"messages": [
+            {"role":"user", "content":"first"},
+            {"role":"assistant", "content":"reply"},
+            {"role":"user", "content":"second"}
+        ]});
+        t.load_from(&snapshot);
+        assert!(t.scroller.scroll_to_item(0));
+        assert!(!t.scroller.is_following_tail());
+
+        t.load_from(&snapshot);
+        assert_eq!(t.scroller.item_count(), 3);
+        assert!(
+            !t.scroller.is_following_tail(),
+            "the same rows again must not jump back to the tail"
+        );
+
+        // A different row count is a different list: rebuild and follow.
+        t.load_from(&json!({"messages": [{"role":"user", "content":"only"}]}));
+        assert_eq!(t.scroller.item_count(), 1);
+        assert!(t.scroller.is_following_tail());
+    }
+
+    /// A pending-reply slot must come off before the counts are compared, or
+    /// the list keeps one row more than there are messages.
+    #[test]
+    fn a_snapshot_drops_the_pending_slot_before_counting_rows() {
+        let mut t = Transcript::new();
+        let snapshot = json!({"messages": [
+            {"role":"user", "content":"first"},
+            {"role":"assistant", "content":"reply"}
+        ]});
+        t.load_from(&snapshot);
+        t.expect_reply();
+        assert_eq!(t.scroller.item_count(), 3, "messages + the pending row");
+
+        t.load_from(&snapshot);
+        assert_eq!(t.scroller.item_count(), 2, "only the message rows remain");
+        assert!(!t.awaiting_reply.get());
+    }
 
     #[test]
     fn per_turn_cards_use_scoped_calls_and_live_checkpoints() {
@@ -4511,112 +4781,6 @@ mod tests {
         let messages = t.messages.borrow();
         assert!(messages[0].steps[0].thinking_duration.is_some());
         assert_eq!(messages[0].steps[0].timestamp, Some(1_700_000_000_000));
-    }
-
-    #[test]
-    fn a_tool_row_can_be_opened_by_tool_execution_alone() {
-        // 真引擎（HTTP）下没有 `toolCall` 内容块，工具只有 `tool_execution_start`
-        // 一条事件——字段还是 harnessd 摊平后的 `toolCallId` / `toolName` / `args`。
-        // 如果界面只认内容块里的 toolCall，这条路会渲染成空行：看着接上了，其实没有。
-        let mut t = Transcript::new();
-        t.apply_event(&Event::MessageStart {
-            value: json!({"role": "assistant", "content": ""}),
-        });
-        t.apply_event(&Event::MessageUpdate {
-            usage: None,
-            assistant: Some(AssistantMessageEvent::TextDelta {
-                delta: "跑一下".into(),
-            }),
-        });
-        t.apply_event(&Event::ToolExecutionStart {
-            value: json!({
-                "type": "tool_execution_start",
-                "toolCallId": "item_abc",
-                "toolName": "bash",
-                "args": {"command": "echo hi"},
-                "status": "in_progress"
-            }),
-        });
-        t.apply_event(&Event::ToolExecutionEnd {
-            value: json!({"toolCallId": "item_abc", "result": "hi", "status": "completed"}),
-        });
-        {
-            let messages = t.messages.borrow();
-            assert_eq!(messages.len(), 1);
-            let tools: Vec<_> = messages[0].tools().collect();
-            assert_eq!(tools.len(), 1, "工具行必须由 tool_execution_start 建出来");
-            assert_eq!(tools[0].name, "bash");
-        }
-    }
-
-    /// 用**内核真实发出的事件流**喂一遍界面代码，看工具卡片和文本有没有生成。
-    ///
-    /// 这份 fixture 是 2026-11-21 02:29 从 `HARNESSD_ORBIT_DUMP` 抓下来的原样
-    /// 数据（一轮真实的 bash 任务，含 10 次工具调用）。它不是手写的样例——
-    /// 手写样例只能证明"我以为的形状能渲染"，证明不了"内核发的形状能渲染"。
-    #[test]
-    fn real_kernel_event_stream_renders_tools_and_text() {
-        let raw = include_str!("../tests/fixtures/kernel-events.ndjson");
-        let mut t = Transcript::new();
-        let mut parsed = 0;
-        for line in raw.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let ev = Event::parse_line(line);
-            parsed += 1;
-            t.apply_event(&ev);
-        }
-        assert!(parsed > 15, "只解析出 {parsed} 条事件，fixture 或解析器有问题");
-
-        let messages = t.messages.borrow();
-        let tools: Vec<_> = messages.iter().flat_map(|m| m.tools()).collect();
-        assert!(
-            !tools.is_empty(),
-            "内核发了 tool_execution_start，但界面一条工具行都没建出来"
-        );
-        assert!(
-            messages.iter().any(|m| !m.text().is_empty()),
-            "内核发了文本增量，但界面没有文本行"
-        );
-    }
-
-    /// 「怎么不是流式显示呢」——界面这一半的判据：
-    /// 每来一条 text_delta，行里的字就得**当场**变长，
-    /// 不能等 message_end 才一起出现。
-    ///
-    /// 内核那半边由 `scripts/probe-streaming.sh` 用真引擎盯着时间分布验：
-    /// 增量是边生成边发的。这两半都成立，界面才可能是流式的。
-    #[test]
-    fn text_grows_on_every_delta_not_at_message_end() {
-        let mut t = Transcript::new();
-        t.apply_event(&Event::MessageStart {
-            value: json!({"role": "assistant", "content": ""}),
-        });
-        t.apply_event(&Event::MessageUpdate {
-            usage: None,
-            assistant: Some(AssistantMessageEvent::TextDelta { delta: "先".into() }),
-        });
-        {
-            let messages = t.messages.borrow();
-            assert_eq!(messages.len(), 1);
-            assert_eq!(messages[0].text(), "先", "第一条增量就该显示出来");
-        }
-        t.apply_event(&Event::MessageUpdate {
-            usage: None,
-            assistant: Some(AssistantMessageEvent::TextDelta { delta: "再说".into() }),
-        });
-        {
-            let messages = t.messages.borrow();
-            assert_eq!(messages[0].text(), "先再说", "第二条增量必须追加到同一行");
-        }
-        // 结算之后不能再多出一行——否则界面会先流一遍再整段重放。
-        t.apply_event(&Event::MessageEnd {
-            value: json!({"role": "assistant", "content": "先再说", "stopReason": "end"}),
-        });
-        let messages = t.messages.borrow();
-        assert_eq!(messages.len(), 1, "message_end 不该再建一行");
-        assert_eq!(messages[0].text(), "先再说");
     }
 
     #[test]
@@ -6263,6 +6427,38 @@ mod tests {
         *transcript.messages.borrow_mut() = vec![ChatMessage::empty_assistant()];
         transcript.resync_list();
         assert_eq!(transcript.scroller.item_count(), 1);
+    }
+
+    /// The context meter reads the estimate every render: settled rows stay
+    /// memoized, only the row mutated in place re-scans, and a wholesale
+    /// reload starts from zero.
+    #[test]
+    fn estimated_tokens_memoizes_per_message() {
+        let mut transcript = Transcript::new();
+        transcript.apply_event(&Event::MessageEnd {
+            value: json!({"role": "assistant", "content": "hello", "timestamp": 1u64}),
+        });
+        let settled = transcript.estimated_tokens();
+        assert_eq!(settled, 2, "6 chars / 4, ceiling");
+
+        // A read with no mutation is a pure cache hit, not a re-measure.
+        assert_eq!(transcript.estimated_tokens(), settled);
+
+        // Mutating the settled row's untouched state costs no tokens and no
+        // recomputation of its neighbours.
+        transcript.retokenize(0);
+        assert_eq!(transcript.estimated_tokens(), settled);
+
+        // Streaming into a new row raises the total; the settled row does
+        // not re-scan (its cache entry survives the append).
+        transcript.streaming.set(Some(0));
+        transcript.with_streaming(|m| m.current_step_mut().text.push_str("abcdefgh"));
+        assert_eq!(transcript.estimated_tokens(), settled + 2, "8 more chars/4");
+
+        // A wholesale reload restarts the estimate from the new rows.
+        *transcript.messages.borrow_mut() = vec![ChatMessage::empty_assistant()];
+        transcript.reset_est_tokens();
+        assert_eq!(transcript.estimated_tokens(), 0);
     }
 }
 

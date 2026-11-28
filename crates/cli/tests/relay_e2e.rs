@@ -21,7 +21,9 @@ fn free_port() -> u16 {
 
 fn start_relay(port: u16) -> Server {
     let state = Arc::new(Mutex::new(HostState::default()));
-    let host_guard = Arc::new(std::sync::Mutex::new(harness_cli::host_service::DeviceRegistry::default()));
+    let host_guard = Arc::new(std::sync::Mutex::new(
+        harness_cli::host_service::DeviceRegistry::default(),
+    ));
     let guard = host_guard.clone();
     let handler = move |env: Envelope, from: &str| {
         let now = std::time::SystemTime::now()
@@ -31,7 +33,10 @@ fn start_relay(port: u16) -> Server {
         let mut g = guard.lock().unwrap();
         harness_cli::host_service::handle(env, from, &mut g, now)
     };
-    let cfg = ServeConfig { bind: "127.0.0.1".into(), port };
+    let cfg = ServeConfig {
+        bind: "127.0.0.1".into(),
+        port,
+    };
     let server = Server::serve(cfg, state, handler).expect("start relay");
     // 起来之前端口可能还没 listen 完
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -48,8 +53,8 @@ fn start_relay(port: u16) -> Server {
 fn http_health_returns_json() {
     let port = free_port();
     let _server = start_relay(port);
-    let resp = reqwest::blocking::get(format!("http://127.0.0.1:{port}/health"))
-        .expect("GET /health");
+    let resp =
+        reqwest::blocking::get(format!("http://127.0.0.1:{port}/health")).expect("GET /health");
     assert_eq!(resp.status().as_u16(), 200, "健康检查必须 200");
     let text = resp.text().unwrap_or_default();
     assert!(text.contains("{"), "健康检查要回 JSON，实际：{text}");
@@ -78,5 +83,8 @@ fn websocket_hello_gets_a_device_id() {
     };
     let env = Envelope::decode(&text).expect("解码回执");
     assert_eq!(env.kind, EnvelopeKind::HelloAck, "回的必须是 hello_ack");
-    assert!(text.contains("device_id"), "hello_ack 必须带 device_id：{text}");
+    assert!(
+        text.contains("device_id"),
+        "hello_ack 必须带 device_id：{text}"
+    );
 }

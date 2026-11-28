@@ -1,636 +1,354 @@
-//! Plugin (pi package) discovery and management.
+//! Dima-backed plugin management.
 //!
-//! pi's "packages" are its extensions — npm packages, git repos, or local
-//! paths recorded in the `packages` array of `~/.pi/agent/settings.json`
-//! (user scope) or `<workspace>/.pi/settings.json` (project scope). Each
-//! source resolves to a managed install directory:
+//! HIQ does not read Pi's `settings.json` or `mcp.json`. Dima's PluginManager
+//! owns installation records, source acquisition, manifests, and runtime
+//! state. Orbit talks to it through the same `dima-bridge` process boundary it
+//! already uses for MCP:
 //!
-//! - npm  → `<base>/npm/node_modules/<name>`
-//! - git  → `<base>/git/<host>/<path>`
-//! - local → the path itself, relative to `<base>`
+//! ```text
+//! Orbit -> dima-bridge plugin call plugin.list {}
+//!       -> Dim App Server plugin.list
+//! ```
 //!
-//! where `<base>` is `~/.pi/agent` for user scope and `<workspace>/.pi` for
-//! project scope. Orbit reads those settings files and the install dirs, and
-//! installs / removes / updates through the `pi` CLI itself — pi owns the
-//! network fetch, lockfile, and settings write. Update checks inspect npm
-//! registry metadata or a Git remote without changing installed package files.
+//! The manifest contract is Dima's `dim-plugin.json`
+//! (`crates/dim-app-server/src/plugin_manager/record.rs`). HIQ deliberately
+//! exposes only the sources that contract can verify: a local plugin
+//! directory, a Git URL, or a plugin Dima ships as optional. Pi's npm package
+//! manager and JavaScript extension path are not part of the desktop.
 
 use std::collections::HashMap;
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-/// How long an install / update may run before it is killed.
+/// Plugin operations fetch or clone source; leave enough room for a cold Git
+/// connection while still bounding a wedged process.
 const TIMEOUT: Duration = Duration::from_secs(240);
-/// Update probes must not keep startup busy when a registry or Git host stalls.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
-const MAX_PARALLEL_PROBES: usize = 4;
-const SKIPPED_UPDATES_FILE: &str = "plugin-update-skips.json";
+/// Listing is a local daemon RPC. A cold daemon may need to start, but it must
+/// never make opening Settings hang forever.
+const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+const STDERR_CAP: usize = 16 * 1024;
 
-/// Where a package is recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PackageScope {
-    /// `~/.pi/agent/settings.json`.
     User,
-    /// `<workspace>/.pi/settings.json`.
-    Project,
 }
 
 impl PackageScope {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            PackageScope::User => "Global",
-            PackageScope::Project => "Project",
+            PackageScope::User => "Dima",
         }
     }
 }
 
-/// The source family, shown as a badge on each card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The executable shape declared by a plugin candidate. Dima reports content
+/// kinds rather than a language; HIQ renders the same vocabulary so the page
+/// never invents a runtime the daemon did not report.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PackageKind {
-    Npm,
-    Git,
-    Local,
+    Code,
+    Mcp,
+    Skills,
+    Hooks,
+    Ui,
+    Mixed,
+    Unknown,
 }
 
 impl PackageKind {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
-            PackageKind::Npm => "npm",
-            PackageKind::Git => "git",
-            PackageKind::Local => "local",
+            PackageKind::Code => "code",
+            PackageKind::Mcp => "MCP",
+            PackageKind::Skills => "skills",
+            PackageKind::Hooks => "hooks",
+            PackageKind::Ui => "UI",
+            PackageKind::Mixed => "multi",
+            PackageKind::Unknown => "plugin",
         }
     }
 }
 
-/// One configured package, flattened to what the settings page renders.
 #[derive(Debug, Clone)]
 pub(crate) struct PluginPackage {
-    /// The settings string, e.g. `npm:@ollama/pi-web-search`.
-    pub source: String,
-    /// Short display name (package or repo name).
-    pub name: String,
-    pub scope: PackageScope,
-    pub kind: PackageKind,
-    /// The directory pi installs this source into.
-    pub install_path: PathBuf,
-    /// The install directory exists on disk.
-    pub installed: bool,
-    /// `version` from the installed package's `package.json`, when readable.
-    pub version: Option<String>,
+    /// The Dima installation id. Operations use this, not the display source.
+    pub(crate) id: String,
+    /// Human-readable source retained for the existing card layout.
+    pub(crate) source: String,
+    pub(crate) name: String,
+    pub(crate) scope: PackageScope,
+    pub(crate) kind: PackageKind,
+    /// `rust` or `go`, read by the bridge from HIQ's stricter
+    /// `hiq-plugin.json`. Generic Dima plugins leave this empty.
+    pub(crate) runtime: Option<String>,
+    /// Dima keeps the canonical directory private to its managed root; an
+    /// empty path means the catalog does not expose one.
+    pub(crate) install_path: PathBuf,
+    pub(crate) installed: bool,
+    pub(crate) version: Option<String>,
+    pub(crate) enabled: bool,
+    pub(crate) status: String,
+    pub(crate) can_update: bool,
 }
 
-/// One installed npm or Git package whose upstream has moved ahead.
+/// Dima's optional update advertisement. Kept separate so the launch check
+/// cannot accidentally reintroduce Pi's npm/Git probing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PluginUpdate {
-    pub source: String,
-    pub name: String,
-    pub current: String,
-    pub latest: String,
+    pub(crate) source: String,
+    pub(crate) name: String,
+    pub(crate) current: String,
+    pub(crate) latest: String,
 }
 
-/// Read every configured package for `workspace`. The optional error string
-/// is a malformed settings file; the returned list still holds whatever the
-/// other file contributed, so one bad file never hides the rest.
-pub(crate) fn discover(workspace: &Path) -> (Vec<PluginPackage>, Option<String>) {
+/// Read Dima's plugin catalog. Only user-installed candidates are returned:
+/// built-in service rows are implementation details, not installable plugins.
+pub(crate) fn discover(_workspace: &Path) -> (Vec<PluginPackage>, Option<String>) {
+    match call("plugin.list", json!({}), LIST_TIMEOUT) {
+        Ok(value) => match parse_catalog(&value) {
+            Ok(packages) => (packages, None),
+            Err(error) => (Vec::new(), Some(error)),
+        },
+        Err(error) => (Vec::new(), Some(error)),
+    }
+}
+
+fn parse_catalog(value: &Value) -> Result<Vec<PluginPackage>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| "Dima returned a non-array plugin catalog".to_string())?;
     let mut packages = Vec::new();
-    let mut error = None;
-    let mut seen: Vec<String> = Vec::new();
-
-    // Project scope first — it wins a duplicate source over user scope.
-    for (scope, path) in [
-        (PackageScope::Project, workspace.join(".pi/settings.json")),
-        (PackageScope::User, agent_dir().join("settings.json")),
-    ] {
-        match read_packages(&path, scope, workspace) {
-            Ok(list) => {
-                for package in list {
-                    if seen.contains(&package.source) {
-                        continue;
-                    }
-                    seen.push(package.source.clone());
-                    packages.push(package);
-                }
-            }
-            Err(err) => {
-                error.get_or_insert(err);
-            }
+    for item in items {
+        let Some(use_id) = item.get("use").and_then(Value::as_str) else {
+            continue;
+        };
+        if matches!(use_id, "builtin" | "default") {
+            continue;
         }
-    }
-
-    packages.sort_by(|a, b| {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.scope.label().cmp(b.scope.label()))
-    });
-    (packages, error)
-}
-
-/// Install `source` via `pi install`, optionally into project scope.
-pub(crate) fn install(source: &str, project: bool, workspace: &Path) -> Result<String, String> {
-    let mut args = vec!["install".to_string(), source.to_string()];
-    if project {
-        // Trust the project-local settings for this command only; the app
-        // already launches pi with `--approve`.
-        args.push("-l".to_string());
-        args.push("-a".to_string());
-    }
-    run_pi(&args, workspace)
-}
-
-/// Remove `source` from the scope it was installed in.
-pub(crate) fn remove(source: &str, project: bool, workspace: &Path) -> Result<String, String> {
-    let mut args = vec!["remove".to_string(), source.to_string()];
-    if project {
-        args.push("-l".to_string());
-        args.push("-a".to_string());
-    }
-    run_pi(&args, workspace)
-}
-
-/// Update a single installed `source`.
-pub(crate) fn update(source: &str, workspace: &Path) -> Result<String, String> {
-    let args = vec!["update".to_string(), source.to_string()];
-    run_pi(&args, workspace)
-}
-
-/// Check installed npm and Git packages for newer upstream versions. Local
-/// paths and explicitly pinned sources have no unambiguous "latest". Probes
-/// are bounded in parallel so one slow registry cannot delay every package.
-pub(crate) fn find_updates(
-    workspace: &Path,
-    skipped: &HashMap<String, String>,
-) -> Vec<PluginUpdate> {
-    let (packages, _) = discover(workspace);
-    let packages: Vec<_> = packages
-        .into_iter()
-        .filter(|package| package.installed && package.kind != PackageKind::Local)
-        .collect();
-    let mut updates = Vec::new();
-    for batch in packages.chunks(MAX_PARALLEL_PROBES) {
-        let checked = std::thread::scope(|scope| {
-            batch
-                .iter()
-                .map(|package| {
-                    scope.spawn(move || find_package_update(package, workspace, skipped))
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .filter_map(|task| task.join().ok().flatten())
-                .collect::<Vec<_>>()
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(use_id)
+            .to_string();
+        let mut candidates = item
+            .get("candidates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        let candidate = candidates
+            .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some(use_id));
+        let kinds = candidate
+            .and_then(|candidate| candidate.get("kinds"))
+            .and_then(Value::as_array)
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let source_value = candidate.and_then(|candidate| candidate.get("source"));
+        let runtime = candidate
+            .and_then(|candidate| candidate.get("hiqRuntime"))
+            .and_then(Value::as_str)
+            .filter(|runtime| matches!(*runtime, "rust" | "go"))
+            .map(str::to_string);
+        let source = source_value
+            .map(render_source)
+            .unwrap_or_else(|| use_id.to_string());
+        let install_path = source_value
+            .and_then(|source| source.get("path"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        // Dima's `plugin.list` exposes an update's target version, never the
+        // installed one. HIQ's official package contract requires a local
+        // manifest, so read the installed version from that file instead of
+        // displaying the update target as if it were what is on disk.
+        let can_update = item.get("update").is_some();
+        let version = installed_version(&install_path);
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let enabled = !item.get("off").and_then(Value::as_bool).unwrap_or(false) && status != "off";
+        packages.push(PluginPackage {
+            id: use_id.to_string(),
+            source,
+            name,
+            scope: PackageScope::User,
+            kind: kind_of(&kinds),
+            runtime,
+            install_path,
+            installed: true,
+            version,
+            enabled,
+            status,
+            can_update,
         });
-        updates.extend(checked);
     }
-    updates
+    packages.sort_by(|left, right| {
+        left.name
+            .to_ascii_lowercase()
+            .cmp(&right.name.to_ascii_lowercase())
+    });
+    Ok(packages)
 }
 
-fn find_package_update(
-    package: &PluginPackage,
-    workspace: &Path,
-    skipped: &HashMap<String, String>,
-) -> Option<PluginUpdate> {
-    let (current, latest) = match package.kind {
-        PackageKind::Npm => {
-            let current = package.version.clone()?;
-            let latest = latest_npm_version(&package.source, workspace)?;
-            if !crate::pi_update::is_newer(&latest, &current) {
-                return None;
-            }
-            (current, latest)
-        }
-        PackageKind::Git => git_revisions(&package.source, &package.install_path)?,
-        PackageKind::Local => return None,
-    };
-    if current == latest || skipped.get(&package.source) == Some(&latest) {
-        return None;
-    }
-    Some(PluginUpdate {
-        source: package.source.clone(),
-        name: package.name.clone(),
-        current,
-        latest,
-    })
-}
-
-/// Read versions pi has already been offered and the user chose to skip.
-pub(crate) fn load_skipped_updates() -> HashMap<String, String> {
-    let Some(path) = skipped_updates_path() else {
-        return HashMap::new();
-    };
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
-}
-
-/// Persist skips by source and upstream version, so the same update is not
-/// offered again on every launch. A new version naturally appears again.
-pub(crate) fn save_skipped_updates(skipped: &HashMap<String, String>) -> Result<(), String> {
-    let path =
-        skipped_updates_path().ok_or_else(|| "Could not locate the home directory".to_string())?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Could not locate the Orbit settings directory".to_string())?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let raw = serde_json::to_vec_pretty(skipped).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&temporary, raw).map_err(|error| error.to_string())?;
-    fs::rename(&temporary, &path).map_err(|error| error.to_string())
-}
-
-fn skipped_updates_path() -> Option<PathBuf> {
-    Some(
-        crate::platform::home_dir_opt()?
-            .join(".orbit-pi")
-            .join(SKIPPED_UPDATES_FILE),
-    )
-}
-
-fn latest_npm_version(source: &str, workspace: &Path) -> Option<String> {
-    let name = npm_update_name(source)?;
-    let package_spec = format!("{name}@latest");
-    let mut command = npm_view_command(&package_spec);
-    command
-        .env("PATH", probe_path())
-        .env("NO_COLOR", "1")
-        .env("CI", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(workspace);
-    let (success, stdout, _) = run_probe(command)?;
-    if !success {
-        return None;
-    }
-    npm_version_from_output(&stdout)
-}
-
-#[cfg(windows)]
-fn npm_view_command(package_spec: &str) -> Command {
-    // Windows npm installs expose npm.cmd rather than an executable. This is
-    // safe to pass through cmd because npm_update_name restricts the spec to
-    // package-name characters (no shell operators, quotes, or whitespace).
-    let mut command = Command::new("cmd.exe");
-    command
-        .arg("/D")
-        .arg("/S")
-        .arg("/C")
-        .arg(format!("npm view --json {package_spec} version"));
-    command
-}
-
-#[cfg(not(windows))]
-fn npm_view_command(package_spec: &str) -> Command {
-    let mut command = Command::new("npm");
-    command
-        .args(["view", "--json"])
-        .arg(package_spec)
-        .arg("version");
-    command
-}
-
-fn npm_version_from_output(output: &str) -> Option<String> {
-    let version = serde_json::from_str::<Value>(output)
-        .ok()
-        .and_then(|value| match value {
-            Value::String(version) => Some(version),
-            Value::Array(versions) => versions
-                .into_iter()
-                .find_map(|value| value.as_str().map(str::to_string)),
-            Value::Object(object) => object
-                .get("version")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            _ => None,
-        })
-        .or_else(|| Some(output.trim().trim_matches('"').to_string()))?;
-    version
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_digit())
-        .then_some(version)
-}
-
-/// Only unpinned npm sources have a registry-defined update target. Restrict
-/// the name alphabet before passing it to npm, even though no shell is used.
-fn npm_update_name(source: &str) -> Option<String> {
-    let spec = source.strip_prefix("npm:")?.trim();
-    let name = npm_name(spec);
-    if spec != name
-        || name.is_empty()
-        || name.starts_with('-')
-        || !name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "@/._-".contains(character))
-    {
-        return None;
-    }
-    Some(name)
-}
-
-/// Compare the installed Git checkout with the default branch's advertised
-/// HEAD. Repositories without a remote checkout are left alone.
-fn git_revisions(source: &str, install_path: &Path) -> Option<(String, String)> {
-    if source.contains('#') {
-        return None;
-    }
-    let current = git_output(install_path, &["rev-parse", "HEAD"])?;
-    let remote = git_output(install_path, &["remote", "get-url", "origin"])?;
-    let mut command = Command::new("git");
-    command
-        .args(["ls-remote", "--symref", "--"])
-        .arg(remote)
-        .arg("HEAD")
-        .env("PATH", probe_path())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(install_path);
-    let (success, stdout, _) = run_probe(command)?;
-    if !success {
-        return None;
-    }
-    let latest = git_head_revision(&stdout)?;
-    Some((current, latest))
-}
-
-fn git_output(install_path: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .env("PATH", probe_path())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .current_dir(install_path);
-    let (success, stdout, _) = run_probe(command)?;
-    success
-        .then(|| stdout.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn git_head_revision(output: &str) -> Option<String> {
-    output.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let revision = fields.next()?;
-        (fields.next()? == "HEAD" && is_git_revision(revision)).then(|| revision.to_string())
-    })
-}
-
-fn is_git_revision(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn probe_path() -> std::ffi::OsString {
-    let pi_bin = orbit_rpc::pi_binary();
-    orbit_rpc::augmented_path(Path::new(&pi_bin).parent())
-}
-
-/// Run a metadata-only command with bounded execution time and drain both
-/// pipes concurrently so a stalled registry cannot block the UI or deadlock.
-fn run_probe(mut command: Command) -> Option<(bool, String, String)> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    orbit_rpc::hide_console(&mut command);
-    let mut child = command.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
-    let out_handle = std::thread::spawn(move || read_to_end(stdout));
-    let err_handle = std::thread::spawn(move || read_to_end(stderr));
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return None;
+fn installed_version(path: &std::path::Path) -> Option<String> {
+    for name in ["hiq-plugin.json", "dim-plugin.json"] {
+        let Ok(text) = std::fs::read_to_string(path.join(name)) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(version) = value.get("version").and_then(Value::as_str) {
+            let version = version.trim();
+            if !version.is_empty() {
+                return Some(version.to_string());
             }
         }
-    };
-    Some((
-        status.success(),
-        out_handle.join().ok()?,
-        err_handle.join().ok()?,
-    ))
+    }
+    None
 }
 
-fn read_packages(
-    path: &Path,
-    scope: PackageScope,
-    workspace: &Path,
-) -> Result<Vec<PluginPackage>, String> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(tr!(
-                "errors.could_not_read",
-                path = path.display().to_string(),
-                error = err
+fn kind_of(kinds: &[String]) -> PackageKind {
+    let has = |needle: &str| kinds.iter().any(|kind| kind == needle);
+    match kinds.len() {
+        0 => PackageKind::Unknown,
+        1 if has("code") => PackageKind::Code,
+        1 if has("mcp") => PackageKind::Mcp,
+        1 if has("skills") => PackageKind::Skills,
+        1 if has("hooks") => PackageKind::Hooks,
+        1 if has("ui") => PackageKind::Ui,
+        _ => PackageKind::Mixed,
+    }
+}
+
+fn render_source(source: &Value) -> String {
+    if let Some(path) = source.get("path").and_then(Value::as_str) {
+        return path.to_string();
+    }
+    if let Some(git) = source.get("git").and_then(Value::as_str) {
+        return git.to_string();
+    }
+    if let Some(optional) = source.get("optional").and_then(Value::as_str) {
+        return format!("optional:{optional}");
+    }
+    source.to_string()
+}
+
+/// Install a local directory or Git plugin through Dima.
+pub(crate) fn install(source: &str, _project: bool, workspace: &Path) -> Result<String, String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err("Plugin source is empty".into());
+    }
+    if source.starts_with("npm:") {
+        return Err(
+            "HIQ desktop plugins use Dima's manifest contract; npm/Pi packages are not supported"
+                .into(),
+        );
+    }
+    let source_value = if looks_like_git(source) {
+        json!({"git": source})
+    } else {
+        let path = Path::new(source);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workspace.join(path)
+        };
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("Plugin directory {}: {error}", path.display()))?;
+        if !path.is_dir() {
+            return Err(format!(
+                "Plugin source {} is not a directory",
+                path.display()
             ));
         }
+        json!({"path": path})
     };
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let root: Value = serde_json::from_str(&raw).map_err(|err| {
-        tr!(
-            "errors.not_valid_json",
-            path = path.display().to_string(),
-            error = err
-        )
-    })?;
-    Ok(package_sources(&root)
-        .into_iter()
-        .map(|source| resolve(&source, scope, workspace))
-        .collect())
-}
-
-/// Pull the package source strings out of a settings document. Entries are
-/// strings (`"npm:foo"`) or objects with a `source` field.
-fn package_sources(root: &Value) -> Vec<String> {
-    let Some(list) = root.get("packages").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|entry| match entry {
-            Value::String(source) if !source.trim().is_empty() => Some(source.clone()),
-            Value::Object(map) => map
-                .get("source")
-                .and_then(Value::as_str)
-                .filter(|source| !source.trim().is_empty())
-                .map(str::to_string),
-            _ => None,
-        })
-        .collect()
-}
-
-fn resolve(source: &str, scope: PackageScope, workspace: &Path) -> PluginPackage {
-    let parsed = parse_source(source);
-    let install_path = parsed.install_path(scope, workspace);
-    let installed = install_path.exists();
-    let version = if installed {
-        read_version(&install_path)
-    } else {
-        None
-    };
-    PluginPackage {
-        source: source.to_string(),
-        name: parsed.name().to_string(),
-        scope,
-        kind: parsed.kind(),
-        install_path,
-        installed,
-        version,
-    }
-}
-
-/// A parsed package source, before it is resolved against a scope.
-#[derive(Debug, PartialEq, Eq)]
-enum Source {
-    Npm {
-        name: String,
-    },
-    Git {
-        host: String,
-        path: String,
-        name: String,
-    },
-    Local {
-        path: PathBuf,
-    },
-}
-
-impl Source {
-    fn name(&self) -> &str {
-        match self {
-            Source::Npm { name } => name,
-            Source::Git { name, .. } => name,
-            Source::Local { path } => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("package"),
-        }
-    }
-
-    fn kind(&self) -> PackageKind {
-        match self {
-            Source::Npm { .. } => PackageKind::Npm,
-            Source::Git { .. } => PackageKind::Git,
-            Source::Local { .. } => PackageKind::Local,
-        }
-    }
-
-    fn install_path(&self, scope: PackageScope, workspace: &Path) -> PathBuf {
-        let base = match scope {
-            PackageScope::User => agent_dir(),
-            PackageScope::Project => workspace.join(".pi"),
-        };
-        match self {
-            Source::Npm { name } => base.join("npm").join("node_modules").join(name),
-            Source::Git { host, path, .. } => base.join("git").join(host).join(path),
-            Source::Local { path } => {
-                if path.is_absolute() {
-                    path.clone()
-                } else {
-                    base.join(path)
-                }
-            }
-        }
-    }
-}
-
-fn parse_source(raw: &str) -> Source {
-    let source = raw.trim();
-    if let Some(spec) = source.strip_prefix("npm:") {
-        return Source::Npm {
-            name: npm_name(spec),
-        };
-    }
-    if let Some(rest) = source.strip_prefix("git:") {
-        return parse_git(rest);
-    }
-    if let Some(rest) = source.strip_prefix("github:") {
-        return parse_git(&format!("github.com/{rest}"));
-    }
-    for scheme in ["https://", "http://", "ssh://", "git://"] {
-        if let Some(rest) = source.strip_prefix(scheme) {
-            return parse_git(rest);
-        }
-    }
-    let path = source.strip_prefix("./").unwrap_or(source);
-    Source::Local {
-        path: PathBuf::from(path),
-    }
-}
-
-/// Parse a git source that has already had its scheme / `git:` prefix
-/// removed — `github.com/owner/repo`, `git@github.com:owner/repo`, etc.
-fn parse_git(rest: &str) -> Source {
-    let rest = rest.split('#').next().unwrap_or(rest);
-    let rest = rest.trim().trim_start_matches("git@");
-    let (host, path) = if let Some((host, path)) = rest.split_once(':') {
-        (host.to_string(), path.trim_start_matches('/').to_string())
-    } else if let Some((host, path)) = rest.split_once('/') {
-        (host.to_string(), path.to_string())
-    } else {
-        (String::new(), rest.to_string())
-    };
-    let path = path.trim().trim_end_matches(".git").to_string();
-    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    Source::Git { host, path, name }
-}
-
-/// `@scope/name@version` / `name@version` → the bare package name.
-fn npm_name(spec: &str) -> String {
-    let spec = spec.trim();
-    if spec.starts_with('@') {
-        if let Some(slash) = spec.find('/') {
-            if let Some(at) = spec[slash..].find('@') {
-                return spec[..slash + at].to_string();
-            }
-        }
-        return spec.to_string();
-    }
-    spec.split_once('@')
-        .map(|(name, _)| name)
-        .unwrap_or(spec)
-        .to_string()
-}
-
-fn read_version(install_path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(install_path.join("package.json")).ok()?;
-    let value: Value = serde_json::from_str(&raw).ok()?;
-    value
-        .get("version")
+    let result = call(
+        "plugin.install",
+        json!({"source": source_value, "enable": true}),
+        TIMEOUT,
+    )?;
+    Ok(result
+        .get("name")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .map(|name| format!("Installed {name}"))
+        .unwrap_or_else(|| "Plugin installed".into()))
 }
 
-fn agent_dir() -> PathBuf {
-    crate::platform::home_dir().join(".pi").join("agent")
+fn looks_like_git(source: &str) -> bool {
+    source.starts_with("http://")
+        || source.starts_with("https://")
+        || source.starts_with("ssh://")
+        || source.starts_with("git://")
+        || source.starts_with("git@")
 }
 
-/// Run `pi <args>` from `workspace`, returning stdout on success. Mirrors the
-/// commit-message runner: blocking, so call it on the background executor.
-fn run_pi(args: &[String], workspace: &Path) -> Result<String, String> {
-    let bin = orbit_rpc::pi_binary();
-    let mut command = Command::new(&bin);
+pub(crate) fn remove(id: &str, _project: bool, _workspace: &Path) -> Result<String, String> {
+    call("plugin.remove", json!({"id": id}), TIMEOUT)?;
+    Ok(format!("Removed {id}"))
+}
+
+pub(crate) fn update(id: &str, _workspace: &Path) -> Result<String, String> {
+    call("plugin.update", json!({"id": id}), TIMEOUT)?;
+    Ok(format!("Updated {id}"))
+}
+
+pub(crate) fn set_enabled(name: &str, enabled: bool) -> Result<String, String> {
+    let method = if enabled {
+        "plugin.enable"
+    } else {
+        "plugin.disable"
+    };
+    call(method, json!({"name": name}), TIMEOUT)?;
+    Ok(if enabled {
+        format!("Enabled {name}")
+    } else {
+        format!("Disabled {name}")
+    })
+}
+
+/// Dima exposes update advertisements in `plugin.list`; HIQ must not perform
+/// Pi-style registry probes. The launch check therefore has no source to
+/// inspect and reports no separate prompt.
+pub(crate) fn find_updates(
+    _workspace: &Path,
+    _skipped: &HashMap<String, String>,
+) -> Vec<PluginUpdate> {
+    Vec::new()
+}
+
+pub(crate) fn load_skipped_updates() -> HashMap<String, String> {
+    HashMap::new()
+}
+
+pub(crate) fn save_skipped_updates(_skipped: &HashMap<String, String>) -> Result<(), String> {
+    Ok(())
+}
+
+fn call(method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    let binary = orbit_rpc::pi_binary();
+    let mut command = Command::new(&binary);
     command
-        .args(args)
-        .env("PI_SKIP_VERSION_CHECK", "1")
-        // `pi` is `#!/usr/bin/env node`; a bundled `.app` PATH lacks `node`.
-        .env("PATH", orbit_rpc::augmented_path(Path::new(&bin).parent()))
+        .args(["plugin", "call", method, &params.to_string()])
+        .env(
+            "PATH",
+            orbit_rpc::augmented_path(Path::new(&binary).parent()),
+        )
         .env("NO_COLOR", "1")
-        .env("CI", "1")
-        .current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -638,46 +356,58 @@ fn run_pi(args: &[String], workspace: &Path) -> Result<String, String> {
 
     let mut child = command
         .spawn()
-        .map_err(|err| tr!("errors.failed_to_run", bin = bin, error = err))?;
+        .map_err(|error| format!("Start Dima plugin bridge {binary}: {error}"))?;
     let stdout = child
         .stdout
         .take()
-        .ok_or_else(|| tr!("plugins.stdout_unavailable"))?;
+        .ok_or_else(|| "Dima plugin bridge stdout unavailable".to_string())?;
     let stderr = child
         .stderr
         .take()
-        .ok_or_else(|| tr!("plugins.stderr_unavailable"))?;
-    let out_handle = std::thread::spawn(move || read_to_end(stdout));
-    let err_handle = std::thread::spawn(move || read_to_end(stderr));
+        .ok_or_else(|| "Dima plugin bridge stderr unavailable".to_string())?;
+    let out_handle = std::thread::spawn(move || read_capped(stdout));
+    let err_handle = std::thread::spawn(move || read_capped(stderr));
 
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
+    let deadline = Instant::now() + timeout;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = out_handle.join().unwrap_or_default();
-                let err = err_handle.join().unwrap_or_default();
-                return if status.success() {
-                    Ok(out)
-                } else {
-                    Err(first_line(&err))
-                };
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
             }
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(tr!("errors.pi_timed_out", args = args.join(" ")));
-                }
-                std::thread::sleep(Duration::from_millis(50));
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Dima plugin RPC {method} timed out"));
             }
-            Err(err) => return Err(tr!("errors.pi_process_error", error = err)),
+            Err(error) => return Err(format!("Dima plugin bridge wait failed: {error}")),
         }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(first_line(&stderr));
+    }
+    let envelope: Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("Dima plugin bridge returned invalid JSON: {error}"))?;
+    if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(envelope
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|error| !error.is_empty())
+            .unwrap_or("Dima plugin RPC failed")
+            .to_string())
     }
 }
 
-fn read_to_end(mut reader: impl Read) -> String {
+fn read_capped(mut reader: impl Read) -> String {
     let mut buffer = Vec::new();
     let _ = reader.read_to_end(&mut buffer);
+    if buffer.len() > STDERR_CAP {
+        buffer.drain(..buffer.len() - STDERR_CAP);
+    }
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
@@ -693,121 +423,49 @@ fn first_line(text: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_npm_sources() {
-        assert_eq!(
-            parse_source("npm:@ollama/pi-web-search"),
-            Source::Npm {
-                name: "@ollama/pi-web-search".into()
-            }
-        );
-        assert_eq!(
-            parse_source("npm:pi-tracker@1.2.3"),
-            Source::Npm {
-                name: "pi-tracker".into()
-            }
-        );
-        assert_eq!(
-            parse_source("npm:@scope/pkg@2.0.0"),
-            Source::Npm {
-                name: "@scope/pkg".into()
-            }
-        );
+    fn catalog_item() -> Value {
+        json!({
+            "name": "hiq-review",
+            "use": "hiq-review",
+            "off": false,
+            "status": "running",
+            "candidates": [{
+                "id": "hiq-review",
+                "kinds": ["mcp", "hooks"],
+                "hiqRuntime": "rust",
+                "source": {"path": "/tmp/hiq-review"}
+            }],
+            "update": {"version": "1.2.3"}
+        })
     }
 
     #[test]
-    fn reads_npm_view_version_shapes() {
-        assert_eq!(
-            npm_version_from_output(r#"["1.2.3"]"#),
-            Some("1.2.3".into())
-        );
-        assert_eq!(npm_version_from_output(r#""2.3.4""#), Some("2.3.4".into()));
-        assert_eq!(npm_version_from_output("not a version"), None);
+    fn catalog_skips_dima_builtins() {
+        let parsed = parse_catalog(&json!([
+            {"name": "Loop", "use": "builtin", "candidates": [{"id": "builtin"}]},
+            catalog_item()
+        ]))
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "hiq-review");
+        assert_eq!(parsed[0].source, "/tmp/hiq-review");
+        assert_eq!(parsed[0].kind, PackageKind::Mixed);
+        assert_eq!(parsed[0].runtime.as_deref(), Some("rust"));
+        assert!(parsed[0].enabled);
+        assert!(parsed[0].can_update);
     }
 
     #[test]
-    fn only_unpinned_npm_sources_are_checked() {
-        assert_eq!(
-            npm_update_name("npm:pi-web-search"),
-            Some("pi-web-search".into())
-        );
-        assert_eq!(
-            npm_update_name("npm:@scope/pi-ext"),
-            Some("@scope/pi-ext".into())
-        );
-        assert_eq!(npm_update_name("npm:pi-web-search@1.2.3"), None);
-        assert_eq!(npm_update_name("npm:--help"), None);
+    fn disabled_candidate_is_reported_as_disabled() {
+        let mut item = catalog_item();
+        item["off"] = json!(true);
+        let parsed = parse_catalog(&json!([item])).unwrap();
+        assert!(!parsed[0].enabled);
     }
 
     #[test]
-    fn extracts_a_valid_git_head_from_ls_remote_output() {
-        let hash = "0123456789abcdef0123456789abcdef01234567";
-        let output = format!("ref: refs/heads/main\tHEAD\n{hash}\tHEAD\n");
-        assert_eq!(git_head_revision(&output).as_deref(), Some(hash));
-        assert_eq!(git_head_revision("bad\tHEAD\n"), None);
-        assert!(!is_git_revision("not-a-hash"));
-    }
-
-    #[test]
-    fn parses_git_sources() {
-        assert_eq!(
-            parse_source("git:github.com/earendil-works/pi-review"),
-            Source::Git {
-                host: "github.com".into(),
-                path: "earendil-works/pi-review".into(),
-                name: "pi-review".into(),
-            }
-        );
-        assert_eq!(
-            parse_source("https://github.com/user/repo.git"),
-            Source::Git {
-                host: "github.com".into(),
-                path: "user/repo".into(),
-                name: "repo".into(),
-            }
-        );
-        assert_eq!(
-            parse_source("git:git@github.com:user/repo"),
-            Source::Git {
-                host: "github.com".into(),
-                path: "user/repo".into(),
-                name: "repo".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn parses_local_sources() {
-        assert_eq!(
-            parse_source("./plugins/demo"),
-            Source::Local {
-                path: PathBuf::from("plugins/demo")
-            }
-        );
-    }
-
-    #[test]
-    fn resolves_install_paths() {
-        let workspace = Path::new("/tmp/work");
-        let npm = parse_source("npm:@scope/pkg");
-        assert_eq!(
-            npm.install_path(PackageScope::Project, workspace),
-            PathBuf::from("/tmp/work/.pi/npm/node_modules/@scope/pkg")
-        );
-        let git = parse_source("git:github.com/o/r");
-        assert_eq!(
-            git.install_path(PackageScope::User, workspace),
-            agent_dir().join("git/github.com/o/r")
-        );
-    }
-
-    #[test]
-    fn reads_string_and_object_packages() {
-        let raw = r#"{"packages":["npm:a",{"source":"git:github.com/x/y"},42,"  "]}"#;
-        let value: Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(
-            package_sources(&value),
-            vec!["npm:a".to_string(), "git:github.com/x/y".to_string()]
-        );
+    fn npm_sources_are_explicitly_refused() {
+        let error = install("npm:foo", false, Path::new("/tmp")).unwrap_err();
+        assert!(error.contains("npm/Pi packages are not supported"));
     }
 }

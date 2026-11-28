@@ -1,0 +1,23 @@
+{
+  "defaultModel": {
+    "providerId": "magpie",
+    "modelId": "auto/deepseek-v4.1-flash"
+  },
+  "providers": [
+    {
+      "id": "magpie",
+      "kind": "openai-compatible",
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "models": [
+        {
+          "id": "auto/deepseek-v4.1-flash",
+          "contextWindow": 256000,
+          "maxOutputTokens": 16384,
+          "config": {
+            "maxTokens": 8192
+          }
+        }
+      ]
+    }
+  ]
+}

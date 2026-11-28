@@ -33,7 +33,11 @@ impl Default for GuardBridge {
 
 impl GuardBridge {
     pub fn new() -> Self {
-        Self { set: GuardSet::new(), denials: 0, stops: 0 }
+        Self {
+            set: GuardSet::new(),
+            denials: 0,
+            stops: 0,
+        }
     }
 
     pub fn begin_turn(&mut self) {
@@ -51,7 +55,14 @@ impl GuardBridge {
         }
     }
 
-    pub fn after(&mut self, tool: &str, args: &str, result: &str, blocks: &str, success: bool) -> Verdict {
+    pub fn after(
+        &mut self,
+        tool: &str,
+        args: &str,
+        result: &str,
+        blocks: &str,
+        success: bool,
+    ) -> Verdict {
         let sig = Signature::new(tool, args, result, blocks);
         match self.set.after_call(&sig, success) {
             PostCallVerdict::OK => Verdict::Allow,
@@ -84,7 +95,11 @@ mod tests {
         for _ in 0..4 {
             last = g.after("shell", "cargo test", "error[E0308]", "", false);
         }
-        assert_ne!(last, Verdict::Allow, "same failure four times must be noticed");
+        assert_ne!(
+            last,
+            Verdict::Allow,
+            "same failure four times must be noticed"
+        );
     }
 
     #[test]
@@ -94,9 +109,15 @@ mod tests {
         for _ in 0..2 {
             g.after("shell", "cargo test", "error", "", false);
         }
-        assert_eq!(g.after("shell", "cargo test", "ok", "", true), Verdict::Allow);
-        assert_eq!(g.after("shell", "cargo test", "error", "", false), Verdict::Allow,
-                   "streak restarted after a success");
+        assert_eq!(
+            g.after("shell", "cargo test", "ok", "", true),
+            Verdict::Allow
+        );
+        assert_eq!(
+            g.after("shell", "cargo test", "error", "", false),
+            Verdict::Allow,
+            "streak restarted after a success"
+        );
     }
 
     #[test]

@@ -23,7 +23,8 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::git::{self, StatusRow};
 
@@ -859,47 +860,91 @@ fn run_pi(
     system: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    // 改造：上游这里 spawn `pi -p` 子进程做一次性文本生成；
-    // 本项目没有 pi，改为在进程内调用 harness 内核的一次性执行器。
-    // `provider` / `model` 仍被尊重：它们被转成环境变量覆盖内核配置。
-    let _ = provider; // 内核走 OpenAI 兼容协议，provider 由 base_url 体现
+    let bin = orbit_rpc::pi_binary();
+    let mut command = Command::new(&bin);
+    command
+        .arg("-p")
+        // Extensions are deliberately left enabled: custom providers
+        // (ollama-cloud, clinepass, …) are installed as pi extensions, so
+        // `--no-extensions` makes `--provider`/`--model` fail with "Unknown
+        // provider" and the call falls back to the generic heuristic. Every
+        // other capability that could run code is still disabled here.
+        .args([
+            "--no-tools",
+            "--no-session",
+            "--no-skills",
+            "--no-context-files",
+            "--no-approve",
+        ])
+        .arg("--system-prompt")
+        .arg(system)
+        .env("PI_SKIP_VERSION_CHECK", "1")
+        // `pi` is `#!/usr/bin/env node`; a bundled `.app` PATH lacks `node`.
+        .env("PATH", orbit_rpc::augmented_path(Path::new(&bin).parent()))
+        .env("NO_COLOR", "1")
+        .env("CI", "1")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(provider) = provider.filter(|value| !value.is_empty()) {
+        command.args(["--provider", provider]);
+    }
     if let Some(model) = model.filter(|value| !value.is_empty()) {
-        std::env::set_var("HARNESS_MODEL", model);
+        command.args(["--model", model]);
     }
+    command.arg("--").arg(prompt);
+    orbit_rpc::hide_console(&mut command);
 
-    let dir = cwd.join(".harness");
-    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    let mut child = command
+        .spawn()
+        .map_err(|err| tr!("errors.failed_to_run", bin = bin, error = err))?;
+    let stdout = child.stdout.take().ok_or("pi stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("pi stderr unavailable")?;
+    let out_handle = std::thread::spawn(move || read_to_end(stdout));
+    let err_handle = std::thread::spawn(move || read_to_end(stderr));
 
-    // 内核的 `execute_task` 是阻塞调用，这里套一层线程 + 超时，
-    // 与上游「子进程 + deadline」的语义一致。
-    let (task, system) = (prompt.to_string(), system.to_string());
-    let (tx, rx) = std::sync::mpsc::channel();
-    let cwd = cwd.to_path_buf();
-    std::thread::spawn(move || {
-        let cfg = harness_cli::exec::ExecConfig::from_env();
-        let full = if system.is_empty() {
-            task
-        } else {
-            format!("{system}\n\n{task}")
-        };
-        let (_code, body) = harness_cli::exec::execute_task(&dir, &cwd, &full, &cfg);
-        let _ = tx.send(body);
-    });
-
-    match rx.recv_timeout(TIMEOUT) {
-        Ok(body) => {
-            // 内核返回 `{"ok":true,"output":"..."}`，失败是 `{"error":"..."}`。
-            if let Some(err) = body.get("error").and_then(|v| v.as_str()) {
-                return Err(err.to_string());
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = out_handle.join().unwrap_or_default();
+                let err = err_handle.join().unwrap_or_default();
+                return if status.success() {
+                    Ok(out)
+                } else {
+                    Err(tr!(
+                        "errors.pi_exited_with",
+                        status = status.to_string(),
+                        stderr = first_line(&err)
+                    ))
+                };
             }
-            Ok(body
-                .get("output")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string())
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(tr!("errors.commit_generation_timed_out"));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(err) => return Err(tr!("errors.pi_process_error", error = err)),
         }
-        Err(_) => Err(tr!("errors.commit_generation_timed_out")),
     }
+}
+
+fn read_to_end(mut reader: impl Read) -> String {
+    let mut buffer = Vec::new();
+    let _ = reader.read_to_end(&mut buffer);
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(&tr!("commit_message.no_error_output"))
+        .to_string()
 }
 
 /// Extract the first fenced ```text block from the model output, mirroring

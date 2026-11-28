@@ -25,9 +25,7 @@ fn long_task(bridge: &mut GuardBridge, task: usize) -> (u64, u64) {
             denials += 1;
         }
         let result = format!("output of step {step} in module {task}");
-        if let harnessd::guards::Verdict::Stop(_) =
-            bridge.after(tool, &args, &result, "", true)
-        {
+        if let harnessd::guards::Verdict::Stop(_) = bridge.after(tool, &args, &result, "", true) {
             stops += 1;
         }
     }
@@ -44,10 +42,17 @@ fn ten_long_tasks_are_not_falsely_killed() {
         total_denials += d;
         total_stops += s;
     }
-    assert_eq!(total_denials, 0, "guard false-kill rate must be 0/10 on normal long tasks");
+    assert_eq!(
+        total_denials, 0,
+        "guard false-kill rate must be 0/10 on normal long tasks"
+    );
     assert_eq!(total_stops, 0, "guard must not stop a productive long task");
     let (denials, stops) = bridge.stats();
-    assert_eq!((denials, stops), (0, 0), "bridge counters must agree with the run");
+    assert_eq!(
+        (denials, stops),
+        (0, 0),
+        "bridge counters must agree with the run"
+    );
 }
 
 /// 反面：真的打转必须被抓住，否则上面的 0 只是「守卫根本没工作」。
@@ -73,5 +78,8 @@ fn the_same_failure_over_and_over_is_still_caught() {
             break;
         }
     }
-    assert!(caught, "a failing loop with an identical signature must eventually be refused");
+    assert!(
+        caught,
+        "a failing loop with an identical signature must eventually be refused"
+    );
 }

@@ -7,6 +7,1110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Local sessions follow `PI_CODING_AGENT_DIR`.** The sidebar index, its watcher, the
+usage scan and the onboarding path row all located the store at `~/.pi/agent/sessions`, so a
+pi configured to keep its data elsewhere kept writing sessions Orbit could not see. They now
+resolve through pi's own agent directory — `PI_CODING_AGENT_DIR`, or `~/.pi/agent` — including
+a leading `~` in the value, which pi expands internally. `PI_CODING_AGENT_SESSION_DIR` and
+`settings.json › sessionDir` still move the store unseen; neither is wired yet.
+
+- **Ctrl+Left/Right moves by word on Linux and Windows.** `secondary-left/right` names the
+platform's primary modifier, which off macOS is `ctrl`, so those chords jumped to the ends of
+the line and the standard word movement — already implemented and bound to `alt`-arrow — was
+unreachable. Ctrl+Left/Right and Ctrl+Shift+Left/Right now resolve to `WordLeft`/`WordRight`
+and the `Select*` pair in the composer and the Files editor; the platform block is registered
+after the line bindings so it wins by keymap precedence. Home/End still reach the line edges,
+and macOS (⌘← for the line, ⌥← for a word) is unchanged. Covered by
+`ctrl_arrow_moves_by_word_off_macos`.
+
+- **Release packaging no longer sinks a build on one flaky `hdiutil` call.** Hosted macOS
+runners intermittently return `hdiutil: create failed - Resource busy` while building a DMG
+(`actions/runner-images#7522`) — not a bad image, a momentarily busy APFS container. It hit
+the 0.2.21 release run on the universal DMG, which aborted the macOS job *after* the arm64
+DMG had been built, signed, notarized and stapled, so no macOS artifact was uploaded at all.
+`make-dmg.sh` now retries the create with a backoff (clearing a leftover mount of the
+previous pass first, and force-detaching when a plain detach sticks), and gives each pass its
+own staging directory and writable image so arm64 and universal can no longer wedge each
+other. The draft-release job also refuses to cut the version tag when the macOS job failed:
+a release without its DMGs and updater archives is not shippable, and a published release is
+never rebuilt.
+
+## [0.2.21] - 2026-11-24
+
+- **Decision cards lay their options out on a line again.** The inline "Decision needed"
+card (an extension's `select`, such as *Finish review*) and the questionnaire panel share
+`ChoiceRow`, whose label sat in a wrapping flex row with an auto basis and `min_w_0`. That
+let the label shrink to zero width, so every option painted one glyph per line ("R / e / t /
+u / r / n…") down a tall empty row. The label now takes the line's remaining width and wraps
+inside it, and the Recommended badge keeps its own width beside the first line. Covered by a
+layout test of the card's own container chain.
+
+- **The changed-files summary reads as a card again.** The end-of-task "Changed N files"
+summary with its Review button was the only transcript card on its own fill: a
+`surface_secondary` well at the wallpaper's card opacity, with no edge. In dark palettes
+that landed a shade *below* the canvas (measured 1.02:1, under the design system's 1.045:1
+visible step), so the card sank into the background. It now sits on the same inspector
+material as the tool, thought and delegation cards beside it (`frosted_transcript_fill`):
+contrast-floored over glass, the page-glass ink lift over a full-window wallpaper, and the
+`overlay` plate where it is opaque.
+
+- **Markdown images show inline.** An image in a GitHub issue or pull request body, or
+in an agent's reply, used to render as an `image · Open` card that only handed the URL to
+the browser. It now loads inline through GPUI's image cache and the same bounded HTTPS
+client avatars use (5 s connect / 15 s total timeouts, 5 redirects, an 8 MiB cap), and
+lays out at its own width — narrowed to the column and to a 30 rem height — with its
+aspect ratio kept; clicking it opens it in the browser. A skeleton bar holds its place
+while it loads, and an image that cannot load (a private attachment, a dead link, a
+plain `http://` URL) falls back to the alt text and **Open**. `file://` and `data:`
+images still never load, and a host that resolves to a private, loopback or
+link-local address is refused. This reverses the earlier rule that remote
+Markdown images are never fetched: `PRIVACY.md` now says what an image host
+can see.
+
+- **Keycaps centre their marks.** The `↵ Queue` / `⌥ ↵ Steer` hints, the sidebar's `⌘1`…
+slots, the palette hint and the working-folder key legend drew `↵`, `⌥`, `⌘`, `⌃` and `⇧`
+as text, each from whichever font covered it and at that font's own height; text layout
+centres the line box rather than the ink, so `↵` rode about 1.5px above the middle of its
+cap and above the `⌥` beside it. `kbd_key` now draws those marks with the bundled Symbols
+Nerd Font's keyboard icons, which sit on the middle of the em box. Words and letters
+(`Esc`, `Tab`, `Enter`, `B`) stay text, and the caps keep their size.
+
+- **The Subagents save button only lights up when there is something to save.** The page's
+one primary button read “Create override” whether or not the form had been touched, so
+editing a built-in (`reviewer`, `scout`, `worker`) showed an unsaved marker and no save,
+while a reopened agent offered a Save that wrote the same bytes back; the sentence
+explaining that saving a built-in writes an override sat in the File section below the
+fold. The button is now **Save** for anything with a file or a built-in behind it and
+**Create** for a draft, disabled until the form differs from what was loaded, with the
+override path in its tooltip while it is still disabled. A built-in renamed before its
+first save still says Create, because that writes a new agent rather than an override.
+
+- **Leaving Subagents with unsaved edits says where the click was going.** Clicking
+another section in the settings nav while an agent form had unsaved changes held the
+navigation and asked “Discard unsaved changes to scout?”, which never named the
+section, so the click looked dropped and the pane looked stuck; the nav cursor also
+moved to the refused row, leaving the keyboard out of step with the page on screen.
+The question now ends in *and open Providers & models?*, and the cursor stays on the
+section that is actually open until the edits are discarded.
+
+- **Two-line rows hold their caption closer to the title.** Every picker row with a
+secondary line (the model and thinking pickers, Work in, the folder picker, worktrees,
+remote hosts, the access and workflow menus, Usage filters and the palette's empty
+state) stacked its title and caption on the `Comfortable` 1.618× leading, which put
+about 8px of air between the two lines; the access and workflow menus added 2px more.
+They now stack on one token, `picker::STACK_LEADING` (`Standard`, 1.3×), with no extra
+margin, so a two-line row is 42px instead of 50px at the default size. One-line rows,
+trailing title slots and leading marks stay aligned to the title's line, and the
+row-height token they are all measured from changed with them.
+
+- **The model and thinking pickers open wholly above their chip.** In a short window the
+model picker's six-row list was taller than the room above the composer, and gpui's
+`anchored` answers a menu that does not fit by snapping it back into the window, so the
+picker slid down over its own chip and the click meant to close it landed on the picker.
+The composer now records the chip row's top edge as it lays out, and the picker caps its
+height to the room above it (less the menu gap and the window margin). Only the list gives
+way and scrolls; the search, tabs and footer keep their size, and keyboard navigation
+scrolls against the list's painted height. A cramped window still keeps a few rows.
+
+- **Tabs and sidebar row actions fade too.** Every tab — the terminal's, the right dock's
+and the Git page's — swapped its hover on one frame, because `ui/tab.rs` painted it with a
+plain `.hover` style. The tab now fades through `motion::fade`, with the same wash and the
+same muted-to-secondary ink, and callers still chain `on_click`, tooltips and debug
+selectors after `render`. A sidebar project header's `…` and `+` actions were revealed by
+`group_hover`, so they popped in while the header's wash faded. They now follow the
+header's own hover transition (`motion::follow`): no second clock, so the actions and the
+wash cannot drift a frame apart. An open header menu still holds its `…` lit, and Reduce
+Motion falls back to the one-frame reveal.
+
+- **Hovers fade across the component layer.** `motion::fade` wraps a control and still accepts
+everything a chain does after it — styling, handlers, children — because gpui's `Styled`,
+`InteractiveElement` and `StatefulInteractiveElement` each have one required hook and several
+hundred default methods built on it. So the components could adopt it without changing a
+single call site: every `Button` and `IconButton` (about 260 call sites), every Explorer and
+review tree row, the flat top-bar controls, and the transcript's three block toggles now
+cross-fade their fill and ink instead of swapping on one frame. Variants whose hover changes
+more than a fill (Tinted, Danger, Destructive, Glass) keep the one-frame swap, because their
+hover is not a fill.
+
+- **A hover fade can take children now.** A fade has to wrap the element it fades, which made
+it the last call in a chain: every call site had to move its `.child(…)` calls above it, and
+that is why most hovering controls in the app still swap on one frame. `motion::fade` collects
+the children instead, so a site converts by wrapping its chain — the transcript's code-block
+fold, its diagram-source toggle and its changed-files toggle are the first. `motion::hover` is
+the same implementation as a leaf, so its existing adopters are unchanged.
+
+- **The session preview can be read without a mouse.** The card is the only place the
+sidebar shows a session's full path and provider list, and it can be taller than the
+window — but its overflow was pointer-only, so a keyboard reader could never reach the
+end of it. Page Up / Page Down now page the card while it is showing (the pointer's, or
+the one the keyboard cursor paints), stopping at both ends. It scrolls the same handle
+the wheel does, and a dismissed card opens at the top again.
+
+- **The About page's header no longer pushes its board off the screen.** The identity
+block put its text column in a row without letting it grow, so the column was sized to
+its max-content — for a nested flex column, the 98px title. The subtitle wrapped to five
+lines and the version line to three, the header grew to roughly 1,500px, and the board
+(updates, runtime, source) began about 1,600px down a 640px-tall window's scroll area;
+the mark also had no definite box, so its width came from the decoded asset and the row
+reflowed when it arrived. The column now takes the row's remaining width, and the mark is
+a 48px box. Every other Settings page was unaffected, because there the same column sits
+in a column parent, where a flex item stretches.
+
+- **Panels slide instead of snapping.** The sessions sidebar, Review (and a subagent
+tab), the Explorer, session details and the bottom terminal strip now ease their own
+extent when they open or close — a width for the docks, a height for the terminal — and
+the space beside or above them is given back on the same curve. The sidebar's slide was
+hand-rolled on a counter bumped by the toggle, which could not be interrupted: closing
+and reopening quickly restarted it from the end. All of them now share one primitive
+(`motion::panel::slide`) built on the motion layer's retargetable `Transition`, so a
+panel caught mid-slide resumes from the extent on screen. A closing panel stays mounted
+for the slide and leaves the tree once it has arrived, so a closed dock still costs
+nothing; the sessions sidebar stays mounted while closed because its focus handle has to
+be in the tree for ⌘⇧B. The terminal was the case that had never had a chance to
+animate: its strip was gated on "visible", which folded in its open flag, so closing it
+unmounted the row on the same frame. The top bar's leading pad and the titlebar controls
+ride the same clock as the sidebar's edge rather than animating their own. Reduce Motion
+takes the end state on the frame it changes. The Git page still snaps: it replaces the
+whole column rather than sitting beside it, so it needs a page entrance, not a width.
+
+- **Pages and Settings sections arrive instead of appearing.** Opening Git, Usage, Files,
+Worktrees, an expanded terminal or any Settings section now fades its content in
+(`motion::arrive`, on the layout role) instead of replacing the previous one on a single
+frame. Only the content fades, over the card's own canvas — the card, its gutter and the
+Settings nav never move — so nothing flashes the wallpaper through the swap, and the page
+never travels: an offset would reflow the page under the reader's cursor for a picture
+that was already gone. The destination, not the moment, names the entrance, so swapping
+between two pages never inherits the other's finished fade, and typing in Settings →
+Search does not re-fade on every keystroke. A right-dock tab switch stays instant: it
+swaps between transcripts, and the transcript takes no entry animation. Reduce Motion
+paints the page opaque on the frame it opens.
+
+- **Spelling marks in the prompt composer.** Misspelled words in the composer
+  get a wavy underline once you pause typing, drawn the way a native text view
+  draws them. Orbit paints its own text, so macOS never spell-checked it; the
+  new `spellcheck` module asks `NSSpellChecker` for the misspelled words and
+  marks only prose — fenced and inline code, paths, identifiers, commands and
+  `@`-mentions are skipped, and the run lengths are untouched so the caret,
+  selection and wrapping never move. There is no auto-correction and no grammar
+  checking (a prompt is imperatives and code, which Apple's grammar checker
+  flags even when it is right). Right-click a marked word for the checker's
+  suggestions (up to five, best first) and **Learn spelling** to add it to the
+  macOS dictionary; the menu opens only on a marked word, so the squiggle and
+  the menu never disagree. Settings → Agent → Check spelling turns it off.
+  macOS only — Windows and Linux have no checker in this stack.
+
+- **Clearer session previews.** Sidebar hover and keyboard preview cards group
+  the title, location and providers, give branch/divergence their own row, show
+  paths in monospace, align metadata icons/text, and separate the shortcut hint into
+  a quiet footer. Viewport-bounded scrolling keeps full paths, branches and all
+  provider/model labels readable without truncation; a short pointer handoff grace
+  allows entering the popup to scroll. The keyboard preview route is retained.
+
+- **Search within a provider's models.** Each expanded Models section has its
+  own search field for model ids and names. It keeps your query when collapsed;
+  Show all / Hide all still apply to the whole section, not just search results.
+
+- **Git activity at a glance.** The Git button at the bottom of the sidebar
+  shows a dot when you have changed files, or when new issues or pull requests
+  were opened on GitHub since you last looked; hover it to see which. On the
+  Git page, the Changes tab shows how many files changed, and Issues and Pull
+  requests show how many are new until you open them. The GitHub check uses
+  your signed-in `gh`, runs every 5 minutes and when the window comes forward,
+  ignores items you opened yourself, and can be turned off in Settings →
+  Privacy → GitHub.
+- **Maximized window reopens maximized.** A window you closed while
+  maximized could reopen a little short of the screen and no longer
+  maximized. Orbit now waits for the maximize animation to finish before
+  remembering the window's size, so the size to restore to is the one you
+  had before maximizing.
+- **Tighter workbench cards with clean corners.** The Files, Git, Usage and
+  Worktrees pages and the Explorer, Review and Session details docks now sit
+  6px apart (down from 12px), and keep the same 6px from the window's right
+  and bottom edges instead of running into the window's own rounded corner.
+  A file or page no longer paints its last lines through the card's bottom
+  corners and edge, and every card's outline stays visible at all four
+  corners.
+- **Even file tab header.** An open file's tab now sits centred in its strip
+  at every UI size, the same distance from the top and left of the card, and
+  the close button matches the tab's height. The file name, the path below it
+  and the size/lines/Saved details now line up on one left and one right edge.
+- **New Session details icon.** The top-bar button that opens Session details
+  now shows a list icon instead of the info "i", which stays in use for
+  notices and About.
+- **Centred Jump to latest arrow.** The arrow in the round "Jump to latest"
+  button now sits exactly in the middle of its circle; it used to be pulled
+  1px up and to the left.
+- **Cleaner Explorer panel.** The project panel now keeps a minimum width of
+  260px (up from 220px) and opens at 280px, so the workspace name and nested
+  file names stay readable. Long file and folder names end in "…" instead of
+  being cut off, and hovering a row shows its full path. The filter box now
+  lines up with the file tree. When a filter matches nothing, the panel says
+  so instead of claiming the workspace has no files.
+- **No focus rings.** Buttons, chips, rows, fields, switches, Settings, the
+  Explorer tree and transcript disclosures no longer draw a highlighted ring
+  when they have keyboard focus. Tab, the arrow keys, Enter and Space still
+  work as before; nothing moves or changes size.
+- **Project icons without a box.** Sidebar project icons and logos now show
+  on their own, with no tile or outline behind them. Icons keep the same size,
+  so project names still line up.
+- **Animated wallpaper effects.** Every wallpaper effect now moves like the
+  new-session background: the same drifting pattern, Orbit monogram and
+  sweeping light play over your picture in the effect's own style. Dither
+  grain flows, halftone dots swell and shrink, ASCII characters change, and
+  scanlines thicken and thin in place (they no longer roll, which made the
+  screen flicker). The effect's pixel size applies, and Reduce
+  Motion keeps it still.
+- **Lighter background animation.** The new-session background and animated
+  wallpaper now update 10 times a second instead of 30, which looks the same
+  because the pattern drifts slowly. They pause while Orbit is in the
+  background, and a wallpaper stays still behind chats, Settings and other
+  pages, so the CPU and GPU do far less work.
+- **Transcript cards are frosted glass again over a full-window background.**
+  Tool, thought and subagent cards, a tool call's Arguments and Output area,
+  code blocks and the composer now use the same frosted material as the
+  sidebar. Before,
+  each painted another near-opaque tint over the already-tinted chat column,
+  so the frost behind it was almost hidden and an open tool card looked like a
+  dark slab next to a subagent card. Code areas still get just enough extra
+  tint to keep their text readable.
+- **Buttons, chips and fields are frosted glass too.** Over a background (and
+  in dark menus and dialogs), secondary, outline and danger buttons, outlined
+  and file chips, segmented controls, icon tiles and text fields (including
+  the Git page's Sync button, the composer's stop button and the subagent
+  limit stepper, and every text field built on the shared field frame such as
+  Settings → Plugins' install field) now show the
+  frost through a light glass face instead of a solid dark one. Hover, open and
+  selected states are lighter glass steps. Primary, accent and red delete
+  buttons stay solid so they still stand out.
+- **New switch style.** Every settings switch now uses a rounded-rectangle
+  track with a rounded-square knob that slides across; it turns green when
+  on. The design is adapted from RaspberryBee's Uiverse.io switch (MIT).
+- **New loading spinner.** Loading indicators, including the spinner on a
+  running task in the sidebar, are now one style: a faint full ring with a
+  short arc turning on top.
+- **Sidebar projects, easier to read and manage** (#166). The Projects label,
+  project names and project icons are larger. A project's ⋯ menu has
+  **Rename…**: the new name shows in the sidebar only, and the folder on disk
+  is never renamed (leave the field empty to go back to the folder name).
+  **New session** and **New project** now have their own row under search:
+  a small **New project** button on the left and a wide **New session** button
+  on the right. The search row keeps only search and the view menu.
+- **Delete the open task** (#166). **Delete session…** now works on the task
+  you have open: Orbit opens a new task, stops the old task's pi process, then
+  deletes the file. It stays disabled only while a run is in progress. The
+  command palette's Delete Session uses the same safe path.
+- **Branch from a message…** (#166) in a task's menu opens the message picker
+  for that task, so you can start a new task from any earlier turn.
+- **Work in picker, reorganised** (#166). The new-task page's **Work in**
+  picker now has two labelled sections instead of hairlines: **This device**
+  (current checkout, New worktree, Existing worktrees) and **Remote** (your
+  SSH hosts, Add this project to a server…, and a new **Add remote host…**
+  row). Remote is always there, even before you set up a host: Add remote
+  host… opens Settings → Remote hosts with the form ready. The Experimental tag
+  now sits once on the Remote label instead of on every host.
+- **Cleaner command cards.** An open command card shows its command once:
+  the header no longer repeats a cut-off copy, and the command block drops
+  its "Command" label (the `$` already says it). Output keeps one line per
+  row and scrolls sideways instead of wrapping into a ragged block, and
+  `file:line:` locations from grep, rg or a compiler are dimmed so the
+  matched text stands out.
+- **Inline code looks like a chip** (#168). Code in answers and thinking
+  (`origin/main`, `npm run build`) now has rounded 4px corners, a little space
+  on each side, and a background fitted to the text instead of a hard
+  rectangle as tall as the line. It keeps the same colour in every theme.
+  Selected text still highlights as a plain block.
+- **Stop matches Send.** The composer's Stop button now shows a small filled
+  square instead of a full circle with a square cut out. The old mark filled its
+  whole icon box and looked like a bigger, heavier circle inside the round
+  button, so Stop read larger than Send even though both are 28px.
+- **Corner rounding setting removed.** Settings → Appearance no longer has a
+  Corner rounding control; Orbit's corners are fixed at their standard sizes.
+  A value saved by an earlier version is ignored.
+- **First launch no longer uses Orbit's own folder as the project** (#166). A
+  launch from the Dock, Start menu or a shortcut with no remembered folder now
+  starts in your home folder instead of the install directory (Windows) or `/`.
+
+- **Frosted code blocks.** Code blocks and Mermaid diagrams in answers now
+  use the same frosted glass as tool cards over a wallpaper (and in dark
+  themes), with the code well's contrast-floored tint so code stays readable.
+  Light themes, Reduce Transparency and Increase Contrast keep the solid card.
+
+- **Watch a subagent work, live.** Opening a delegated agent in the side pane
+  now shows its own transcript as it streams — the files it reads, the
+  commands it runs with their output, its thinking and its answer — drawn
+  exactly like the main chat, and a finished agent replays the same way. A
+  status line above it says what state it is in and for how long. Each tab
+  shows the agent's state (running, done, failed), and two agents with the
+  same name are numbered (`explore · 1`, `explore · 2`). The log behind this
+  stays on your machine and is cleared after a week.
+
+- **Quieter transcript activity.** Inside an expanded activity group, thoughts
+  and finished tool calls are now flat rows with a plain icon instead of
+  stacked cards with tinted badges and a check on every row. A tool call turns
+  into a card only when you open its detail or it fails. The folded summary
+  ("Ran 7 commands · 3 thoughts") is now a plain line with no border and no
+  icon row; it shows a spinner while working and a stop mark if a call failed.
+  Command rows drop the repeated `cd <your project> &&` and `export …`
+  prefix from their one-line preview, so each row shows what actually ran
+  (the full command is still in the opened detail). Finished thoughts fold to
+  a single line with their first sentence; click to read the rest. The
+  activity summary, tool rows and thought rows are now reachable with Tab and
+  open or fold with Enter or Space, with a visible focus ring. Folded command
+  rows are a single ink (syntax colors stay in the opened detail), file paths
+  read from your project root instead of your home folder, finished thoughts
+  no longer repeat "for 2 seconds", and a folded thought's caret now points
+  right like every other folded row (it pointed down, which reads as open).
+  The summary says how many calls failed ("· 1 failed") next to the stop
+  mark, and an opened thought is set at the answer's text size.
+  An opened file read is now just the code: no arguments block, syntax
+  colors for the file's language, line numbers that start where the read
+  started, indentation trimmed to the left edge, and one copy button. A
+  partial read names its slice in the header ("lines 900–1029 of 1412")
+  instead of printing pi's "use offset=… to continue" note as code.
+
+- **Softer interface feedback.** Tooltips fade in and persistent update-notice
+  actions use reversible hover transitions, with Reduce Motion respected.
+
+- **Folder picker lists folders only.** The new-task folder picker now shows
+  your recent folders (the current one first, then session folders and sidebar
+  projects) and **Choose folder…** — nothing else. Worktrees, remote hosts and
+  **Add this project to a server…** live only in the **Work in** picker, so
+  choosing a folder no longer quietly changes where the task runs.
+
+- **Send control motion.** The idle send button now grows into its label when a
+  draft becomes sendable and reverses smoothly when cleared, respecting Reduce Motion.
+
+- **Frosted composer cards.** Queue, retry, approval and inline-question cards
+  now share the composer's floating glass treatment and accessibility fallback.
+
+- **More readable frosted surfaces.** Without wallpaper, the floating glass tint
+  now keeps secondary and muted text at 4.5:1 contrast over bright and dark backdrops.
+
+- **Frosted settings and Usage boards.** Shared settings groups, empty resource
+  cards and Usage boards use contrast-controlled dark glass where supported;
+  full-window wallpaper settings and opaque fallbacks still apply.
+
+- **Softer frosted workbench.** Shared cards, controls, fields and list rows
+  use rounder corners, badges use a capsule shape, and floating surfaces have
+  softer, broader shadows.
+- **Frosted composer.** The composer now uses contrast-controlled glass on a
+  supported dark workbench, including without a wallpaper, with an opaque fallback.
+- **Floating surface hierarchy.** Dialogs have softer 16px corners, while
+  pickers use the lighter popover elevation and shadow.
+
+### Added
+
+- **Inspector glass for tool calls and the detail docks.** Tool, thought, delegation,
+  question and summary cards, and the Session details, Review and Explorer docks, now share
+  one frosted material. They frost over a wallpaper as before and, in dark palettes, over the
+  bare workbench too, with a tint held at the lowest alpha that keeps text readable over black
+  or white. While frosted, an open tool or delegation card lifts with a quiet contact shadow; a tool call's command and output sit in a
+  recessed well that keeps code legible over any backdrop. Light palettes, Reduce
+  Transparency and Increase Contrast keep the opaque cards.
+- **Worktrees in the Work in picker.** The picker now reads **Current checkout** (plus the
+  worktree you are in, checked), **New worktree** — the Worktrees page's quick-create dialog —
+  and **Existing worktrees ›**, which opens a flyout beside it with a search field over every
+  worktree (branch over path). ↑/↓/Enter choose, → opens the flyout, Escape steps back. Worktrees
+  now use their own mark (a folder with a branch, the Settings → Worktrees icon) in the picker,
+  the Work in chip and the Worktrees page, instead of the branch glyph the branch chip uses.
+  The new-task page's project selector offers the same places: **Current checkout**, every
+  worktree as a row its search narrows (branch over path, the active one checked), and **New
+  worktree** beside **New project**.
+- **Activity and Usage in Session details.** The panel now counts what crossed the wire — prompts
+  sent, replies received, tool calls and how many failed — from the transcript itself, and shows
+  pi's running session totals: input, output, cache read/write tokens and cost. Rows appear only
+  for figures pi reported. Values use tabular figures so a column lines up on its last digit.
+- **Line counts on tool-call sections.** An expanded tool card's Command / Arguments / Output
+  sections show how many lines they hold before you expand them.
+
+### Fixed
+
+- **The Git page's commit bar matches the working tree.** With nothing to
+  commit, the bar is no longer an empty "leave blank to generate" message box
+  with "Up to date" tucked into its corner: it is one row that leads with the
+  sync status (up to date, behind, diverged) and trails with Push, Pull or
+  Merge when one applies. The message editor comes back as soon as there is a
+  change to commit. The tab strip is taller, so the selected tab no longer
+  sits against the page card's rounded top corner.
+- **Security boundaries are enforced end to end.** Opening a workspace no longer
+  silently grants project trust: unknown or denied workspaces use `--no-approve`,
+  keep project resources and MCP secrets off, and require an explicit persisted
+  trust decision before those load. Subagents inherit trust and exact MCP secret
+  names only in the same canonical workspace. Plan/Ask close shell mutation,
+  MCP/custom-tool, invalid-mode, and resumed-delegation bypasses. Remote Markdown
+  images no longer fetch automatically; avatar bodies are capped; clone URLs lose
+  embedded credentials; quota adapters require exact official HTTPS origins. The
+  updater now uses a private scratch root, extracts the same open file whose
+  signature was verified, bounds feed reads, and avoids following error-marker
+  symlinks.
+- **Tool-call cards in the transcript.** A command's preview now fills the row and ends in an
+  ellipsis at the card's edge instead of stopping at 72 characters. The ✓ and disclosure caret
+  hold one column down the turn, with the edit card's copy button moved to their left. The
+  **Thought** card's header uses the same badge, inset and height as the tool rows beside it, and
+  its reasoning text is set in the UI face rather than the code font. The turn summary now reads
+  "Read 3 files · Edited 1 file" instead of "Ran 3 file reads · Ran 1 file edit".
+- **Tool-call and Thought cards drop their outline.** The tint and the frost now carry each
+  card's shape, so a turn's cards read as one clean material instead of a stack of boxes. The
+  Thought card renders its reasoning's Markdown (a `**Plan**` heading is bold, not wrapped in
+  asterisks) and hangs the text on the title's edge, beside the badge.
+- **In a session, Work in shows only where the task runs.** The status bar's Work in picker
+  lists just the current checkout (or the worktree the session runs in). New worktree, Existing
+  worktrees and remote hosts are offered on the new-task page, before there is a session to
+  leave, and the "Choosing a folder starts a new task there" note is gone.
+- **Pickers are calmer.** Rows in the project selector and the Work in picker now sit a small
+  gap apart instead of touching, and only the highlighted row is filled — the current place is
+  marked by its check and brighter text, not a second filled slab. The project selector drops
+  the "This device" count, uses the same stroke icon as Work in instead of a shrunken project
+  logo, and marks a remote host with a quiet muted "Experimental" tag instead of a warning
+  badge.
+- **Project selector: hosts get their own group; trailing items sit on the title line.** A
+  remote host no longer appears under "This device" — hosts open a **Remote hosts** section of
+  their own. A row's branch note, check, count, `prunable` tag or "Experimental" badge now rides
+  its title's line in the project selector and the Work in picker, instead of floating between
+  the title and the path. Paths under home read `~/…`, as in the Work in picker.
+- **Pickers: one footer, one edge, nothing cut off for good.** The Work in picker's note
+  ("Choosing a folder starts a new task there") sat 6px left of the rows and header; it now
+  shares their edge inside a single footer zone with the key legend, and the rewind picker uses
+  the same footer instead of stacking two rules. Every picker row (Work in, folder, rewind,
+  model, server clone, provider hosts) now shows its full title and path on hover, so a long
+  branch, path or `user@host:dir` is never cut off with no way to read it. The Work in picker's
+  width follows the UI font size.
+- **Card corners and lift are consistent.** Every inspector card's header, error strip and
+  detail plane round to the card's radius less its border, so inner corners nest inside the
+  outer ones; an open delegation card now lifts like an open tool card; and the tool sections'
+  line count uses the regular muted ink instead of a dimmed copy of it.
+- **Tool-call sections: Copy no longer covers the label.** The section's Copy text sat floated over
+  the label row; it now has its own slot, so a long or translated label truncates before it. The
+  image grid shares the code sections' 12px inset.
+- **Session details holds up at large text and in other languages.** Rows grow with the UI font
+  instead of clipping at a fixed height, the Changes row wraps its Review / Commit actions, and the
+  session id and file show in full in the code face rather than losing their tail to an ellipsis.
+- **A sent message's file chip no longer lights up on hover.** It has nothing to open or remove,
+  so it now renders as a read-only `FileChip` and gives no hover response.
+
+### Changed
+
+- **One owner for icon tiles and file chips.** The transcript's activity badge and the pickers'
+  and Usage legend's leading tile are now `ui::glyph::icon_tile` (`TileLook::Tinted` / `Raised`);
+  the tool card's truncation mark is a `Pill`; a sent message's file chip is a `FileChip`.
+  `scripts/check_ui_owners.py` now guards `icon_tile` and `TileLook`.
+
+## [0.2.20] - 2026-11-20
+
+### Added
+
+- **Live subagent thinking and tool output in the right pane.** The subagent tab now streams
+  the child's reasoning in a **Thinking** section (marked *live* while it thinks; the newest part
+  of it) and shows what each step returned — the first lines, live while a long call runs —
+  under the step. The bundled subagents extension sends both as bounded, optional fields of the
+  existing `subagent/1` payload (reasoning ≤ 4,000 characters, each output ≤ 1,200), so older
+  Orbit builds keep their card. Neither reaches the parent model.
+- **Desktop background: a frosted-glass window.** Settings → Appearance → Background has a
+  fourth placement, **Desktop**: the window turns see-through and the system frosts the desktop
+  behind it (macOS vibrancy, Windows Acrylic), with Orbit's panes translucent on top. **Card
+  opacity** sets how much paint sits over the frost, but text-bearing surfaces never go clearer
+  than keeps them readable over a black or a white desktop; **Glass panes** still frosts the
+  workbench behind menus and the composer. It needs a dark palette and Reduce Transparency off,
+  and says so when either is missing; light palettes and Linux keep a solid window.
+- **Subagents in the right pane.** A delegated child's log on its card has **Open in side
+  pane**, which opens that child as a tab in the right pane beside **Review**: its agent,
+  status, elapsed time, tool count, tokens and cost up top, a live "now" line while it works,
+  then its error and blocked calls as banners, the full task, its setup and tools as badges,
+  its steps and its report — each in an inset well that sits on the pane's frosted glass over
+  a wallpaper or the Desktop background. Tabs belong to their session — switching away and
+  back restores them, and never pops open a pane you hid. Closing the last subagent tab
+  leaves Review.
+- **Double- and triple-click selection in the transcript.** Clicks cycle the way Pi's TUI
+  does: a second click on the same word selects it, a third selects the visual (wrapped)
+  line, and a fourth goes back to a caret. Words follow Pi's rules — `/ - + \ ~ _ .` join
+  their neighbors, so `unity-codegraph`, `file_name.rs` and paths select whole, while each
+  Han character is its own word. Dragging after a double- or triple-click grows the
+  selection by words or lines, a click past the end of a wrapped row stays on that row, and
+  a word or line click on a link does not open it.
+- **Star Orbit from Settings → About.** A **Star** button sits beside the GitHub link. When
+  the GitHub CLI is installed and signed in, it stars or unstars the repository with your
+  `gh` account (`gh api /user/starred/…`), on click only, and reads **Starred** once you have.
+  Orbit checks the current star once per launch, the first time About opens. Without a usable
+  `gh` (missing, signed out, or a token without the scope) the same button opens the
+  repository in the browser.
+- **The server's branch on remote sessions.** The header and status bar show the branch (and
+  ahead/behind) of the session's folder **on the server** — never this Mac's — in the same
+  branch selector as local sessions: search, the server's branches newest first, and
+  **Create and checkout new branch…**. Picking or creating a branch switches it on the server
+  over ssh; git's own error is shown if it refuses (for example over uncommitted changes).
+- **Sidebar "By date" view.** The sidebar view menu has a new **By date**
+  grouping: one list under day sections (Pinned, Today, Yesterday, This week,
+  This month, Older), counted in local calendar days and newest first inside
+  each section. Pinned sessions keep their own section on top, so no session
+  is listed twice. The choice is remembered across restarts.
+
+- **Your backgrounds.** Settings → Appearance → Background now lists the
+  pictures in your own folder, `~/.orbit-pi/wallpapers/library/`, next to the
+  built-in ones; **Open folder** opens it, and pictures you add or remove show
+  up while Settings is open. Orbit only reads the folder, so your pictures stay
+  on your computer.
+
+- **Pull requests and checks on a commit.** Opening a commit on the Git
+  page's History or Graph tab now shows the pull request it belongs to (who
+  opened it, who merged it — click to open it on the Pull requests tab) and
+  its CI checks, with failing and running checks listed by name. The card is
+  also tidier: labeled Author / Committer / Commit / Parents rows with
+  relative times (exact time on hover), and a file-change total. Needs a
+  GitHub remote and a signed-in `gh`; one request per commit you open.
+
+- **Initialize Git from the Git page.** Opening Git in a folder that is not a
+  repository now says so and offers **Initialize Git repository**, instead of
+  showing empty tabs. It runs `git init` with your own default branch name.
+
+- **Git details for remote sessions.** On a remote session the Git page shows
+  the host's own Git state for the session's folder — repository root, branch,
+  upstream with ahead/behind, changed files, last commit and `origin` (any
+  credentials removed) — read over SSH without changing anything. A folder
+  that is not a repository, or a host without `git`, is said plainly.
+
+- **Remote sessions in their project's group.** A remote host entry can now be
+  linked to a project on this computer (Settings → Remote hosts → **Local
+  project folder**). With the sidebar grouped by project, that host's sessions
+  list inside the project's group, after its local sessions, instead of in a
+  group of their own at the bottom. **Add this project to a server…** links
+  the entry it saves to the project it cloned.
+
+- **Built-in backgrounds.** Settings → Appearance → Background now offers
+  one-click backgrounds in four rows: Gradients (seven generated gradients),
+  Nature, Anime (original anime-style illustrations) and Japanese art (woodblock
+  prints by Hokusai and Hiroshige). The images ship with the app and are
+  credited in `assets/wallpapers/CREDITS.md` and in each thumbnail's tooltip.
+  They work like a picked image: placement, blur, effects, glass and
+  accent-from-image all apply.
+
+- **Dithered Hero wallpaper preset.** Apply fine dither, no image blur, and a
+  bottom fade to your chosen image on the new-task screen. The preset is opt-in
+  under Settings → Appearance → Background. The separate **Bottom fade** toggle
+  also blends full-window wallpaper into the active theme at the bottom edge.
+
+- **Frosted glass pages.** With a full-window wallpaper, the Git, Usage, Files and
+  Worktrees pages, the expanded terminal, and the Review, Explorer and session-details
+  docks are now frosted glass cards: the picture blurs softly behind them, their inner
+  cards and headers are translucent on the glass, and the Review diff's sticky headers
+  frost the code scrolling under them. Previously each page painted an opaque canvas over
+  its card, so the wallpaper never showed through. Hero wallpaper and no wallpaper keep
+  the opaque pages.
+
+- **Remote sessions in the sidebar.** Each enabled remote host entry gets a group under your
+  projects listing the sessions that ran in its folder on that server, newest first; clicking
+  one resumes it **on the server** (the session's own model and Plan/Build/Ask mode kept). The
+  server lists its own pi store over ssh — read-only, only each row's title, folder and time,
+  never a transcript. Lists refresh at launch, on ⌘R and after a remote turn settles without
+  asking for anything; a server that wants a password says so, and its group's refresh button
+  signs in.
+- **Focus comes back after more dialogs close.** The MCP server editor, the remote
+  host editor, the provider account editor, the remote API-key prompt, "Add to a
+  server" and the SSH password prompt now return the keyboard to whatever opened
+  them when they close — by button, Escape, the scrim or a finished operation —
+  instead of leaving focus nowhere. While they are open, **Tab** and **Shift-Tab** move
+  between their fields and wrap, instead of doing nothing. An extension's question
+  dialog labels itself in your interface language instead of always in English. Menus that close from an outside click now
+  all ignore that same click's release on their trigger for the same 200 ms.
+
+- **Home / End in long pickers, and Retry when Review cannot load.** The worktree
+  "Work in" menu and an extension's select dialog jump to their first and last
+  rows with **Home** and **End**. When the Review pane fails to read a diff, its
+  error now carries a **Retry** button that runs the same reload as the header's
+  refresh.
+- **One button and badge vocabulary across the app.** Buttons now come from one
+  component with named variants (primary, secondary, outline, tinted, danger,
+  ghost), so the same meaning looks the same in Settings, Subagents, MCP, Git,
+  Worktrees, Usage and the updater. A few buttons changed slightly as a result:
+  primary buttons gain the 1px edge their neighbours already had (2px wider),
+  primary buttons press by colour instead of also dimming, disabled buttons use
+  the shared disabled frame, and the session-retention, plugin and runtime
+  buttons take the shared medium weight. Provider badges are 18px tall like
+  Git's ref badges. Inline warning and error notices share one banner, so the
+  Worktrees error and the inactive-subagents notice match the app's other
+  error cards.
+
+- **Frosted floating surfaces without a wallpaper.** In dark palettes on macOS,
+  menus, pickers, popovers, tooltips, notifications, modals and the
+  jump-to-latest button now frost the workbench behind them, a 24 pt blur
+  under a tint of the card colour, instead of painting a solid card. Each
+  palette gets the lightest tint its text allows: the lowest opacity (never
+  below 55%) at which text keeps its contrast even over a pure white backdrop,
+  so Onyx shows more glass than Flexoki.
+  Light palettes keep their solid cards. macOS **Reduce Transparency** or
+  **Increase Contrast** brings the solid card back everywhere, and over a
+  wallpaper, Settings → Appearance → Glass panes still decides. The sidebar,
+  panes and the composer frost only over a wallpaper, as before.
+
+- **Reordering projects and sessions in the sidebar.** Drag a project header onto
+  another one and a line shows exactly where it will land; release, and the order is
+  yours. Session rows rearrange the same way inside their own project (a session never
+  changes folder), newest-created tasks still landing at the top of the group. With the
+  sidebar focused, **⌥↑ / ⌥↓** move the row the cursor is on — a project header or a
+  session — and both row menus list **Move up** / **Move down** (shown disabled with the
+  reason at either end). A project move is applied to the order on screen and pins the
+  project sort to **Manual (added order)**, with a toast when that changes, so the new
+  order stays put instead of being re-sorted by activity on the next repaint.
+- **More than one account per provider, all usable at once.** Settings → Providers &
+  models has an **Accounts** panel in every provider's row: add, rename or remove an
+  extra account and see whether each one is signed in. Every account is its own
+  provider row (`ChatGPT (Codex) · Work`) with its own sign-in — browser, device code,
+  pasted code or API key — and all accounts are live in every session at the same
+  time: pick any account's model in the model picker, no switching and no restart.
+  A bundled pi extension registers each account as a copy of its provider under its
+  own id, so pi stores and refreshes every account's credential separately in its own
+  `auth.json`. Stores from the earlier per-session design migrate automatically (each
+  sign-in moves to its account; nothing is copied). Remote sessions keep the host's
+  own credentials.
+- **Add a project to a server.** Like t3code's "Add to another machine": the new-task
+  folder picker's **Add this project to a server…** (or a host card's **Add a project from
+  this Mac…**) clones the project's `origin` with git **on the server** — SSH or HTTPS, any
+  token in the URL stripped — into a folder you choose (`~/<repo>` by default), then copies
+  the ignored files you tick (`.env`, `.env.*`, `.envrc`, `.dev.vars` ticked by default; up
+  to 1 MB each) over ssh's stdin, written 0600 and kept inside the clone. Clone failures are
+  explained (git missing, git host key not trusted, key refused, HTTPS login needed), a
+  host entry is saved for the new folder, and a session starts there.
+- **Remote sessions now respect Plan / Build / Ask, the default model and the access mode.**
+  The workflow extension is installed on the host beside the access guard, the session
+  starts in the chosen mode (`ORBIT_WORKFLOW_MODE`), and a mid-session change is written
+  to the host's `~/.orbit-pi/workflow.json` over ssh — a failed write says so. A new remote
+  task applies the default model through RPC when the host's own catalog has it. The
+  access chip shows Supervised while remote (what the host is pinned to) and its menu
+  stays shut with the reason. Non-image file attachments are refused with a toast instead
+  of sending a path that does not exist on the host.
+- **Run the agent on a VPS over SSH.** Settings → Remote hosts manages the machines,
+  after t3code's environment panel: **Add host** opens a form for the SSH host or
+  `~/.ssh/config` alias (your aliases are offered as suggestions), an optional user and
+  port, the remote directory and a display name, and **Test connection** checks — without
+  changing anything on the host — that ssh connects, the directory exists and `pi` is
+  installed, before you save. Each host row shows `user@host:port`, the directory and its
+  last check, with Test, Edit and Remove. Hosts are stored in
+  `~/.orbit-pi/remote-hosts.json`, written surgically so hand edits survive. The new-task
+  folder picker lists the hosts, and **Add a remote host…** opens the form. Picking
+  a host spawns `pi --mode rpc` there over `ssh`; the RPC stream rides ssh's stdio, so
+  no server, port forward or pairing is involved. Agent only: Files, Git, Review,
+  Worktrees, the Explorer and `@` mentions read this machine's disk and are off for a
+  remote session, which the folder chip and status bar name by host. The access guard is
+  installed on the host on every launch and the host's mode is pinned to Supervised; a
+  session never starts without it. Connections try SSH keys first; when the server refuses
+  them and accepts a password, Orbit asks for it in a masked dialog and hands it to that
+  one ssh process through an askpass helper — kept in memory until Orbit quits, never
+  written to disk, up to three tries. Unknown host keys are verified in a terminal, never
+  trusted from the app. Password logins need macOS or Linux; keys work everywhere.
+  Each host is a card (name, `SSH user@host:port · status`, an on/off switch that hides
+  it from the folder picker, and a ⋯ menu with Test connection / Edit / Remove). A failed
+  check says why — a cloud image that only allows `opc`/`ubuntu` (**Use opc**), a login
+  profile stopped by a signal, or pi missing — and **Install pi** installs it over ssh
+  with pi's official installer, plus checksum-verified Node.js 22 from nodejs.org when the
+  server has none; no sudo, no profile edits. Orbit also finds pi through your own login
+  shell and in pi's usual install folders, as t3code does for its agent CLIs.
+  During a remote session, Settings → Providers → **Sign in** runs `pi /login` on the
+  server in Terminal (over `ssh -t`, so ssh and pi ask their own questions there), and
+  **Restart pi** reattaches to the server's session so the model picker lists the newly
+  signed-in provider. The page says which machine each control acts on.
+  Providers & models has a **Machine** selector (This Mac, plus each enabled remote host,
+  after t3code's environment picker). A host shows its own signed-in providers and their
+  models, read from that server's `pi --list-models` over ssh so credentials never leave
+  it, with **Sign in** (pi's own `/login` on the server: OAuth and API keys) and **Refresh**.
+  The page opens on the machine the current session runs on. On a host, **Add API key**
+  saves a key there without leaving Orbit (typed into a masked field, or **Use this Mac's
+  key**); it travels on ssh's stdin only and is merged into the server's `auth.json`
+  (0600). Subscription sign-ins open pi's `/login` for the server in a tab of Orbit's own
+  terminal panel. OAuth credentials are never copied between machines.
+  Restarts and reconnects stay on the host; leaving a remote session stops its process,
+  and remote sessions are not listed in the sidebar (pi keeps their files on the host).
+- **New project without starting a task.** **New project…** in the new-task folder
+  picker (and in the command palette) asks for a folder and adds it to the sidebar as an
+  empty project group, whose own `+` starts a task there. Nothing is written to pi, and a
+  folder that is already listed says so instead of appearing twice (#131).
+- **Delete project & files.** The sidebar project menu now separates the two meanings:
+  **Delete project** drops the row from the sidebar (pi's sessions untouched, as before),
+  and **Delete project & files** asks once, naming the folder, before removing it from
+  disk — to the Trash on macOS, permanently where the platform has no recoverable delete
+  (the confirmation says which). Guards refuse a filesystem root, the home folder, a
+  folder that contains another project, and a folder a live task is still working in; the
+  row only leaves the sidebar once the folder is actually gone (#131).
+- **The terminal opens as a page.** The bottom panel's header carries an expand
+  control beside Restart: one click and the shell leaves its strip to own the main
+  column the way the Git page and Usage do — chat skipped, tab strip and controls at
+  the top, the grid filling everything below, a **Back** and the page title in the
+  shared top bar. The same control (now a shrink glyph) puts the strip back. The
+  docks keep their place, since a page is the column, not the window, and the panel
+  reopens docked after it is closed — ⌘J never changes two things at once.
+
+### Fixed
+
+- **An opened session no longer jumps back to the bottom.** Opening a session paints pi's
+  on-disk copy and then pi's live `get_messages` reply. When both hold the same rows, the
+  transcript now re-measures them in place instead of rebuilding the list, which had thrown
+  away every row height and snapped a reader who had scrolled up back to the latest message.
+- **Mouse-wheel scrolling in the transcript moves from where you are.** Each wheel event now
+  moves the list's current position (the vendored GPUI list used to replay the whole gesture
+  onto the position from its first paint), and a single notch can leave the live edge.
+- **Issue and pull request rows show their title and labels again.** A list
+  longer than the pane squeezed every row down to its first line, so each row
+  read only "Issue · #154" with the time. Rows now keep their full height and
+  the list scrolls.
+
+- **The Remote hosts card's ⋯ menu closes when ⋯ is pressed again.** The press
+  first dismissed the menu as an outside click and its release re-opened it, so
+  the menu could only be closed by clicking elsewhere. The menu is also sized to
+  its labels now, so "Add a project from this Mac…" is no longer cut off.
+
+- **Fullscreen is remembered across launches.** Closing or quitting while the main
+  window is in native fullscreen now reopens it in fullscreen, not merely maximized.
+  The ordinary window frame is still remembered and restored when leaving fullscreen;
+  maximized remains a separate state (#131).
+
+### Changed
+
+- **Questions and choices read as a decision card.** The agent's questionnaire panel and an
+  extension's plain `select` now share one card above the composer: a *Decision needed*
+  header, the question in a larger weight, and one row per option with a radio (or a check for
+  multi-select), its description always visible, and a **Recommended** badge where the label
+  carries `(Recommended)`. A `select` no longer dims the window behind a modal; confirm, input
+  and editor dialogs keep the modal. ⏎ / click answer, esc or × cancels.
+- **Subagent card and pane read in full.** In the side pane a child's time, tool count, tokens
+  and cost wrap onto a second line instead of being cut off at the edge, and its current activity
+  wraps instead of clipping. A running child says *running a tool* or *blocked* when that is what
+  it is doing, not always *thinking*. On the card a long agent name truncates before the counts
+  and chevron are pushed out, and a finished child's check is green, as it is in the pane.
+- **Queue and Steer are named on the send controls.** Mid-run with something typed, the
+  primary send keeps its label (**Queue** or **Steer**) and the other lane is a labelled pill
+  beside it, instead of two look-alike arrow discs. Queued rows tag their lane with a matching
+  badge and glyph.
+
+- **A quieter About page.** Settings → About opens on the app's identity — its mark beside
+  the name, the one-line description and a single "Version · GPUI" line — over one board:
+  Updates, the pi agent's connection, and Source with **Star** beside **GitHub**. The star
+  card and the separate Orbit Pi and GPUI rows are gone; their facts moved into the header.
+- **Quieter chrome.** Top-bar controls (quota, details, open-in, review,
+  terminal, explorer) no longer sit in framed chips. They rest as plain icons
+  and text and pick up their glass only on hover or while their panel is
+  open. The provider-quota meter shows the provider's mark only (its name is
+  in the tooltip and the popover). The model and
+  thinking-level chips now read as one setting ("Opus 5.5 Medium ▾"): the
+  level loses its icon and sits in muted ink after the model name, and each
+  half still opens its own picker. The composer placeholder now mentions `@`
+  files and `/` commands. Both meters stay neutral until they need attention:
+  the context meter turns amber at 70% and red at 90%, and the quota chip
+  turns amber at 75% and red at 90%.
+
+- **A calmer transcript.** The "Worked for 20s" row at the head of a settled
+  turn is now a quiet left-aligned disclosure instead of a centred divider
+  with rules on both sides. Under each answer, the footer shows only tokens
+  in and out (`↑141.4K ↓24.7K`); cache share, cost and output rate are in
+  its hover card, which already listed them. The end-of-task changed-files
+  summary is a borderless tonal panel with a one-line header ("Changed 3
+  files +247 −104" and Review) instead of a framed card with an icon tile and
+  rules between its sections. It still shows three files, then "Show N more".
+
+- **Quieter session rows.** The branch icon on a session row (and in its
+  hover card) is monochrome, and ahead/behind counts show on the open
+  session's row only; every row's hover card still lists them. The sidebar's
+  section label shows how many sessions it lists.
+
+- **Remote hosts are marked Experimental.** Settings → Remote hosts, its
+  navigation entry and each server in the new-task folder picker carry an
+  *Experimental* tag, and the page says what that means: remote sessions may
+  misbehave or change between releases.
+
+- **The new-task dither field actually moves.** The dots in the background
+  behind a fresh session used to drift one noise cell every 29 seconds and be
+  re-rastered five times a second, so most frames came out identical and the
+  field read as a still image. It now drifts a cell every 2.5 seconds at 10 Hz
+  — the idle heartbeat's own ceiling — on a finer 7 px ruling with a slightly
+  wider density band, so the grain visibly flows without the grain catching up
+  with the watermark or the page leaving the theme's canvas. Reduce Motion still
+  holds the frame it was showing.
+
+- **Your messages and terminal output on glass.** With a wallpaper and Glass
+  on, the bubble around your own messages is now frosted glass like the tool
+  cards beside it, and a tool card's command and output pane no longer covers
+  the card's frost with a solid block. Thinking cards now use the same frosted
+  card as tool cards, instead of a lighter wash that made the two look like
+  different materials. Without glass, everything looks as it did before.
+
+- **Subtle hover on glass.** Outlined chips (such as the transcript's
+  "1 thought" chip) and Secondary and Outline buttons no longer turn
+  see-through under the pointer over a wallpaper or a frosted menu; their face
+  lifts one subtle step and stays solid.
+
+- **A cleaner Theme section.** Light / Dark / System is now a small segmented
+  control, and the dark theme, light theme and accent are compact dropdowns.
+  Each theme option shows a small swatch of that theme in your accent, and each
+  accent option a dot of its colour. The large picture cards and thumbnail
+  galleries are gone.
+
+- **Selected and hovered rows on glass.** Over a wallpaper, and inside frosted
+  menus, pickers, popovers and dialogs in dark palettes, the open row, the
+  chosen option, an open chip or icon button and the active tab now use a
+  translucent wash instead of an opaque block, so the glass shows through the
+  state. Info, success and warning banners and Usage's loading bars are
+  translucent on glass pages too. Opaque surfaces look exactly as before.
+
+- **One component layer for the whole app.** Every button, chip, banner, field,
+  menu, popover, modal, row, table, tree, tab strip, diff line, status bar and
+  rail now comes from one shared component, so they look and behave the same on
+  every screen. Visible effects: segmented controls share one cross-fading
+  style with medium labels; icon buttons press with the same wash; the Git
+  failure notice, the worktree setup banner and the Explorer's notice strip use
+  the shared banner; the Review tree's keyboard cursor matches the Explorer's;
+  transcript edit diffs use Review's red/green strengths; dialog headers share
+  one layout. Settings → Appearance theme previews no longer show square corners
+  inside their rounded cards.
+- **Context menus work from the keyboard.** The Explorer, transcript text and
+  sidebar session/project menus take the arrow keys, Home/End, Enter and
+  Escape; Shift-F10 or the Menu key opens a sidebar row's menu (and the
+  Explorer's). Form dialogs' Cancel and Save buttons are Tab stops — Enter or
+  Space presses them.
+- **The wallpaper's page tint is yours, not the contrast pass's.** In full-window
+  mode the sidebar, the chat column and the settings nav used to take at least
+  65% of the palette's own background colour over the picture, and the contrast
+  pass could raise that further on a bright image — so a chosen wallpaper read as
+  a black-tinted backdrop however translucent you asked for. **Card opacity** now
+  paints those panes at exactly the value you set, all the way down to 0%, where
+  the image is shown as processed with no tint at all. Cards, the composer,
+  menus and dialogs keep their contrast pass, so their text stays readable.
+  Dimming the picture is now only **Image opacity** (plus **Glass panes** for the
+  panes themselves, which blur without tinting).
+
+- **One design system, and a redesigned Theme and Background.** The
+  Classic / Operational switch is gone: Operational and Operational Light are
+  now ordinary palettes beside the Orbit family, Flexoki and Onyx. Settings →
+  Appearance → **Theme** shows Light, Dark and System as picture cards, then a
+  **Dark themes** and a **Light themes** gallery of thumbnails, each a
+  miniature workbench painted from that palette with your accent; each gallery
+  remembers its own choice and the one on screen is marked **In use**. Accent
+  colour is a row of swatches instead of a dropdown. **Background** leads with
+  a larger preview that, with no image, is an empty state with **Choose
+  image…**; placement is a segmented control, and the sliders and pane toggles
+  move to their own **Image adjustments** board once an image exists. Language
+  has its own section. Every picker is one tab stop, with arrow keys moving
+  inside it. If you had chosen the Operational design system, Orbit opens on
+  the Operational palettes as before.
+
+- **Toasts restyled after shadcn's toast.** Cards are cleaner: an inline status
+  glyph instead of a tinted tile, a medium title over a muted description at
+  the same size, roomier padding and a quiet × centred on the right. Several
+  toasts now rest as a collapsed deck, the newest in front and up to two older
+  ones peeking above it, and fan out into a column under the pointer. While
+  the pointer is over the stack nothing expires; leaving resumes each card's
+  timer where it stopped. New cards rise into place as they fade in; with
+  Reduce Motion on they simply appear.
+
+- **Settings → Subagents reads as one workflow.** The agent header is a single
+  bar — name and status on the left, Duplicate, Save and the Enabled switch on
+  the right — and the form follows the order an agent is written in: identity,
+  prompt, tools, mode, model, file, then the read-only preview. Delegation
+  limits apply to every agent, so they moved off each agent's form to their own
+  page, opened from a pinned row above the agent list; the open agent's edits
+  survive the trip. The form stops widening at 760 px.
+
+- **Sidebar Projects panel polish.** Sessions under an expanded project now step in
+  under the project mark, with a hairline tree guide down the chevron column, so the
+  project → session hierarchy reads at a glance; the "Show N more" / "Show less" rows
+  sit on the same indent and guide. Project marks are one consistent tile (logos fill
+  it, glyphs sit centred on it, both behind the same hairline). Session counts are
+  plain muted figures instead of filled chips, the preview line is muted beneath a
+  tighter title, and the section label is a small eyebrow with a rule to the edge.
+- **The UI got its own layer.** `crates/orbit-pi/src/ui/` now sits between the design
+  tokens and the surfaces, which is where every element will move as it gains one named
+  owner (`docs/plans/ui-component-layer.md`). This first landing is a pure move:
+  `TipExt`, `ControlExt`, `StatefulControlExt`, `PressedRamp` and `AccentWash` live in
+  `ui/style/control.rs` (re-exported, so no call site changed), the tooltip view moved
+  from `usage/tooltip.rs` to `ui/tooltip.rs` because a shared element was living under a
+  page, and `scripts/check_ui_layers.py` now fails the build if `ui/` imports a surface
+  or re-derives the backdrop-blur marker outside `ui/style/surface.rs`. Rendering is
+  unchanged.
+- **Settings → Providers & models is a list, not a card grid.** The three-column grid
+  squeezed each provider card to ~200px, so facts, buttons and model lists clipped on
+  ordinary window sizes. Providers are now rows on the same grouped boards the other
+  settings pages use (Connected / Not connected, with counts). A row is one calm line —
+  brand mark, name and status over a line of facts, and on the right only the model
+  count, a **Sign in** / **Add API key** call to action while the provider is not
+  connected, and a chevron. Clicking the row opens its panel: every action (each sign-in
+  method, Models/Configure, Usage, Disconnect, Remove) on a full-width bar that wraps
+  inside the row, then the provider's models as a two-column, height-bounded list of
+  click-to-show chips. The panel opens on its own for the provider of the session's
+  model, while a search or the Favorites filter narrows the list, and while a sign-in
+  runs. Search and the page's buttons share one row, and the active-model selector sits
+  on the shared board.
+
+- **The Git page (GitHub) button moved from the top bar's "…" overflow menu to
+  the left sidebar's footer**, ahead of the Usage button, where it sits as a
+  workbench destination (⌘⇧G unchanged). The top bar keeps only live-state
+  controls: quota, session details, open-in, Review, Terminal, and "…" for the
+  Explorer.
+- **The Explorer has its own top-bar button, and the project panel is redesigned.**
+  The "…" overflow menu held only the Explorer toggle, so it is gone: a folder
+  button after the Terminal chip toggles the project panel (⌘⇧E), lifting while
+  it is open. The panel's header now names the workspace over its `~/` path
+  (full path on hover) with a spinner while the tree loads, and keeps New File,
+  New Folder and Close visible; Refresh, **Collapse All Folders** and the
+  hidden-files toggle moved into a "…" menu beside them. The filter is an inset,
+  rounded field whose border takes the focus ring, rows draw indent guides
+  through each ancestor's chevron so nesting reads at a glance, and the file
+  count sits in a quieter footer.
+- **The Terminal toggle has its own top-bar chip.** ⌘J's control left the "…"
+  overflow menu and now sits directly after the Review chip, lifting while the
+  panel is open — the bottom panel is one click away, like Review, instead of
+  two.
+- **Session details is a side panel with its own top-bar chip.** The `ⓘ` row
+  left the "…" overflow menu and now sits immediately after the usage meter.
+  It no longer drops a popover: it opens the session's details in the right
+  dock beside the chat, laid out as an inspector with a close button in its
+  header. **Session** shows the title as text with an edit (pencil) button and Generate
+  title; editing swaps in a compact rename field with **Update** and **Cancel**
+  (Enter commits, Escape cancels), sized from the same tokens as the rest of
+  the panel so it follows the UI font size;
+  **Environment** names the machine (this computer, or the remote host), the
+  folder and the branch with its ↑/↓ divergence; **Model** shows the provider
+  mark, model and thinking level; **Context** shows a fill bar, the percentage
+  and tokens used of the window (or "No usage yet" before pi measures any);
+  **Changes** shows the working tree's `+N −N` with **Review** and, when there
+  is something to commit, **Commit**; **Details** keeps the copyable session id
+  and file. The same chip closes it; an outside
+  click does not, and Escape only hands focus back from the rename field. The
+  panel shares the dock with Review and the Explorer, one at a time, and the
+  palette's Rename Session opens it. A new task has no session to describe, so the chip and the panel stay hidden on the new-task page until the first message; a panel left open comes back with it.
+- **The folder picker is a machine picker.** The two places that ask "where does
+  this task run?" — the new-task composer's folder chip and a session's status
+  bar **Work in** chip — now list two kinds of place: **this device** (the current
+  working folder) and each configured **remote host** from Settings → Remote hosts.
+  Linked worktrees, the eight recent session folders and the new / existing /
+  remote-branch verbs no longer crowd the list. Worktrees keep their own page
+  (which now also carries **Clone repository**, since cloning left the picker),
+  and the new-task picker still has **Choose folder…** for the native dialog.
+  The picker's **Add a remote host…** row is gone — host setup lives in
+  Settings → Remote hosts, reached from the **Work in** menu. The device row
+  now leads with the workspace's own logo (the same mark the header's folder
+  chip shows) and carries the active branch as its trailing note, and the
+  section header reads **This device**.
+- **Remote hosts are reachable from an open session.** The status bar's **Work in**
+  picker reads `~/.orbit-pi/remote-hosts.json` when it opens, so a running session
+  can move to a host without going back to the new-task page; the connection check,
+  password prompt and guarded launch are the same path the picker uses.
+- **Providers & models: one grid, with each provider's models on its own card.**
+  Connected and unconnected providers are the same three-column cards, so a connected
+  provider is no taller than a disconnected one, and every provider that pi reports
+  models for lists them **on its card** as click-to-select chips: a chip is selected when
+  the composer's picker offers that model, one click hides or shows it, each shows its
+  context window, and **Hide all / Show all** sits beside the count. Choosing never
+  deletes anything — the provider's catalog (pi's, or `models.json`) is untouched, so a
+  model the provider adds later still arrives. The card's **Models**/**Configure** button
+  still opens the ids, endpoint and key editor (ids stay editable there as the bulk-paste
+  path, and after **Fetch models** the fetched ids are added to them); it no longer
+  repeats the list, and a provider pi reports nothing for shows no list at all (#131).
+
+### Fixed
+
+- **No focus ring on the selected Settings section.** Clicking a section in
+  the Settings list left a focus outline around it on top of its selected
+  fill. The ring now shows only when the keyboard cursor rests on a
+  different row, where it marks the row Enter will open.
+
+- **Remote host menu opens under its button.** The "…" menu on a Settings →
+  Remote hosts card opened about 100 px to the left of its button and above
+  it, over the card. It now hangs right-aligned under the button, like every
+  other dropdown.
+
+- **Settings → Remote hosts no longer crashes with Reduce Motion on.** The
+  Add host button, each card's "…" button and the host editor's Cancel/Save
+  had their hover set twice, which GPUI rejects when Reduce Motion is on.
+  They now use the buttons' own fade.
+
+- **Navigate Settings without a mouse.** Tab reaches Back and the section
+  list. Arrow keys move focus without switching pages; Enter or Space opens
+  the focused section. Back and Escape return focus to the previous control.
+
+- **Extension confirmations default to No.** Enter answers No when the
+  dialog opens, even if the pointer is over Yes. Tab moves between the
+  buttons without answering.
+
+- **The folder selector no longer nudges its row.** Closing the new-task
+  folder picker (or tabbing onto any button) moved the folder name and the
+  branch chip 1–2 px, because the focus ring added a border the button did
+  not have at rest. Buttons now keep that 1 px edge transparent until they
+  are focused, so focus only changes its colour.
+
+- **Solid blocks over the wallpaper glass.** With a full-window wallpaper,
+  the sidebar's sticky project header, the Settings → Skills and Subagents
+  pages, the boxes inside provider, account and MCP cards, the About page's
+  star banner and the Usage page's loading placeholders now take the same
+  frosted or tinted material as the surfaces around them instead of painting
+  opaque panels. Without a wallpaper nothing changes.
+
+- **Dialogs and overlays now match.** Settings dialogs (provider usage and
+  key, account, MCP server) dim the window as much as every other dialog
+  instead of a darker hand-mixed shade; the Git page's confirmations dim it
+  the same way the command palette does. The sidebar's drag preview, the
+  composer's second send button and the empty-state cards in Settings
+  (no plugins, no matching providers or settings) now take the same glass
+  as the surfaces around them.
+
+- **One look for errors and notices.** Error messages in dialogs (provider
+  key and editor, accounts, SSH password, remote hosts, MCP server, server
+  clone, bug report) share one tint, a failed turn in the transcript shows
+  the standard error notice, and a merge or rebase in progress on the Git
+  page uses the standard warning notice, as does the branch menu's
+  uncommitted-changes warning. The MCP server switch and the
+  Settings sidebar toggle are now the shared switch, so Tab reaches them and
+  Space or Enter flips them. The open Settings section now looks selected
+  rather than hovered.
+
+- **Commit details showed the wrong values.** An opened commit on the Git
+  page listed its committer date as **Parents** and folded its branch and
+  tag names into the message, because one field was read out of order. The
+  open commit and its details now also read as one card instead of two
+  stacked boxes.
+
+- **Dialogs grow to fit what they hold.** The Add account dialog on Models &
+  providers cut its Cancel and Create account buttons off at the bottom, and the
+  API key, provider, usage, MCP, remote host, remote API key, "Add to a server",
+  SSH password, extension question and Git branch / stage dialogs could come out
+  shorter than their content, scrolling a body that would have fit. Each dialog
+  now takes its full height and scrolls only when the window is too short for it.
+
+- **Subagents detail sections no longer collapse.** The detail pane's scroll
+  body had no definite width, so each board shrank to its content and the
+  delegation-limit labels ran under their steppers.
+
+- **Sidebar previews of skill prompts:** a session started with `/skill:name` showed
+  the raw `<skill name="…" location="/Users/…">` wrapper as its preview (and as its
+  title until pi named it). It now reads `/skill:name` plus what you typed, the same
+  form the transcript shows. The "Show N more" / "Show less" rows now draw the
+  keyboard focus ring they were already asking for.
+- **Providers page:** every provider row's details line painted as a bare "…"; it
+  reads in full again. Sign-in buttons on unconnected providers are secondary
+  buttons instead of a column of filled ones.
+- Tests no longer write fixture session bindings into the real `~/.orbit-pi`
+  account store, and two test fixtures no longer collide when tests run in parallel.
+
+- **The Explorer no longer slides off the window as files open.** The Files,
+  Git, Usage and Worktrees pages could not shrink below their content's width,
+  so a long run of open file tabs pushed the project panel past the right edge
+  (its Close button out of reach). The page now yields and its tab strip
+  scrolls, keeping the panel at its width against the edge. The panel's minimum
+  width is now 220 px — enough for the redesigned header — and a narrower saved
+  width opens at that minimum. The header's path line now shows the path
+  instead of a lone "…".
+
+- **Double-clicking the header now zooms the window.** Orbit paints its own titlebar,
+  so the press never reached AppKit's titlebar view and the system's
+  Double-click-a-window's-title-bar action did nothing. The header strips (the sidebar
+  wordmark, the top bar's drag spacer, the Settings header) now ask the platform to run
+  that action on a double-click — zoom, minimise, fill, or nothing, exactly as
+  System Settings → Desktop & Dock says — while a single press still just drags.
+- **Delete session no longer disappears from the task menu.** It was hidden for the task
+  that was open or running, which read as a missing feature; the row is now always
+  listed and, while pi's process still owns the file, disabled with the reason on hover.
+  **Reveal in Finder** — a macOS-only label shown on every platform — is gone from that
+  menu (#131).
+- **Wide glyphs in the terminal take their real two-column pitch.** A CJK or emoji
+  character no longer draws at a one-cell pitch and overlaps its neighbour, so every
+  following column stays lined up with the cursor and selection. The grid supplies a
+  width per character (a combining mark takes none) instead of the font's advances (#140).
+
 ## [0.2.19] - 2026-11-15
 
 ### Added
@@ -1931,7 +3035,7 @@ not asked on every turn.
 - In-transcript find (⌘F) and a full-window image lightbox.
 - Native macOS app bundle, Developer-ID signed and notarizable.
 
-[Unreleased]: https://github.com/imrj05/orbit/compare/v0.2.19...HEAD
+[Unreleased]: https://github.com/imrj05/orbit/compare/v0.2.21...HEAD
 [0.0.1]: https://github.com/imrj05/orbit/releases/tag/v0.0.1
 [0.0.2]: https://github.com/imrj05/orbit/releases/tag/v0.0.2
 [0.0.3]: https://github.com/imrj05/orbit/releases/tag/v0.0.3
@@ -1971,3 +3075,5 @@ not asked on every turn.
 [0.2.17]: https://github.com/imrj05/orbit/releases/tag/v0.2.17
 [0.2.18]: https://github.com/imrj05/orbit/releases/tag/v0.2.18
 [0.2.19]: https://github.com/imrj05/orbit/releases/tag/v0.2.19
+[0.2.20]: https://github.com/imrj05/orbit/releases/tag/v0.2.20
+[0.2.21]: https://github.com/imrj05/orbit/releases/tag/v0.2.21

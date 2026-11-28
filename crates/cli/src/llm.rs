@@ -208,13 +208,8 @@ pub fn parse_model_response(resp: &Value) -> anyhow::Result<ModelResponse> {
 /// 直接问一句话，用于连通性测试。
 pub fn ping(client: &OpenAiClient, prompt: &str) -> anyhow::Result<(String, Usage)> {
     let msgs = vec![serde_json::json!({"role": "user", "content": prompt})];
-    let transport = Transport::new(
-        &client.base_url,
-        &client.api_key,
-        &client.model,
-        None,
-    )?
-    .with_extra_body(serde_json::json!({ "max_tokens": 64 }));
+    let transport = Transport::new(&client.base_url, &client.api_key, &client.model, None)?
+        .with_extra_body(serde_json::json!({ "max_tokens": 64 }));
     let end = transport.stream_chat(msgs, |_| {})?;
     let usage = end
         .usage

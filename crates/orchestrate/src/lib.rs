@@ -81,15 +81,31 @@ pub struct Node {
     pub name: String,
     pub kind: NodeKind,
     /// 失败策略
+    #[serde(default)]
     pub on_failure: Option<OnFailure>,
     /// 打回到哪个节点
+    #[serde(default)]
     pub reject_to: Option<NodeId>,
     /// 返工策略
+    #[serde(default)]
     pub retry: Option<RetryStrategy>,
     /// 打回时携带哪些上下文
+    #[serde(default)]
     pub carry_over: Vec<String>,
+    #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
+    #[serde(default = "default_max_reworks")]
     pub max_reworks: u32,
+}
+
+// 工作流文件是手写的（`<workspace>/.harness/sop.json`），所以可选字段必须有
+// 默认值；否则少写一个 `max_reworks` 就整个流程加载失败。
+fn default_max_attempts() -> u32 {
+    3
+}
+
+fn default_max_reworks() -> u32 {
+    2
 }
 
 impl Node {
@@ -170,7 +186,9 @@ pub struct Workflow {
     pub id: String,
     pub name: String,
     pub nodes: Vec<Node>,
+    #[serde(default)]
     pub edges: Vec<Edge>,
+    #[serde(default)]
     pub requirements: Vec<Requirement>,
 }
 
@@ -402,6 +420,23 @@ impl RunState {
         self.set(id, NodeStatus::Succeeded);
     }
 
+    /// 把一个 `HumanGate` 节点置为「等人」。
+    ///
+    /// 存在的理由：`fail_node` 只有在节点策略是 `OnFailure::Human` 时才会
+    /// 走到 WaitingHuman，而人工网关是**正常的流程节点**，不是失败。
+    /// 没有这个方法，桌面入口就只能伪造一次失败来等人，语义是错的。
+    pub fn wait_human(&mut self, id: &str) -> Result<(), PlanError> {
+        let node = self
+            .snapshot
+            .node(id)
+            .ok_or(PlanError::UnknownNode(id.into()))?;
+        if !matches!(node.kind, NodeKind::HumanGate { .. }) {
+            return Err(PlanError::NotHumanGate(id.into()));
+        }
+        self.set(id, NodeStatus::WaitingHuman);
+        Ok(())
+    }
+
     /// 标记节点失败，按策略处理。
     ///
     /// 返回下一步该做什么。
@@ -610,6 +645,7 @@ pub enum PlanError {
     NotPending(NodeId),
     NotWaitingHuman(NodeId),
     NoRejectTarget(NodeId),
+    NotHumanGate(NodeId),
 }
 
 impl std::fmt::Display for PlanError {
@@ -620,6 +656,7 @@ impl std::fmt::Display for PlanError {
             Self::NotPending(id) => write!(f, "节点 {id} 不在 pending 状态"),
             Self::NotWaitingHuman(id) => write!(f, "节点 {id} 不在等人状态"),
             Self::NoRejectTarget(id) => write!(f, "节点 {id} 的 Reject 策略缺少目标"),
+            Self::NotHumanGate(id) => write!(f, "节点 {id} 不是人工网关"),
         }
     }
 }
@@ -844,6 +881,19 @@ mod tests {
     }
 
     // ── 人工网关 ──
+
+    #[test]
+    fn wait_human_only_accepts_gate_nodes() {
+        let wf = simple_wf();
+        let mut st = RunState::start(&wf, "r1").unwrap();
+        st.wait_human("review").unwrap();
+        assert_eq!(st.status_of("review"), NodeStatus::WaitingHuman);
+        // 反向用例：普通节点不能被当成网关挂起，否则「等人」会掩盖真实失败。
+        assert_eq!(
+            st.wait_human("impl"),
+            Err(PlanError::NotHumanGate("impl".into()))
+        );
+    }
 
     #[test]
     fn human_approve_continues() {

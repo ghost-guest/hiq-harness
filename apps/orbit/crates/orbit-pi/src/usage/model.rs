@@ -622,7 +622,7 @@ pub struct ToolEntry {
 // ── the index ──────────────────────────────────────────────────────────────
 
 /// Everything the analytics layer reads, built once per scan.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct UsageIndex {
     pub sessions: Vec<SessionEntry>,
     pub workspaces: Vec<WorkspaceEntry>,

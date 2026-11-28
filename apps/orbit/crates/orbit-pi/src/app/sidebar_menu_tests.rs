@@ -6,6 +6,7 @@
 //! the app. That is exactly what happened when the layout section started reading
 //! `self.naming_layout`; this test draws the menu open so it cannot happen again.
 
+use super::sidebar::{session_menu_items, RowMenuItem};
 use super::*;
 use crate::theme::ThemeId;
 use gpui::size;
@@ -36,6 +37,21 @@ fn session_card_waits_and_cancels_on_leave_or_menu(cx: &mut gpui::TestAppContext
     app.update(cx, |app, cx| {
         app.hover_session_card(path.clone(), false, cx)
     });
+    cx.run_until_parked();
+    // Row leave must not close before the pointer can enter the popup.
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.session_card.is_some()));
+    app.update(cx, |app, cx| app.hover_session_card(path.clone(), true, cx));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert!(app.read_with(cx, |app, _| app.session_card.is_some()));
+    app.update(cx, |app, cx| {
+        app.hover_session_card(path.clone(), false, cx)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
     assert!(app.read_with(cx, |app, _| app.session_card.is_none()));
     app.update(cx, |app, cx| {
         app.sidebar_sort_menu = true;
@@ -195,5 +211,209 @@ fn the_sidebar_view_menu_renders_while_open(cx: &mut gpui::TestAppContext) {
     });
     let _ = cx.draw(point(px(0.), px(0.)), size(px(1240.), px(760.)), |_, _| {
         app.clone().into_any_element()
+    });
+}
+
+/// The row menu's keyboard route: Shift-F10 opens the cursor row's menu with
+/// the first entry that can act highlighted, the sidebar's arrows walk the
+/// menu instead of the rows, and Enter runs the same action a click does.
+/// The delete confirmation never runs on Enter.
+#[gpui::test]
+fn the_session_row_menu_opens_and_runs_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    let cx = cx.add_empty_window();
+    let path = PathBuf::from("/menu-keys/s1.jsonl");
+    app.update(cx, |app, _| {
+        app.workspaces = vec![PathBuf::from("/menu-keys/alpha")];
+        // The working workspace's group is expanded, so its session has a row.
+        app.current_workspace = Some(PathBuf::from("/menu-keys/alpha"));
+        app.sessions = vec![SessionInfo {
+            path: path.clone(),
+            id: "s1".into(),
+            cwd: PathBuf::from("/menu-keys/alpha"),
+            title: "s1".into(),
+            first_message: String::new(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        }];
+    });
+    let lit = |app: &OrbitApp| {
+        let menu = app.session_menu.as_ref()?;
+        let items = session_menu_items(menu);
+        menu.cursor.highlighted(items.len()).map(|ix| items[ix].0)
+    };
+    app.update_in(cx, |app, window, cx| {
+        let sessions = app.sidebar_sessions_filtered();
+        let rows = app.sidebar_rows(&sessions, &crate::pins::all().paths());
+        app.sidebar_cursor = rows
+            .iter()
+            .position(|row| matches!(row, SideRow::Session(_)));
+        assert!(app.sidebar_cursor.is_some(), "the session has a row");
+        app.on_sidebar_open_row_menu(&crate::SidebarOpenRowMenu, window, cx);
+        let menu = app.session_menu.as_ref().expect("Shift-F10 opens the menu");
+        let first_enabled = session_menu_items(menu)
+            .into_iter()
+            .find(|(_, enabled)| *enabled)
+            .map(|(item, _)| item);
+        assert_eq!(lit(app), first_enabled);
+
+        let cursor_before = app.sidebar_cursor;
+        app.on_sidebar_end(&crate::SidebarEnd, window, cx);
+        assert_eq!(lit(app), Some(RowMenuItem::Delete));
+        assert_eq!(
+            app.sidebar_cursor, cursor_before,
+            "arrows drive the menu, not the rows"
+        );
+        app.on_sidebar_home(&crate::SidebarHome, window, cx);
+        assert_eq!(lit(app), first_enabled);
+        for _ in 0..8 {
+            if lit(app) == Some(RowMenuItem::CopyPath) {
+                break;
+            }
+            app.on_sidebar_next(&crate::SidebarNext, window, cx);
+        }
+        assert_eq!(lit(app), Some(RowMenuItem::CopyPath));
+        app.on_sidebar_confirm(&crate::SidebarConfirm, window, cx);
+        assert!(
+            app.session_menu.is_none(),
+            "running an entry closes the menu"
+        );
+    });
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("/menu-keys/s1.jsonl"));
+
+    app.update_in(cx, |app, window, cx| {
+        app.on_sidebar_open_row_menu(&crate::SidebarOpenRowMenu, window, cx);
+        app.on_sidebar_end(&crate::SidebarEnd, window, cx);
+        app.on_sidebar_confirm(&crate::SidebarConfirm, window, cx);
+        let menu = app.session_menu.as_ref().expect("Delete asks first");
+        assert!(
+            menu.confirm_delete,
+            "Enter on Delete opens the confirmation"
+        );
+        app.on_sidebar_confirm(&crate::SidebarConfirm, window, cx);
+        assert!(
+            app.session_menu
+                .as_ref()
+                .is_some_and(|menu| menu.confirm_delete),
+            "Enter never confirms the delete"
+        );
+    });
+}
+
+#[test]
+fn row_menus_list_each_entry_once_and_disable_moves_at_the_edges() {
+    let menu = SessionMenu {
+        path: PathBuf::from("/m/s.jsonl"),
+        title: "s".into(),
+        deletable: false,
+        confirm_delete: false,
+        at: None,
+        reorderable: true,
+        can_move_up: false,
+        can_move_down: true,
+        cursor: Default::default(),
+    };
+    let items = session_menu_items(&menu);
+    assert_eq!(items[0], (RowMenuItem::SessionMoveUp, false));
+    assert_eq!(items.last(), Some(&(RowMenuItem::Delete, false)));
+    let flat = SessionMenu {
+        reorderable: false,
+        ..menu
+    };
+    assert!(!session_menu_items(&flat)
+        .iter()
+        .any(|(item, _)| *item == RowMenuItem::SessionMoveUp));
+    let mut ids: Vec<_> = items.iter().map(|(item, _)| item.id()).collect();
+    ids.dedup();
+    assert_eq!(ids.len(), items.len());
+}
+
+/// The task menu offers Branch from… beside Clone, above the destructive
+/// Delete (#166), and the project menu offers Rename… (#166).
+#[test]
+fn task_menu_offers_branch_and_project_menu_offers_rename() {
+    let menu = SessionMenu {
+        path: PathBuf::from("/m/s.jsonl"),
+        title: "s".into(),
+        deletable: true,
+        confirm_delete: false,
+        at: None,
+        reorderable: false,
+        can_move_up: false,
+        can_move_down: false,
+        cursor: Default::default(),
+    };
+    let items: Vec<_> = session_menu_items(&menu)
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect();
+    let clone = items.iter().position(|i| *i == RowMenuItem::Clone).unwrap();
+    assert_eq!(items[clone + 1], RowMenuItem::Branch);
+    assert_eq!(items.last(), Some(&RowMenuItem::Delete));
+    assert_eq!(RowMenuItem::Branch.id(), "menu-branch");
+    assert_eq!(RowMenuItem::RenameProject.id(), "wm-rename");
+}
+
+/// Delete waits only for a run in flight: the open session at rest can be
+/// deleted (confirming stops its process first), a busy one cannot (#166).
+#[gpui::test]
+fn only_a_run_in_flight_blocks_deleting_the_open_session(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    app.update(cx, |app, _| {
+        let path = PathBuf::from("/sessions/open.jsonl");
+        app.current_session_path = Some(path.clone());
+        assert!(!app.session_delete_blocked(&path), "idle and open");
+        app.busy = true;
+        assert!(app.session_delete_blocked(&path), "a run in flight");
+        assert!(
+            !app.session_delete_blocked(Path::new("/sessions/other.jsonl")),
+            "another session is not held by this run"
+        );
+    });
+}
+
+/// Branch from… on a session that is not open waits for pi to load it, like
+/// Rename, and only then asks for the message picker.
+#[gpui::test]
+fn branch_from_waits_for_the_target_session_state(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    app.update(cx, |app, cx| {
+        let path = PathBuf::from("/tmp/branch-target.jsonl");
+        app.current_session_path = Some(path.clone());
+        app.pending_session_branch = Some(path);
+        let mut refresh = false;
+        app.on_response(
+            "get_state",
+            true,
+            Some(&serde_json::json!({"sessionFile": "/tmp/other.jsonl"})),
+            None,
+            "test",
+            &mut refresh,
+            cx,
+        );
+        assert!(!app.session_branch_ready);
+        app.on_response(
+            "get_state",
+            true,
+            Some(&serde_json::json!({"sessionFile": "/tmp/branch-target.jsonl"})),
+            None,
+            "test",
+            &mut refresh,
+            cx,
+        );
+        assert!(app.session_branch_ready);
+        assert!(app.pending_session_branch.is_none());
+        // A failed switch drops a branch that can no longer open.
+        app.pending_session_branch = Some(PathBuf::from("/tmp/branch-target.jsonl"));
+        app.on_response(
+            "switch_session",
+            false,
+            None,
+            Some("nope"),
+            "test",
+            &mut refresh,
+            cx,
+        );
+        assert!(app.pending_session_branch.is_none());
     });
 }

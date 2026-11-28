@@ -143,7 +143,7 @@ fn adopt_fake_pi(app: &mut OrbitApp, fake: &FakePi) {
         .clone()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let client = PiClient::spawn_with_program(fake.bin.to_str().expect("utf-8 path"), &workspace, None)
+    let client = PiClient::spawn_with_bin(fake.bin.to_str().expect("utf-8 path"), &workspace, None)
         .expect("spawn fake pi");
     app.adopt_client(client);
 }
@@ -168,7 +168,7 @@ fn pump_until(
     cx: &mut gpui::VisualTestContext,
     mut done: impl FnMut(&OrbitApp) -> bool,
 ) {
-    let deadline = Instant::now() + crate::app::test_wait::budget(Duration::from_secs(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let reached = cx.update(|_, cx| {
             app.update(cx, |app, cx| {
@@ -487,7 +487,7 @@ fn delayed_fork_exit_respawns_child(cx: &mut gpui::TestAppContext) {
             assert_eq!(app.current_session_path.as_ref(), Some(&source));
         })
     });
-    let deadline = Instant::now() + crate::app::test_wait::budget(Duration::from_secs(10));
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         cx.run_until_parked();
         let reattached = cx.update(|_, cx| {
@@ -1121,7 +1121,7 @@ fn a_cancelled_fork_changes_nothing(cx: &mut gpui::TestAppContext) {
     });
     // The reply carries `cancelled`; wait for the fork line to be spoken, then
     // let the app drain it.
-    let deadline = Instant::now() + crate::app::test_wait::budget(Duration::from_secs(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
     while !fake.commands().contains("\"type\":\"fork\"") {
         assert!(Instant::now() < deadline, "the fork never went out");
         std::thread::sleep(Duration::from_millis(10));
@@ -1166,8 +1166,8 @@ fn without_a_pi_process_the_picker_does_not_open(cx: &mut gpui::TestAppContext) 
                 app.toasts
                     .items()
                     .iter()
-                    .any(|toast| toast.title.contains("pi")),
-                "the missing pi is reported as a toast"
+                    .any(|toast| toast.title.contains("HIQ")),
+                "the missing runtime is reported as a toast"
             );
         });
     });
@@ -1673,6 +1673,9 @@ fn a_pending_fork_defers_the_mcp_restart(cx: &mut gpui::TestAppContext) {
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
             adopt_fake_pi(app, &fake);
+            let home =
+                std::env::temp_dir().join(format!("orbit-mcp-rewind-{}", std::process::id()));
+            app.mcp = crate::mcp::McpManager::load_in(&home, app.current_workspace.as_deref());
             app.current_session_path = Some(PathBuf::from("/tmp/orbit-mcp-fork.jsonl"));
             app.session_id = Some("session".into());
             app.rewind_fork_id = Some("fork-id".into());
@@ -1719,6 +1722,40 @@ fn a_pending_fork_refuses_the_credential_restart(cx: &mut gpui::TestAppContext) 
                     .iter()
                     .any(|toast| toast.title.contains("conversation fork")),
                 "the refusal is explained"
+            );
+        });
+    });
+    assert!(!fake.commands().contains("\"type\":\"switch_session\""));
+}
+
+#[gpui::test]
+fn the_catalog_restart_rechecks_the_process_before_dropping_it(cx: &mut gpui::TestAppContext) {
+    let fake = FakePi::start();
+    let app = test_app(cx);
+    let cx = cx.add_empty_window();
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            adopt_fake_pi(app, &fake);
+            app.current_session_path = Some(PathBuf::from("/tmp/orbit-catalog.jsonl"));
+            app.session_id = Some("session".into());
+
+            // The refresh finished while a fork is in flight.
+            app.rewind_fork_id = Some("fork-id".into());
+            app.restart_pi_for_catalog(cx);
+            assert!(app.client.is_some(), "the process was not replaced");
+            assert_eq!(app.rewind_fork_id.as_deref(), Some("fork-id"));
+
+            // The refresh finished while a run started after the click.
+            app.rewind_fork_id = None;
+            app.busy = true;
+            app.restart_pi_for_catalog(cx);
+            assert!(app.client.is_some(), "a live run keeps its process");
+            assert!(
+                app.toasts
+                    .items()
+                    .iter()
+                    .any(|toast| toast.title.contains("Finish the current turn")),
+                "the busy refusal is explained"
             );
         });
     });

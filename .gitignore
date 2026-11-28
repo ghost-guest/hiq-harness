@@ -7,6 +7,12 @@ target/
 # Go
 plugins/**/*.exe
 plugins/**/harness-plugin
+plugins/**/bin/
+plugins/example
+
+# Python
+__pycache__/
+*.pyc
 
 # 运行时数据（所有产出都留在项目里，但不入版本库）
 .harness/
@@ -35,6 +41,10 @@ apps/ui/.claude/
 
 # GPUI 是 vendored 的（参考 orbit 的做法），只忽略其构建产物
 vendor/gpui/target/
+# 大体积第三方运行时不进 Git；vendor/bin/README.md 记录版本、来源和哈希。
+vendor/bin/dimcode
+vendor/bin/agent-desktop
+vendor/bin/agent-desktop-macos-helper
 dist/
 
 # orbit 的构建产物

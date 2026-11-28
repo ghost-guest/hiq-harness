@@ -1,0 +1,1468 @@
+//! Settings → Capabilities: the six HIQ extensions in one operable surface.
+//!
+//! The page is deliberately a controller, not a second source of truth:
+//! `orbit-dim-bridge capability` owns memory/persona files, external process
+//! lifecycle, the mobile gateway and the two computer-use probes. Plugins stay
+//! on their existing Dima-backed page.
+//!
+//! Visual vocabulary is reused from Settings: boards, rows, fields and
+//! buttons. No new CSS or ad-hoc components.
+
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use super::*;
+use crate::theme::tokens::{ButtonSize, DynamicSpacing, TextSize};
+use crate::ui::button::{Button, ButtonVariant};
+use crate::ui::field::{FormRow, TextField};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MemoryTab {
+    Global,
+    Role,
+    Project,
+}
+
+impl MemoryTab {
+    fn label(self) -> String {
+        match self {
+            Self::Global => tr!("capabilities.memory_global"),
+            Self::Role => tr!("capabilities.memory_role"),
+            Self::Project => tr!("capabilities.memory_project"),
+        }
+    }
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Role => "role",
+            Self::Project => "project",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MemoryKind {
+    User,
+    Feedback,
+    Project,
+    Reference,
+}
+
+impl MemoryKind {
+    const ALL: [Self; 4] = [Self::User, Self::Feedback, Self::Project, Self::Reference];
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Feedback => "feedback",
+            Self::Project => "project",
+            Self::Reference => "reference",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::User => "用户",
+            Self::Feedback => "做事方式",
+            Self::Project => "项目",
+            Self::Reference => "资料",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL.iter().position(|kind| *kind == self).unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct PersonaView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub model: Option<String>,
+    pub tools: Vec<String>,
+    pub enabled: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct MemoryEntryView {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct AgentView {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ExternalTaskView {
+    pub id: String,
+    pub agent: String,
+    pub state: String,
+    pub exit_code: Option<i64>,
+    pub prompt: String,
+    pub output_tail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ToolView {
+    pub available: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct MobileView {
+    pub running: bool,
+    pub pid: u32,
+    pub pairing_url: Option<String>,
+    pub public_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct CapabilitySnapshot {
+    pub personas: Vec<PersonaView>,
+    pub default_persona: Option<String>,
+    pub memory_global: Vec<MemoryEntryView>,
+    pub memory_role: Vec<MemoryEntryView>,
+    pub memory_project: Vec<MemoryEntryView>,
+    pub agents: Vec<AgentView>,
+    pub tasks: Vec<ExternalTaskView>,
+    pub computer: ToolView,
+    pub browser: ToolView,
+    pub mobile: MobileView,
+}
+
+impl CapabilitySnapshot {
+    fn parse(value: &Value) -> Self {
+        Self {
+            personas: array(value, "personas").iter().map(parse_persona).collect(),
+            default_persona: value
+                .get("defaultPersona")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            memory_global: nested_array(value, "/memory/global")
+                .iter()
+                .map(parse_memory)
+                .collect(),
+            memory_role: nested_array(value, "/memory/role")
+                .iter()
+                .map(parse_memory)
+                .collect(),
+            memory_project: nested_array(value, "/memory/project")
+                .iter()
+                .map(parse_memory)
+                .collect(),
+            agents: array(value, "externalAgents")
+                .iter()
+                .map(parse_agent)
+                .collect(),
+            tasks: array(value, "externalTasks")
+                .iter()
+                .map(parse_task)
+                .collect(),
+            computer: parse_tool(value.get("computer")),
+            browser: parse_tool(value.get("browser")),
+            mobile: parse_mobile(value.get("mobile")),
+        }
+    }
+
+    fn memory(&self, tab: MemoryTab) -> &[MemoryEntryView] {
+        match tab {
+            MemoryTab::Global => &self.memory_global,
+            MemoryTab::Role => &self.memory_role,
+            MemoryTab::Project => &self.memory_project,
+        }
+    }
+}
+
+fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn nested_array<'a>(value: &'a Value, pointer: &str) -> &'a [Value] {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn text(value: Option<&Value>, key: &str) -> String {
+    value
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn parse_persona(value: &Value) -> PersonaView {
+    PersonaView {
+        id: text(Some(value), "id"),
+        name: text(Some(value), "name"),
+        description: text(Some(value), "description"),
+        model: value
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        tools: value
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        enabled: value
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        source: text(Some(value), "source"),
+    }
+}
+
+fn parse_memory(value: &Value) -> MemoryEntryView {
+    MemoryEntryView {
+        id: text(Some(value), "id"),
+        kind: text(Some(value), "type"),
+        title: text(Some(value), "title"),
+        body: text(Some(value), "body"),
+    }
+}
+
+fn parse_agent(value: &Value) -> AgentView {
+    AgentView {
+        id: text(Some(value), "id"),
+        label: text(Some(value), "label"),
+        available: value
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        path: value
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+fn parse_task(value: &Value) -> ExternalTaskView {
+    let task = value.get("task").unwrap_or(value);
+    ExternalTaskView {
+        id: text(Some(task), "id"),
+        agent: task
+            .get("agent")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        state: text(Some(value), "state"),
+        exit_code: value.get("exitCode").and_then(Value::as_i64),
+        prompt: text(Some(task), "promptPreview"),
+        output_tail: text(Some(value), "outputTail"),
+    }
+}
+
+fn parse_tool(value: Option<&Value>) -> ToolView {
+    let Some(value) = value else {
+        return ToolView::default();
+    };
+    ToolView {
+        available: value
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        detail: value
+            .get("output")
+            .or_else(|| value.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+fn parse_mobile(value: Option<&Value>) -> MobileView {
+    let Some(value) = value else {
+        return MobileView::default();
+    };
+    MobileView {
+        running: value
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        pid: value.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
+        pairing_url: value
+            .get("pairing")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        public_url: value
+            .get("publicUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum CapabilityAction {
+    Refresh,
+    OpenPlugins,
+    PersonaToggle { id: String, enabled: bool },
+    PersonaDefault { id: String },
+    PersonaDelete { id: String },
+    PersonaCreate,
+    MemoryTab(MemoryTab),
+    MemoryKindCycle,
+    MemoryAdd,
+    MemoryDelete { id: String },
+    MobileStart,
+    MobileStop,
+    CopyPairing,
+    OpenPairing,
+    OpenPermissions,
+    ExternalAgentSelect(String),
+    ExternalStart,
+    ExternalCancel { id: String },
+}
+
+/// Fields and cached state are one value on `OrbitApp`, keeping the settings
+/// surface's state model in one place.
+pub(super) struct CapabilitiesUi {
+    pub snapshot: Option<CapabilitySnapshot>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub action: Option<String>,
+    pub memory_tab: MemoryTab,
+    pub memory_kind: MemoryKind,
+    pub external_agent: String,
+    pub persona_name: Entity<ComposerInput>,
+    pub persona_model: Entity<ComposerInput>,
+    pub persona_tools: Entity<ComposerInput>,
+    pub persona_prompt: Entity<ComposerInput>,
+    pub memory_title: Entity<ComposerInput>,
+    pub memory_body: Entity<ComposerInput>,
+    pub external_prompt: Entity<ComposerInput>,
+    _subs: Vec<Subscription>,
+}
+
+impl CapabilitiesUi {
+    pub(super) fn new(cx: &mut Context<OrbitApp>) -> Self {
+        let field = |cx: &mut Context<OrbitApp>,
+                     id: &'static str,
+                     lines: usize,
+                     placeholder: &'static str| {
+            cx.new(|cx| {
+                ComposerInput::new(cx)
+                    .with_element_id(id)
+                    .with_key_context("Composer Picker")
+                    .with_max_lines(lines)
+                    .with_wrap(lines > 1)
+                    .with_placeholder(placeholder)
+            })
+        };
+        let persona_name = field(cx, "capability-persona-name", 1, "例如：代码审查");
+        let persona_model = field(cx, "capability-persona-model", 1, "留空沿用当前模型");
+        let persona_tools = field(
+            cx,
+            "capability-persona-tools",
+            1,
+            "逗号分隔；留空=继承全部工具",
+        );
+        let persona_prompt = field(cx, "capability-persona-prompt", 8, "角色指令正文");
+        let memory_title = field(cx, "capability-memory-title", 1, "一句话标题");
+        let memory_body = field(cx, "capability-memory-body", 6, "记忆正文（最多 1500 字）");
+        let external_prompt = field(cx, "capability-external-prompt", 5, "交给外部 Agent 的任务");
+        let mut subs = Vec::new();
+        for input in [
+            &persona_name,
+            &persona_model,
+            &persona_tools,
+            &persona_prompt,
+            &memory_title,
+            &memory_body,
+            &external_prompt,
+        ] {
+            subs.push(cx.observe(input, |_, _, cx| cx.notify()));
+        }
+        Self {
+            snapshot: None,
+            loading: false,
+            error: None,
+            action: None,
+            memory_tab: MemoryTab::Global,
+            memory_kind: MemoryKind::User,
+            external_agent: "codex".into(),
+            persona_name,
+            persona_model,
+            persona_tools,
+            persona_prompt,
+            memory_title,
+            memory_body,
+            external_prompt,
+            _subs: subs,
+        }
+    }
+}
+
+fn bridge_call(method: &str, params: Value) -> Result<Value, String> {
+    let binary = orbit_rpc::pi_binary();
+    let mut command = Command::new(&binary);
+    command
+        .args(["capability", "call", method, &params.to_string()])
+        .env(
+            "PATH",
+            orbit_rpc::augmented_path(Path::new(&binary).parent()),
+        )
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    orbit_rpc::hide_console(&mut command);
+    let output = command
+        .output()
+        .map_err(|error| format!("启动 Dima bridge {binary}: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(stderr.lines().next().unwrap_or("Dima bridge failed").into());
+    }
+    let envelope: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Dima bridge 返回了无效 JSON: {error}"))?;
+    if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(envelope
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("能力调用失败")
+            .to_string())
+    }
+}
+
+fn snapshot_call(cwd: &Path) -> Result<Value, String> {
+    let binary = orbit_rpc::pi_binary();
+    let mut command = Command::new(&binary);
+    command
+        .args(["capability", "snapshot", &json!({"cwd": cwd}).to_string()])
+        .env(
+            "PATH",
+            orbit_rpc::augmented_path(Path::new(&binary).parent()),
+        )
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    orbit_rpc::hide_console(&mut command);
+    let output = command
+        .output()
+        .map_err(|error| format!("启动 Dima bridge {binary}: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .next()
+            .unwrap_or("能力快照失败")
+            .into());
+    }
+    let envelope: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Dima bridge 返回了无效 JSON: {error}"))?;
+    if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(envelope.get("result").cloned().unwrap_or(Value::Null))
+    } else {
+        Err(envelope
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("能力快照失败")
+            .to_string())
+    }
+}
+
+impl OrbitApp {
+    pub(super) fn refresh_capabilities(&mut self, cx: &mut Context<Self>) {
+        if self.capabilities.loading {
+            return;
+        }
+        self.capabilities.loading = true;
+        self.capabilities.error = None;
+        let cwd = self.workspace_dir();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { snapshot_call(&cwd) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.capabilities.loading = false;
+                match result {
+                    Ok(value) => {
+                        app.capabilities.snapshot = Some(CapabilitySnapshot::parse(&value));
+                        app.capabilities.error = None;
+                    }
+                    Err(error) => app.capabilities.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn capability_run(
+        &mut self,
+        label: impl Into<SharedString>,
+        method: &'static str,
+        params: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let label: SharedString = label.into();
+        let label = label.to_string();
+        self.capabilities.action = Some(label.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge_call(method, params) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.capabilities.action = None;
+                match result {
+                    Ok(_) => app.toast_success(label),
+                    Err(error) => app.toast_error(error),
+                }
+                app.refresh_capabilities(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn apply_capability_action(
+        &mut self,
+        action: CapabilityAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            CapabilityAction::Refresh => self.refresh_capabilities(cx),
+            CapabilityAction::OpenPlugins => {
+                self.set_settings_section(SettingsSection::Plugins, cx);
+            }
+            CapabilityAction::PersonaToggle { id, enabled } => self.capability_run(
+                if enabled {
+                    tr!("capabilities.role_enabled")
+                } else {
+                    tr!("capabilities.role_disabled")
+                },
+                "persona.enable",
+                json!({"id": id, "enabled": enabled}),
+                cx,
+            ),
+            CapabilityAction::PersonaDefault { id } => self.capability_run(
+                tr!("capabilities.default_set"),
+                "persona.default",
+                json!({"id": id, "cwd": self.workspace_dir()}),
+                cx,
+            ),
+            CapabilityAction::PersonaDelete { id } => self.capability_run(
+                tr!("capabilities.role_deleted"),
+                "persona.delete",
+                json!({"id": id, "cwd": self.workspace_dir()}),
+                cx,
+            ),
+            CapabilityAction::PersonaCreate => {
+                let name = self
+                    .capabilities
+                    .persona_name
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                let prompt = self
+                    .capabilities
+                    .persona_prompt
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                if name.is_empty() || prompt.is_empty() {
+                    self.toast_warning(tr!("capabilities.role_required"));
+                    cx.notify();
+                    return;
+                }
+                let model = self
+                    .capabilities
+                    .persona_model
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                let tools_raw = self.capabilities.persona_tools.read(cx).text().to_string();
+                let tools = tools_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|tool| !tool.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let params = json!({
+                    "cwd": self.workspace_dir(),
+                    "enabled": true,
+                    "default": self.capabilities.snapshot.as_ref().is_none_or(|snapshot| snapshot.personas.is_empty()),
+                    "persona": {
+                        "name": name,
+                        "description": "",
+                        "prompt": prompt,
+                        "model": (!model.is_empty()).then_some(model),
+                        "tools": (!tools.is_empty()).then_some(tools),
+                        "source": "global",
+                    }
+                });
+                self.capabilities
+                    .persona_name
+                    .update(cx, |input, cx| input.clear(cx));
+                self.capabilities
+                    .persona_model
+                    .update(cx, |input, cx| input.clear(cx));
+                self.capabilities
+                    .persona_tools
+                    .update(cx, |input, cx| input.clear(cx));
+                self.capabilities
+                    .persona_prompt
+                    .update(cx, |input, cx| input.clear(cx));
+                self.capability_run(tr!("capabilities.role_created"), "persona.save", params, cx);
+            }
+            CapabilityAction::MemoryTab(tab) => {
+                self.capabilities.memory_tab = tab;
+                cx.notify();
+            }
+            CapabilityAction::MemoryKindCycle => {
+                self.capabilities.memory_kind = self.capabilities.memory_kind.next();
+                cx.notify();
+            }
+            CapabilityAction::MemoryAdd => {
+                let title = self
+                    .capabilities
+                    .memory_title
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                let body = self
+                    .capabilities
+                    .memory_body
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                if title.is_empty() || body.is_empty() {
+                    self.toast_warning(tr!("capabilities.memory_required"));
+                    cx.notify();
+                    return;
+                }
+                let mut params = json!({
+                    "scope": self.capabilities.memory_tab.wire(),
+                    "type": self.capabilities.memory_kind.wire(),
+                    "title": title,
+                    "body": body,
+                    "cwd": self.workspace_dir(),
+                });
+                if self.capabilities.memory_tab == MemoryTab::Role {
+                    let Some(persona) = self
+                        .capabilities
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.default_persona.clone())
+                    else {
+                        self.toast_warning(tr!("capabilities.scope_unavailable"));
+                        cx.notify();
+                        return;
+                    };
+                    params["personaId"] = Value::String(persona);
+                }
+                self.capabilities
+                    .memory_title
+                    .update(cx, |input, cx| input.clear(cx));
+                self.capabilities
+                    .memory_body
+                    .update(cx, |input, cx| input.clear(cx));
+                self.capability_run(tr!("capabilities.memory_added"), "memory.write", params, cx);
+            }
+            CapabilityAction::MemoryDelete { id } => {
+                let mut params = json!({
+                    "scope": self.capabilities.memory_tab.wire(),
+                    "id": id,
+                    "cwd": self.workspace_dir(),
+                });
+                if self.capabilities.memory_tab == MemoryTab::Role {
+                    let Some(persona) = self
+                        .capabilities
+                        .snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.default_persona.clone())
+                    else {
+                        self.toast_warning(tr!("capabilities.scope_unavailable"));
+                        cx.notify();
+                        return;
+                    };
+                    params["personaId"] = Value::String(persona);
+                }
+                self.capability_run(
+                    tr!("capabilities.memory_deleted"),
+                    "memory.delete",
+                    params,
+                    cx,
+                );
+            }
+            CapabilityAction::MobileStart => self.capability_run(
+                tr!("capabilities.mobile_started"),
+                "mobile.start",
+                json!({"cwd": self.workspace_dir()}),
+                cx,
+            ),
+            CapabilityAction::MobileStop => self.capability_run(
+                tr!("capabilities.mobile_stop_success"),
+                "mobile.stop",
+                json!({}),
+                cx,
+            ),
+            CapabilityAction::CopyPairing => {
+                if let Some(url) = self
+                    .capabilities
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.mobile.pairing_url.clone())
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url));
+                    self.toast_success(tr!("capabilities.copied"));
+                }
+            }
+            CapabilityAction::OpenPairing => {
+                if let Some(url) = self
+                    .capabilities
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.mobile.pairing_url.clone())
+                {
+                    cx.open_url(&url);
+                }
+            }
+            CapabilityAction::OpenPermissions => {
+                self.capability_run(
+                    tr!("capabilities.permissions_opened"),
+                    "computer.open_permissions",
+                    json!({}),
+                    cx,
+                );
+            }
+            CapabilityAction::ExternalAgentSelect(id) => {
+                self.capabilities.external_agent = id;
+                cx.notify();
+            }
+            CapabilityAction::ExternalStart => {
+                let prompt = self
+                    .capabilities
+                    .external_prompt
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                if prompt.is_empty() {
+                    self.toast_warning(tr!("capabilities.agent_prompt_required"));
+                    cx.notify();
+                    return;
+                }
+                let params = json!({
+                    "agent": self.capabilities.external_agent,
+                    "cwd": self.workspace_dir(),
+                    "prompt": prompt,
+                    "accessMode": crate::access::AccessMode::load().as_wire(),
+                });
+                self.capabilities
+                    .external_prompt
+                    .update(cx, |input, cx| input.clear(cx));
+                self.capability_run(
+                    tr!("capabilities.agent_started"),
+                    "external.start",
+                    params,
+                    cx,
+                );
+            }
+            CapabilityAction::ExternalCancel { id } => self.capability_run(
+                tr!("capabilities.agent_cancelled"),
+                "external.cancel",
+                json!({"id": id}),
+                cx,
+            ),
+        }
+    }
+
+    pub(super) fn capabilities_rows(
+        &self,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        let Some(snapshot) = &self.capabilities.snapshot else {
+            rows.push(self.empty_resource_card(
+                theme,
+                "icons/spark.svg",
+                &tr!("capabilities.loading"),
+                &tr!("capabilities.loading_hint"),
+            ));
+            return rows;
+        };
+        if let Some(error) = &self.capabilities.error {
+            rows.push(self.provider_error_card(theme, &tr!("capabilities.refresh_failed"), error));
+        }
+        rows.push(self.capability_overview(snapshot, theme, this.clone(), cx));
+        rows.push(self.persona_section(snapshot, theme, this.clone()));
+        rows.push(self.memory_section(snapshot, theme, this.clone()));
+        rows.push(self.mobile_section(snapshot, theme, this.clone()));
+        rows.push(self.computer_section(snapshot, theme, this.clone()));
+        rows.push(self.external_section(snapshot, theme, this));
+        rows
+    }
+
+    fn capability_action_button(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        primary: bool,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+        action: CapabilityAction,
+    ) -> AnyElement {
+        let variant = if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        };
+        Button::new(id, variant)
+            .size(ButtonSize::Medium)
+            .label(label)
+            .on_mouse_up(&theme, move |_, _, cx| {
+                this.update(cx, |app, cx| {
+                    app.apply_capability_action(action.clone(), cx)
+                });
+            })
+            .into_any_element()
+    }
+
+    fn capability_overview(
+        &self,
+        snapshot: &CapabilitySnapshot,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+        _cx: &Context<Self>,
+    ) -> AnyElement {
+        let status = |ready: bool| {
+            self.provider_badge(
+                if ready { "ready" } else { "not installed" },
+                if ready {
+                    theme.text_secondary
+                } else {
+                    theme.warning
+                },
+                theme.overlay_strong,
+                theme,
+            )
+        };
+        let plugins = self.plugins.len();
+        let rows = vec![
+            self.setting_row(
+                theme,
+                &tr!("capabilities.plugins"),
+                Some(&tr!("capabilities.plugins_desc")),
+                Some(&tr!("capabilities.plugin_count", count = plugins)),
+                Some(self.capability_action_button(
+                    "cap-open-plugins",
+                    tr!("capabilities.open_plugins"),
+                    false,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::OpenPlugins,
+                )),
+            ),
+            self.setting_row(
+                theme,
+                &tr!("capabilities.roles"),
+                Some(&tr!("capabilities.roles_desc")),
+                Some(&tr!(
+                    "capabilities.role_count",
+                    count = snapshot.personas.len()
+                )),
+                Some(status(!snapshot.personas.is_empty())),
+            ),
+            self.setting_row(
+                theme,
+                &tr!("capabilities.memory"),
+                Some(&tr!("capabilities.memory_desc")),
+                Some(&tr!(
+                    "capabilities.memory_count",
+                    count = snapshot.memory_global.len()
+                        + snapshot.memory_role.len()
+                        + snapshot.memory_project.len()
+                )),
+                Some(status(
+                    !(snapshot.memory_global.is_empty()
+                        && snapshot.memory_role.is_empty()
+                        && snapshot.memory_project.is_empty()),
+                )),
+            ),
+            self.setting_row(
+                theme,
+                &tr!("capabilities.mobile"),
+                Some(&tr!("capabilities.mobile_desc")),
+                Some(&if snapshot.mobile.running {
+                    tr!("capabilities.mobile_running", pid = snapshot.mobile.pid)
+                } else {
+                    tr!("capabilities.mobile_stopped")
+                }),
+                Some(status(snapshot.mobile.running)),
+            ),
+            self.setting_row(
+                theme,
+                &tr!("capabilities.computer"),
+                Some(&tr!("capabilities.computer_desc")),
+                Some(&if snapshot.computer.available {
+                    tr!("capabilities.computer_ready")
+                } else {
+                    tr!("capabilities.computer_missing")
+                }),
+                Some(status(snapshot.computer.available)),
+            ),
+            self.setting_row(
+                theme,
+                &tr!("capabilities.external"),
+                Some(&tr!("capabilities.external_desc")),
+                Some(&tr!(
+                    "capabilities.external_count",
+                    count = snapshot
+                        .agents
+                        .iter()
+                        .filter(|agent| agent.available)
+                        .count()
+                )),
+                Some(status(snapshot.agents.iter().any(|agent| agent.available))),
+            ),
+        ];
+        self.settings_section(theme, &tr!("capabilities.overview"), rows)
+    }
+
+    fn persona_section(
+        &self,
+        snapshot: &CapabilitySnapshot,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+    ) -> AnyElement {
+        let mut rows = Vec::new();
+        if snapshot.personas.is_empty() {
+            rows.push(self.empty_resource_card(
+                theme,
+                "icons/spark.svg",
+                &tr!("capabilities.no_roles"),
+                &tr!("capabilities.no_roles_hint"),
+            ));
+        }
+        for persona in &snapshot.personas {
+            let is_default = snapshot.default_persona.as_deref() == Some(persona.id.as_str());
+            let detail = format!(
+                "{}{}",
+                if persona.tools.is_empty() {
+                    tr!("capabilities.all_tools")
+                } else {
+                    persona.tools.join(", ")
+                },
+                persona
+                    .model
+                    .as_ref()
+                    .map(|model| format!(" · {model}"))
+                    .unwrap_or_default()
+            );
+            let mut actions = div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme));
+            actions = actions.child(self.capability_action_button(
+                format!("cap-persona-toggle-{}", persona.id),
+                if persona.enabled {
+                    tr!("capabilities.disable")
+                } else {
+                    tr!("capabilities.enable")
+                },
+                false,
+                theme,
+                this.clone(),
+                CapabilityAction::PersonaToggle {
+                    id: persona.id.clone(),
+                    enabled: !persona.enabled,
+                },
+            ));
+            if !is_default {
+                actions = actions.child(self.capability_action_button(
+                    format!("cap-persona-default-{}", persona.id),
+                    tr!("capabilities.make_default"),
+                    false,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::PersonaDefault {
+                        id: persona.id.clone(),
+                    },
+                ));
+            }
+            actions = actions.child(self.capability_action_button(
+                format!("cap-persona-delete-{}", persona.id),
+                tr!("capabilities.delete"),
+                false,
+                theme,
+                this.clone(),
+                CapabilityAction::PersonaDelete {
+                    id: persona.id.clone(),
+                },
+            ));
+            rows.push(self.setting_row(
+                theme,
+                &persona.name,
+                Some(if persona.description.is_empty() {
+                    persona.id.as_str()
+                } else {
+                    persona.description.as_str()
+                }),
+                Some(&detail),
+                Some(actions.into_any_element()),
+            ));
+        }
+        let form = div()
+            .w_full()
+            .px(DynamicSpacing::Base16.px(&theme))
+            .py(DynamicSpacing::Base12.px(&theme))
+            .flex()
+            .flex_col()
+            .gap(DynamicSpacing::Base12.px(&theme))
+            .child(
+                FormRow::new(
+                    tr!("capabilities.role_name"),
+                    TextField::new(self.capabilities.persona_name.clone(), theme.background)
+                        .render(&theme),
+                )
+                .render(&theme),
+            )
+            .child(
+                FormRow::new(
+                    tr!("capabilities.role_model"),
+                    TextField::new(self.capabilities.persona_model.clone(), theme.background)
+                        .render(&theme),
+                )
+                .render(&theme),
+            )
+            .child(
+                FormRow::new(
+                    tr!("capabilities.role_tools"),
+                    TextField::new(self.capabilities.persona_tools.clone(), theme.background)
+                        .render(&theme),
+                )
+                .render(&theme),
+            )
+            .child(
+                FormRow::new(
+                    tr!("capabilities.role_prompt"),
+                    TextField::new(self.capabilities.persona_prompt.clone(), theme.background)
+                        .multiline(gpui::px(110.))
+                        .render(&theme),
+                )
+                .render(&theme),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(self.capability_action_button(
+                        "cap-persona-create",
+                        tr!("capabilities.create_role"),
+                        true,
+                        theme,
+                        this,
+                        CapabilityAction::PersonaCreate,
+                    )),
+            )
+            .into_any_element();
+        rows.push(form);
+        self.settings_section(theme, &tr!("capabilities.roles"), rows)
+    }
+
+    fn memory_section(
+        &self,
+        snapshot: &CapabilitySnapshot,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+    ) -> AnyElement {
+        let mut tabs = div()
+            .flex()
+            .items_center()
+            .gap(DynamicSpacing::Base06.px(&theme));
+        for tab in [MemoryTab::Global, MemoryTab::Role, MemoryTab::Project] {
+            tabs = tabs.child(self.capability_action_button(
+                format!("cap-memory-tab-{}", tab.wire()),
+                tab.label(),
+                self.capabilities.memory_tab == tab,
+                theme,
+                this.clone(),
+                CapabilityAction::MemoryTab(tab),
+            ));
+        }
+        let role_unavailable =
+            self.capabilities.memory_tab == MemoryTab::Role && snapshot.default_persona.is_none();
+        let entries = snapshot.memory(self.capabilities.memory_tab);
+        let mut rows = vec![div()
+            .w_full()
+            .px(DynamicSpacing::Base16.px(&theme))
+            .py(DynamicSpacing::Base12.px(&theme))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(tabs)
+            .when(role_unavailable, |row| {
+                row.child(
+                    div()
+                        .text_size(TextSize::Small.px(&theme))
+                        .text_color(theme.warning)
+                        .child(tr!("capabilities.scope_unavailable")),
+                )
+            })
+            .into_any_element()];
+        if entries.is_empty() {
+            rows.push(self.empty_resource_card(
+                theme,
+                "icons/info.svg",
+                &tr!("capabilities.no_memory"),
+                &tr!("capabilities.no_memory_hint"),
+            ));
+        }
+        for entry in entries {
+            rows.push(self.setting_row(
+                theme,
+                &entry.title,
+                Some(&entry.body),
+                Some(&format!("{} · {}", entry.kind, entry.id)),
+                Some(self.capability_action_button(
+                    format!("cap-memory-delete-{}", entry.id),
+                    tr!("capabilities.delete"),
+                    false,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::MemoryDelete {
+                        id: entry.id.clone(),
+                    },
+                )),
+            ));
+        }
+        let form = div()
+            .w_full()
+            .px(DynamicSpacing::Base16.px(&theme))
+            .py(DynamicSpacing::Base12.px(&theme))
+            .flex()
+            .flex_col()
+            .gap(DynamicSpacing::Base12.px(&theme))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(DynamicSpacing::Base08.px(&theme))
+                    .child(
+                        div()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child(tr!("capabilities.memory_type")),
+                    )
+                    .child(self.capability_action_button(
+                        "cap-memory-kind",
+                        self.capabilities.memory_kind.label(),
+                        false,
+                        theme,
+                        this.clone(),
+                        CapabilityAction::MemoryKindCycle,
+                    )),
+            )
+            .child(
+                FormRow::new(
+                    tr!("capabilities.memory_title"),
+                    TextField::new(self.capabilities.memory_title.clone(), theme.background)
+                        .render(&theme),
+                )
+                .render(&theme),
+            )
+            .child(
+                FormRow::new(
+                    tr!("capabilities.memory_body"),
+                    TextField::new(self.capabilities.memory_body.clone(), theme.background)
+                        .multiline(gpui::px(90.))
+                        .render(&theme),
+                )
+                .render(&theme),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(self.capability_action_button(
+                        "cap-memory-add",
+                        tr!("capabilities.add_memory"),
+                        true,
+                        theme,
+                        this,
+                        CapabilityAction::MemoryAdd,
+                    )),
+            )
+            .into_any_element();
+        rows.push(form);
+        self.settings_section(theme, &tr!("capabilities.memory"), rows)
+    }
+
+    fn mobile_section(
+        &self,
+        snapshot: &CapabilitySnapshot,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+    ) -> AnyElement {
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(DynamicSpacing::Base06.px(&theme));
+        actions = actions.child(self.capability_action_button(
+            "cap-mobile-toggle",
+            if snapshot.mobile.running {
+                tr!("capabilities.stop")
+            } else {
+                tr!("capabilities.start")
+            },
+            !snapshot.mobile.running,
+            theme,
+            this.clone(),
+            if snapshot.mobile.running {
+                CapabilityAction::MobileStop
+            } else {
+                CapabilityAction::MobileStart
+            },
+        ));
+        if let Some(url) = &snapshot.mobile.pairing_url {
+            actions = actions
+                .child(self.capability_action_button(
+                    "cap-mobile-copy",
+                    tr!("capabilities.copy"),
+                    false,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::CopyPairing,
+                ))
+                .child(self.capability_action_button(
+                    "cap-mobile-open",
+                    tr!("capabilities.open"),
+                    false,
+                    theme,
+                    this,
+                    CapabilityAction::OpenPairing,
+                ));
+            let _ = url;
+        }
+        let detail = snapshot
+            .mobile
+            .pairing_url
+            .clone()
+            .or_else(|| snapshot.mobile.public_url.clone())
+            .unwrap_or_else(|| tr!("capabilities.mobile_stopped"));
+        let mobile_title = if snapshot.mobile.running {
+            tr!("capabilities.mobile_running", pid = snapshot.mobile.pid)
+        } else {
+            tr!("capabilities.mobile_stopped")
+        };
+        self.settings_section(
+            theme,
+            &tr!("capabilities.mobile"),
+            vec![self.setting_row(
+                theme,
+                &mobile_title,
+                Some(&tr!("capabilities.mobile_desc")),
+                Some(&detail),
+                Some(actions.into_any_element()),
+            )],
+        )
+    }
+
+    fn computer_section(
+        &self,
+        snapshot: &CapabilitySnapshot,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+    ) -> AnyElement {
+        let mut permissions = div()
+            .flex()
+            .items_center()
+            .gap(DynamicSpacing::Base06.px(&theme));
+        if snapshot.computer.available {
+            permissions = permissions.child(self.capability_action_button(
+                "cap-computer-permissions",
+                tr!("capabilities.permissions"),
+                false,
+                theme,
+                this,
+                CapabilityAction::OpenPermissions,
+            ));
+        }
+        let browser = if snapshot.browser.available {
+            tr!("capabilities.browser_ready")
+        } else {
+            tr!("capabilities.browser_missing")
+        };
+        let computer_detail = if snapshot.computer.available {
+            snapshot.computer.detail.clone()
+        } else {
+            tr!("capabilities.computer_missing")
+        };
+        self.settings_section(
+            theme,
+            &tr!("capabilities.computer"),
+            vec![
+                self.setting_row(
+                    theme,
+                    &tr!("capabilities.desktop_access"),
+                    Some(&tr!("capabilities.computer_desc")),
+                    Some(&computer_detail),
+                    Some(permissions.into_any_element()),
+                ),
+                self.setting_row(
+                    theme,
+                    &tr!("capabilities.browser"),
+                    Some(&tr!("capabilities.browser_desc")),
+                    None,
+                    Some(self.provider_badge(
+                        &browser,
+                        if snapshot.browser.available {
+                            theme.text_secondary
+                        } else {
+                            theme.warning
+                        },
+                        theme.overlay_strong,
+                        theme,
+                    )),
+                ),
+            ],
+        )
+    }
+
+    fn external_section(
+        &self,
+        snapshot: &CapabilitySnapshot,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+    ) -> AnyElement {
+        let mut rows = Vec::new();
+        for agent in &snapshot.agents {
+            let selected = self.capabilities.external_agent == agent.id;
+            rows.push(self.setting_row(
+                theme,
+                &agent.label,
+                Some(agent.path.as_deref().unwrap_or("未在 PATH 中找到")),
+                None,
+                Some(self.capability_action_button(
+                    format!("cap-agent-{}", agent.id),
+                    if selected {
+                        tr!("capabilities.selected")
+                    } else {
+                        tr!("capabilities.select")
+                    },
+                    selected,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::ExternalAgentSelect(agent.id.clone()),
+                )),
+            ));
+        }
+        for task in &snapshot.tasks {
+            let mut actions = div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme));
+            if task.state == "running" {
+                actions = actions.child(self.capability_action_button(
+                    format!("cap-task-cancel-{}", task.id),
+                    tr!("capabilities.cancel"),
+                    false,
+                    theme,
+                    this.clone(),
+                    CapabilityAction::ExternalCancel {
+                        id: task.id.clone(),
+                    },
+                ));
+            }
+            rows.push(self.setting_row(
+                theme,
+                &format!("{} · {}", task.agent, task.id),
+                Some(
+                    &(if task.output_tail.is_empty() {
+                        task.prompt.clone()
+                    } else {
+                        task.output_tail.clone()
+                    }),
+                ),
+                Some(&format!(
+                    "{}{}",
+                    task.state,
+                    task.exit_code
+                        .map(|code| format!(" · exit {code}"))
+                        .unwrap_or_default()
+                )),
+                Some(actions.into_any_element()),
+            ));
+        }
+        if snapshot.tasks.is_empty() {
+            rows.push(self.empty_resource_card(
+                theme,
+                "icons/task.svg",
+                &tr!("capabilities.no_tasks"),
+                &tr!("capabilities.no_tasks_hint"),
+            ));
+        }
+        let form = div()
+            .w_full()
+            .px(DynamicSpacing::Base16.px(&theme))
+            .py(DynamicSpacing::Base12.px(&theme))
+            .flex()
+            .flex_col()
+            .gap(DynamicSpacing::Base12.px(&theme))
+            .child(
+                FormRow::new(
+                    tr!("capabilities.agent_prompt"),
+                    TextField::new(self.capabilities.external_prompt.clone(), theme.background)
+                        .multiline(gpui::px(84.))
+                        .render(&theme),
+                )
+                .hint(tr!("capabilities.agent_hint"))
+                .render(&theme),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(self.capability_action_button(
+                        "cap-external-start",
+                        tr!("capabilities.launch_agent"),
+                        true,
+                        theme,
+                        this,
+                        CapabilityAction::ExternalStart,
+                    )),
+            )
+            .into_any_element();
+        rows.push(form);
+        self.settings_section(theme, &tr!("capabilities.external"), rows)
+    }
+}

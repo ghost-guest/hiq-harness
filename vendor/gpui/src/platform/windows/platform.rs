@@ -629,17 +629,16 @@ impl Platform for WindowsPlatform {
             // nothing may touch `credentials` after `CredFree`.
             let copied = unsafe {
                 let credential = &*credentials;
-                let password = if credential.CredentialBlob.is_null()
-                    || credential.CredentialBlobSize == 0
-                {
-                    Vec::new()
-                } else {
-                    std::slice::from_raw_parts(
-                        credential.CredentialBlob,
-                        credential.CredentialBlobSize as usize,
-                    )
-                    .to_vec()
-                };
+                let password =
+                    if credential.CredentialBlob.is_null() || credential.CredentialBlobSize == 0 {
+                        Vec::new()
+                    } else {
+                        std::slice::from_raw_parts(
+                            credential.CredentialBlob,
+                            credential.CredentialBlobSize as usize,
+                        )
+                        .to_vec()
+                    };
                 let username = if credential.UserName.is_null() {
                     Ok(String::new())
                 } else {

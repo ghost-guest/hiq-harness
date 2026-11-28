@@ -1,0 +1,10 @@
+{
+  "name": "hiq-echo-rust",
+  "version": "0.1.0",
+  "runtime": "rust",
+  "entry": "bin/hiq-echo-rust",
+  "protocol": "mcp-stdio",
+  "tools": ["echo", "hiq_plugin_info"],
+  "permissions": []
+}
+

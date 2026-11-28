@@ -16,12 +16,13 @@ use gpui::{
     ListAlignment, ListOffset, ListScrollEvent, ListState, Pixels,
 };
 
-use crate::app::{
+use crate::theme::tokens::{ButtonSize, Radius, StyledExt};
+use crate::theme::Theme;
+use crate::ui::prelude::{
     button_frame, icon_button_frame, ControlExt, PressedRamp, StatefulControlExt, TipExt,
     BUTTON_GROUP,
 };
-use crate::theme::tokens::{ButtonSize, Radius, StyledExt};
-use crate::theme::Theme;
+use crate::ui::style::surface::SurfaceExt;
 
 const LIST_OVERDRAW: f32 = 400.0;
 
@@ -358,6 +359,7 @@ fn render_bottom_fade(theme: Theme) -> gpui::Stateful<gpui::Div> {
 }
 
 fn render_jump_button(state: MessageScrollerState, theme: Theme) -> impl IntoElement {
+    let theme = theme.for_floating();
     // Content arrived while the reader was scrolled up: the round jump
     // affordance grows a "New activity" label so the stream's continued
     // progress is visible from anywhere in the transcript.
@@ -367,8 +369,11 @@ fn render_jump_button(state: MessageScrollerState, theme: Theme) -> impl IntoEle
         .debug_selector(|| "message-scroller-jump".to_string())
         .group(BUTTON_GROUP);
     let button = if unread {
+        // Bespoke: the labelled form of the same floating, frosted jump control as its icon twin.
         button_frame(button, &theme, ButtonSize::Large)
     } else {
+        // Bespoke: a floating, frosted, fully round control over the
+        // transcript, with its own elevation; not a toolbar icon button.
         icon_button_frame(button, &theme, ButtonSize::Large)
     };
     div()
@@ -386,7 +391,7 @@ fn render_jump_button(state: MessageScrollerState, theme: Theme) -> impl IntoEle
             button
                 .relative()
                 .elevation_2_borderless(&theme)
-                .frosted_card(&theme, theme.border_strong, Radius::Full.px(&theme))
+                .frosted_floating_card(&theme, theme.border_strong, Radius::Full.px(&theme))
                 .rounded_full()
                 .tip(tr!("message_scroller.jump_to_latest"))
                 .cursor_pointer()
@@ -405,12 +410,15 @@ fn render_jump_button(state: MessageScrollerState, theme: Theme) -> impl IntoEle
                         .items_center()
                         .justify_center()
                         .child(
+                            // No optical nudge: `arrow-down.svg` is drawn on
+                            // its 24×24 box's centre (shaft at x 12, y 5–19),
+                            // so the box's centre is the arrow's. A 1px
+                            // up-left nudge here used to pull it visibly off
+                            // the ring's centre.
                             svg()
+                                .debug_selector(|| "message-scroller-jump-arrow".to_string())
                                 .path("icons/arrow-down.svg")
                                 .size_full()
-                                // The arrow's stroke reads low and right inside
-                                // the circular frame despite its centered box.
-                                .when(!unread, |icon| icon.relative().left(px(-1.)).top(px(-1.)))
                                 .text_color(theme.text_primary),
                         ),
                 )
@@ -552,6 +560,18 @@ mod tests {
             center(icon.origin.y, icon.size.height),
             center(button.origin.y, button.size.height)
         );
+        // The glyph itself sits on the ring's centre too, not nudged off it.
+        let arrow = cx
+            .debug_bounds("message-scroller-jump-arrow")
+            .expect("jump arrow");
+        assert_eq!(
+            center(arrow.origin.x, arrow.size.width),
+            center(button.origin.x, button.size.width)
+        );
+        assert_eq!(
+            center(arrow.origin.y, arrow.size.height),
+            center(button.origin.y, button.size.height)
+        );
     }
 
     type RowHeights = Rc<std::cell::RefCell<std::collections::HashMap<usize, f32>>>;
@@ -571,7 +591,7 @@ mod tests {
             _: &mut gpui::Context<Self>,
         ) -> impl gpui::IntoElement {
             let heights = self.heights.clone();
-            gpui::list(self.state.list_state(), move |ix, _, _| {
+            crate::ui::list::virtual_list(self.state.list_state(), move |ix, _, _| {
                 let height = heights.borrow().get(&ix).copied().unwrap_or(40.);
                 gpui::div()
                     .id(gpui::ElementId::NamedInteger("probe-row".into(), ix as u64))
@@ -581,7 +601,7 @@ mod tests {
                     .child(format!("row {ix}"))
                     .into_any_element()
             })
-            .size_full()
+            .w_full()
         }
     }
 
@@ -596,6 +616,79 @@ mod tests {
             gpui::div().size_full().child(probe.clone())
         });
         space
+    }
+
+    fn wheel(cx: &mut gpui::VisualTestContext, dy: f32) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(px(300.), px(200.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(dy))),
+            ..Default::default()
+        });
+    }
+
+    /// Guard: one small notch moves a tail-following reader off the live edge.
+    /// (`StateInner::scroll` clamps the past-the-end tail to the real maximum
+    /// first; this harness repaints between events, which normalizes the
+    /// anchor, so it does not reproduce the original overshoot by itself.)
+    #[gpui::test]
+    fn one_wheel_notch_leaves_the_tail(cx: &mut gpui::TestAppContext) {
+        let state = MessageScrollerState::new(40);
+        let heights: RowHeights =
+            Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let cx = cx.add_empty_window();
+        let probe = cx.update(|_, cx| {
+            cx.new(|_| TranscriptProbe {
+                state: state.clone(),
+                heights: heights.clone(),
+            })
+        });
+        // Follow the tail the way the transcript does: a past-the-end anchor.
+        state.scroll_to_end();
+        draw_probe(cx, &probe);
+        assert!(state.is_following_tail());
+
+        wheel(cx, 20.);
+        draw_probe(cx, &probe);
+        assert!(
+            !state.is_following_tail(),
+            "a 20px notch moves the reader off the live edge"
+        );
+    }
+
+    /// Guard: after "Jump to latest", scrolling down keeps the reader on the
+    /// live edge. (The list's wheel listener now reads the live offset per
+    /// event instead of replaying the gesture onto the offset from its first
+    /// paint; the replay needs a frame that reuses the listener without a
+    /// repaint, which this harness cannot produce.)
+    #[gpui::test]
+    fn a_wheel_event_after_jumping_to_latest_does_not_replay_the_gesture(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let state = MessageScrollerState::new(40);
+        let heights: RowHeights =
+            Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        let cx = cx.add_empty_window();
+        let probe = cx.update(|_, cx| {
+            cx.new(|_| TranscriptProbe {
+                state: state.clone(),
+                heights: heights.clone(),
+            })
+        });
+        draw_probe(cx, &probe);
+
+        wheel(cx, 300.);
+        assert!(!state.is_following_tail());
+        // Jump to latest without a repaint in between: the same listener
+        // handles the next event.
+        state.scroll_to_end();
+        assert!(state.is_following_tail());
+
+        wheel(cx, -20.);
+        draw_probe(cx, &probe);
+        assert!(
+            state.is_following_tail(),
+            "scrolling down at the bottom keeps the reader on the live edge"
+        );
     }
 
     /// Expanding a card while tail-following must not re-pin the list to the

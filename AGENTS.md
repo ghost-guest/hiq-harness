@@ -36,6 +36,29 @@
 - 只对相同失败熔断 3 次 —— maka `tool-runtime.ts:369`，照抄
 - 多端协议 —— Cindy `device-link-protocol/src/protocol.ts`，照抄
 - 组提交 —— pi `group-commit.md`，照抄
+- 逐轮缓存预热 —— Octet `cache_warmer.rs` + pi `packages/ai/src/cache-warming.ts`
+  （"the ONLY semantic request change"：原样重放 body，只改 `max_tokens`），照抄
+
+## 缓存优化专项规约（硬约束）
+
+命中率/缓存相关的任何改动，额外遵守下面四条，缺一即返工：
+
+1. **必须先给出开源项目的文件+行号**。只写「参考了 Codex/pi/Dim」不算，
+   要贴出具体实现位置（例如 Codex `core/src/tools/context.rs:552`
+   `model_output_policy`、pi `packages/mcp/src/output-limit.ts:62`
+   `truncateMiddle`）。找不到就说明没调研，不许动手。
+2. **不许自造阈值**。预算、比例、截断长度只能来自：上游实现的常量、或由
+   用户给的验收目标推导出的算式（推导过程必须写进 `docs/`）。两者都没有
+   就先停下来问，不许「先试个数」。
+3. **不许换上游、不许依赖中转的特殊能力**。只能改 harness/内核自己的行为；
+   换渠道、依赖 Magpie/cc-switch 的私有字段都不算解决。
+4. **报数字必须报口径**。哪个 session、含不含冷启动、逐请求还是会话累计、
+   `in`/`cache_read` 从哪份文件读出来的，一起写上。只报一个百分比视为无效。
+
+物理事实（改之前先算）：前缀缓存按 64 token 块命中，命中率 =
+`P / (P + d)`，`P` 是稳定前缀、`d` 是本轮新增。`99.5%` ⇔ `P ≥ 199 × d`。
+`docs/CACHE-HIT-RATE-LAW.md` 有推导和本机实测，任何「再调一调就能 99.5%」
+的说法都必须先对这张表。
 
 ## 项目定位
 
@@ -69,6 +92,20 @@ cd plugins && go vet ./... && go build ./...
 ```
 
 改动后必须跑 `cargo test` 和 `cargo run -p harness-cli -- selftest`，两者都过才算完成。
+
+## 自举更新（硬约束）
+
+在 hiq 仓库里修 hiq 自身的 bug 时，**源码验证通过不等于完成**：
+
+- 只要改到了桌面版、`harnessd`、`orbit-pi`、插件、脚本或运行资源，
+  必须在同一轮任务里执行 `bash scripts/self-update.sh`。
+- 这个脚本是唯一允许的安装路径：它先跑内核测试、构建、打包、真引擎 smoke，
+  全部通过后才原子替换 `~/Applications/hiq.app` 并重启。
+- 不允许只改源码后让用户手工重新打包，也不允许绕过 smoke 直接覆盖 `.app`。
+- 如果 self-update 失败，保留正在运行的旧版，修到通过为止；禁止把失败说成已更新。
+
+这条规则让用户只需要在 hiq 里说“修这个问题”，agent 修完后会自动把修复装回
+正在使用的桌面版。
 
 ## 代码约定
 

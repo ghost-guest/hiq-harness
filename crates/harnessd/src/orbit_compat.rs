@@ -125,44 +125,110 @@ fn tool_fields(ty: &str, data: &Value) -> Value {
     Value::Object(out)
 }
 
+fn u64_field(value: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_u64))
+}
+
+/// Engine usage → pi's `MessageUsage` shape.
+///
+/// The engine reports DeepSeek/OpenAI-style counters:
+/// `input_tokens` is the **whole** prompt, while `prompt_cache_hit_tokens`
+/// is the cached slice. Orbit's `cache_read_percent()` expects pi's
+/// normalization: `input` is the **uncached** prompt, and the full prompt is
+/// `input + cacheRead + cacheWrite`. Passing the engine total through as
+/// `input` double-counts the cached part (57.8% becomes 36.6%).
+///
+/// `prompt_cache_miss_tokens` is the authoritative uncached count when the
+/// provider sends it. Otherwise use `input_tokens - cached` only when the
+/// total actually contains the cached slice; Anthropic-style payloads report
+/// `input_tokens` as already-uncached, and there `input < cached` is the cue
+/// not to subtract.
+fn normalized_usage(data: &Value) -> Value {
+    let usage = data.get("usage").unwrap_or(data);
+    let input_total = u64_field(usage, &["input_tokens", "input", "promptTokens"]).unwrap_or(0);
+    let output = u64_field(usage, &["output_tokens", "output"]).unwrap_or(0);
+    let cache_read = u64_field(
+        usage,
+        &["prompt_cache_hit_tokens", "cached_tokens", "cacheRead"],
+    )
+    .unwrap_or(0);
+    let cache_write = u64_field(usage, &["prompt_cache_write_tokens", "cacheWrite"]).unwrap_or(0);
+    let miss = u64_field(usage, &["prompt_cache_miss_tokens"]).unwrap_or_else(|| {
+        if cache_read > 0 && input_total >= cache_read {
+            input_total - cache_read
+        } else {
+            input_total
+        }
+    });
+    let total = miss + output + cache_read + cache_write;
+    let cost = data
+        .get("cost")
+        .and_then(Value::as_f64)
+        .or_else(|| usage.get("cost").and_then(Value::as_f64));
+    json!({
+        "input": miss,
+        "output": output,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+        "totalTokens": total,
+        "cost": cost,
+    })
+}
+
 /// Our UI events → orbit events. Unknown kinds are forwarded as `unknown` so a
 /// new engine notification shows up in the UI instead of vanishing.
 pub fn events_to_orbit(events: &[UiEvent]) -> Vec<Value> {
     events
         .iter()
-        .map(|e| -> Value { match e.kind.as_str() {
-            // orbit 读的是 `assistantMessageEvent`（types.rs:934），不是 `assistant`。
-            // 键名写错不会报错，只会让界面一个字都不显示——所以这里对齐解析器的键。
-            "text_delta" | "reasoning_delta" => {
-                let text = e.data.get("delta").cloned().unwrap_or(Value::Null);
-                let kind = if e.kind == "reasoning_delta" { "thinking_delta" } else { "text_delta" };
-                json!({
+        .map(|e| -> Value {
+            match e.kind.as_str() {
+                // orbit 读的是 `assistantMessageEvent`（types.rs:934），不是 `assistant`。
+                // 键名写错不会报错，只会让界面一个字都不显示——所以这里对齐解析器的键。
+                "text_delta" | "reasoning_delta" => {
+                    let text = e.data.get("delta").cloned().unwrap_or(Value::Null);
+                    let kind = if e.kind == "reasoning_delta" {
+                        "thinking_delta"
+                    } else {
+                        "text_delta"
+                    };
+                    json!({
+                        "type": "message_update",
+                        "assistantMessageEvent": { "type": kind, "delta": text, "text": text }
+                    })
+                }
+                "tool_output_delta" => tool_fields("tool_execution_update", &e.data),
+                "item_start" => message_event("message_start", &e.data),
+                "item_end" => message_event("message_end", &e.data),
+                "tool_call" | "tool_start" => tool_fields("tool_execution_start", &e.data),
+                "tool_end" => tool_fields("tool_execution_end", &e.data),
+                "turn_start" => json!({ "type": "turn_start" }),
+                // 回合结束要发**两**条：`agent_end` 只是"这一轮循环结束了"，
+                // 界面据此清掉流式状态但**故意把回合留着不关**（agent 循环可能还要
+                // 再来一轮）。真正关回合的是 `agent_settled`——界面的
+                // `end_live_run()` 只挂在它上面。
+                //
+                // 以前只发 `agent_end`。表现：第一回合答完，界面仍认为回合在跑，
+                // 于是下一条消息一直排队转圈，永远等不到输出。
+                // 这条只能接真界面才看得出来——内核侧事件一条不少、回执也对。
+                "turn_end" => json!({ "type": "agent_end", "willRetry": false }),
+                "usage" => json!({
                     "type": "message_update",
-                    "assistantMessageEvent": { "type": kind, "delta": text, "text": text }
-                })
+                    "usage": normalized_usage(&e.data),
+                }),
+                "compacted" | "compact_requested" => flat("compaction_end", &e.data),
+                "cache_freeze" => flat("queue_update", &e.data),
+                "steer_sent" | "follow_up_started" => flat("queue_update", &e.data),
+                // Orbit's dialog/approval surfaces parse pi's
+                // `extension_ui_request` and answer with
+                // `extension_ui_response`. Nothing in the engine speaks that
+                // protocol, so this is where a guard approval becomes a real
+                // desktop prompt.
+                "extension_ui_request" => flat("extension_ui_request", &e.data),
+                "error" => flat("extension_error", &e.data),
+                other => json!({ "type": "unknown", "value": { "kind": other, "data": e.data } }),
             }
-            "tool_output_delta" => tool_fields("tool_execution_update", &e.data),
-            "item_start" => message_event("message_start", &e.data),
-            "item_end" => message_event("message_end", &e.data),
-            "tool_call" | "tool_start" => tool_fields("tool_execution_start", &e.data),
-            "tool_end" => tool_fields("tool_execution_end", &e.data),
-            "turn_start" => json!({ "type": "turn_start" }),
-            // 回合结束要发**两**条：`agent_end` 只是"这一轮循环结束了"，
-            // 界面据此清掉流式状态但**故意把回合留着不关**（agent 循环可能还要
-            // 再来一轮）。真正关回合的是 `agent_settled`——界面的
-            // `end_live_run()` 只挂在它上面。
-            //
-            // 以前只发 `agent_end`。表现：第一回合答完，界面仍认为回合在跑，
-            // 于是下一条消息一直排队转圈，永远等不到输出。
-            // 这条只能接真界面才看得出来——内核侧事件一条不少、回执也对。
-            "turn_end" => json!({ "type": "agent_end", "willRetry": false }),
-            "usage" => json!({ "type": "message_update", "usage": e.data }),
-            "compacted" | "compact_requested" => flat("compaction_end", &e.data),
-            "cache_freeze" => flat("queue_update", &e.data),
-            "steer_sent" | "follow_up_started" => flat("queue_update", &e.data),
-            "error" => flat("extension_error", &e.data),
-            other => json!({ "type": "unknown", "value": { "kind": other, "data": e.data } }),
-        } })
+        })
         // 一条内核事件可能要变成界面上的多条。界面认的是 pi 的那套词汇表
         // （见 `orbit-pi` 测试里 FakePi 捕获的标准序列）：
         //   agent_start → turn_start → message_start → … → agent_end → agent_settled
@@ -177,7 +243,6 @@ pub fn events_to_orbit(events: &[UiEvent]) -> Vec<Value> {
         })
         .collect()
 }
-
 
 /// `message_start` / `message_end`：**必须带 `role`**。
 ///
@@ -196,7 +261,9 @@ fn message_event(ty: &str, data: &Value) -> Value {
         .unwrap_or("");
     let role = match kind {
         "user_message" | "userMessage" => Some("user"),
-        "agent_message" | "agentMessage" | "agent_reasoning" | "agentReasoning" => Some("assistant"),
+        "agent_message" | "agentMessage" | "agent_reasoning" | "agentReasoning" => {
+            Some("assistant")
+        }
         _ => None,
     };
     if let (Some(role), Value::Object(map)) = (role, &mut out) {
@@ -223,7 +290,13 @@ fn message_event(ty: &str, data: &Value) -> Value {
 }
 
 /// orbit's reply envelope.
-pub fn response_of(id: &str, command: &str, success: bool, data: Value, error: Option<String>) -> Value {
+pub fn response_of(
+    id: &str,
+    command: &str,
+    success: bool,
+    data: Value,
+    error: Option<String>,
+) -> Value {
     json!({
         "type": "response",
         "id": id,
@@ -248,9 +321,22 @@ mod tests {
     #[test]
     fn every_orbit_type_we_claim_is_mapped() {
         for k in [
-            "prompt", "steer", "follow_up", "abort", "clear_queue", "compact",
-            "set_session_name", "new_session", "switch_session", "fork", "clone_session",
-            "get_state", "get_messages", "set_model", "set_thinking_level", "quota_list",
+            "prompt",
+            "steer",
+            "follow_up",
+            "abort",
+            "clear_queue",
+            "compact",
+            "set_session_name",
+            "new_session",
+            "switch_session",
+            "fork",
+            "clone_session",
+            "get_state",
+            "get_messages",
+            "set_model",
+            "set_thinking_level",
+            "quota_list",
         ] {
             assert!(command_of(k).is_some(), "{k} unmapped");
         }
@@ -280,7 +366,11 @@ mod tests {
         // 非对象也要能转，且内容不能丢。
         let arr = flat("x", &json!([1, 2, 3]));
         assert_eq!(arr["type"], "x");
-        assert_eq!(arr["value"], json!([1, 2, 3]), "非对象时放 value，但只在顶层");
+        assert_eq!(
+            arr["value"],
+            json!([1, 2, 3]),
+            "非对象时放 value，但只在顶层"
+        );
 
         // `type` 由 kind 决定，data 里的 type 不能覆盖它。
         let clash = flat("real", &json!({ "type": "fake", "a": 1 }));
@@ -325,19 +415,68 @@ mod tests {
         assert_eq!(out[0]["type"], "message_update");
         assert_eq!(out[0]["assistantMessageEvent"]["type"], "text_delta");
         assert_eq!(out[0]["assistantMessageEvent"]["delta"], "hello");
-        assert!(out[0].get("assistant").is_none(), "orbit does not read `assistant`");
+        assert!(
+            out[0].get("assistant").is_none(),
+            "orbit does not read `assistant`"
+        );
+    }
+
+    /// DeepSeek reports `input_tokens` as the whole prompt. Orbit's hit-rate
+    /// formula adds `input + cacheRead`, so the uncached slice must be sent as
+    /// `input`; otherwise the UI under-reports a 57.8% hit as 36.6%.
+    #[test]
+    fn deepseek_usage_is_normalized_to_pis_uncached_input() {
+        let out = events_to_orbit(&[UiEvent::new(
+            "usage",
+            json!({
+                "billed_prompt_tokens": 14174,
+                "usage": {
+                    "input_tokens": 14174,
+                    "output_tokens": 631,
+                    "prompt_cache_hit_tokens": 8192,
+                    "prompt_cache_miss_tokens": 5982,
+                    "prompt_cache_write_tokens": 0
+                }
+            }),
+        )]);
+        let usage = &out[0]["usage"];
+        assert_eq!(usage["input"], 5982);
+        assert_eq!(usage["output"], 631);
+        assert_eq!(usage["cacheRead"], 8192);
+        assert_eq!(usage["cacheWrite"], 0);
+        assert_eq!(usage["totalTokens"], 14805);
+        let percent = usage["cacheRead"].as_u64().unwrap() as f64
+            / (usage["input"].as_u64().unwrap()
+                + usage["cacheRead"].as_u64().unwrap()
+                + usage["cacheWrite"].as_u64().unwrap()) as f64
+            * 100.0;
+        assert!((percent - 57.80).abs() < 0.1, "got {percent}");
     }
 
     #[test]
     fn turn_end_becomes_agent_end() {
         let out = events_to_orbit(&[UiEvent::new("turn_end", json!({}))]);
         assert_eq!(out[0]["type"], "agent_end");
-        assert_eq!(out[0]["willRetry"], false, "orbit reads `willRetry`, not `will_retry`");
+        assert_eq!(
+            out[0]["willRetry"], false,
+            "orbit reads `willRetry`, not `will_retry`"
+        );
     }
 
     #[test]
     fn unknown_events_are_forwarded_not_dropped() {
         let out = events_to_orbit(&[UiEvent::new("engine/thread/goal/updated", json!({"x":1}))]);
         assert_eq!(out[0]["type"], "unknown");
+    }
+
+    #[test]
+    fn an_approval_request_keeps_orbit_dialogs_shape() {
+        let out = events_to_orbit(&[UiEvent::new(
+            "extension_ui_request",
+            json!({"type":"extension_ui_request","id":"a1","method":"select","title":"t","options":["Allow once","Deny"]}),
+        )]);
+        assert_eq!(out[0]["type"], "extension_ui_request");
+        assert_eq!(out[0]["id"], "a1");
+        assert_eq!(out[0]["options"][0], "Allow once");
     }
 }

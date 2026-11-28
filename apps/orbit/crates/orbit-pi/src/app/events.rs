@@ -31,6 +31,8 @@ impl OrbitApp {
     }
 
     fn tick_once(&mut self, cx: &mut Context<Self>) -> bool {
+        // The sidebar Git button's GitHub half: due checks and seen marks.
+        self.tick_git_activity(cx);
         // Let a lapsed status message disappear from the status bar.
         if self
             .status_at
@@ -49,18 +51,27 @@ impl OrbitApp {
             cx.notify();
         }
         // The new-task page's dithered field is alive: advance its clock and
-        // repaint. Only that page pays for it, and Reduce Motion freezes it.
-        if self.advance_backdrop(theme::reduce_motion(cx)) {
+        // repaint. Only that page pays for it, and Reduce Motion or a window
+        // in the background freezes it.
+        if self.advance_backdrop(theme::reduce_motion(cx) || !self.window_active) {
             cx.notify();
         }
         // Session retention: once per launch, archive or delete sessions the
         // user's policy marks idle. A no-op until enabled in Settings.
         self.run_session_retention_once(cx);
+        self.tick_wallpaper_library(cx);
+        self.tick_repo_star(cx);
         self.tick_background(cx);
+        // A workspace trusted mid-run reloads project resources only once
+        // the current run has settled.
+        self.tick_project_trust(cx);
         // MCP: external-change detection, the debounced `pi mcp list` probe,
         // and a deferred restart that applies new server configuration while
         // preserving the session.
         self.tick_mcp(cx);
+        // The open subagent tab's live transcript: read what its child's log
+        // gained since the last tick, off the UI thread.
+        self.tick_child_logs(cx);
         // Persist a settled panel layout (a drag writes once it stops).
         crate::layout::flush_if_settled();
         // Debug builds only: time the frames a run actually produces, so a
@@ -343,6 +354,14 @@ impl OrbitApp {
                     self.title_generating = false;
                 }
                 Event::AgentSettled { aborted } => {
+                    // A remote session joins its server's sidebar list once
+                    // it has a message; refetch that server.
+                    self.refresh_active_remote_sessions(cx);
+                    // The turn may have switched branches or committed: the
+                    // header's remote branch chip reads the host again.
+                    if self.remote.is_some() {
+                        self.refresh_remote_git(cx);
+                    }
                     self.abort_requested = false;
                     self.abort_sent_at = None;
                     self.busy = false;
@@ -422,6 +441,8 @@ impl OrbitApp {
                     let fork_interrupted = self.take_pending_fork();
                     self.pending_session_rename = None;
                     self.session_rename_ready = false;
+                    self.pending_session_branch = None;
+                    self.session_branch_ready = false;
                     self.busy = false;
                     self.retrying = false;
                     self.retry_detail = None;
@@ -539,20 +560,44 @@ impl OrbitApp {
         self.is_active()
     }
 
+    /// Step the new-task field on its own clock, and repaint when it reaches a
+    /// new frame. Returns whether the field is moving, so the clock can idle
+    /// while no page shows it.
+    ///
+    /// [`Self::tick`] calls [`Self::advance_backdrop`] too, on the RPC beat: two
+    /// callers, one owner of the phase. Whichever arrives first consumes the
+    /// frame change and repaints; the other finds nothing changed, so the page
+    /// still paints once per field frame.
+    pub fn tick_backdrop(&mut self, cx: &mut Context<Self>) -> bool {
+        // A window in the background (another app frontmost, minimised, or
+        // closed to the Dock) holds the frame it was showing: no raster, no
+        // upload, no repaint, no blur pass for a field nobody is watching. It
+        // resumes from the same phase when the window comes back.
+        let moving = self.backdrop_live && self.window_active && !theme::reduce_motion(cx);
+        if !moving {
+            self.backdrop_clock = None;
+        }
+        if moving && self.advance_backdrop(false) {
+            cx.notify();
+        }
+        moving
+    }
+
     /// Step the new-task backdrop's field. Returns whether the field moved on to
     /// a new frame and the window should repaint.
     ///
-    /// The field is rastered at [`crate::backdrop::frame`]'s cadence, well
-    /// below the heartbeat's. Repainting on every beat rebuilt the whole window
-    /// two times in three for a frame that had not changed, on the one page a
-    /// fresh install opens on, which is wasted work on every machine and
-    /// competes with typing on a slow one.
+    /// The field is rastered at [`crate::backdrop::frame`]'s cadence, which sits
+    /// just under the idle heartbeat's own. Repainting on every beat rebuilt the
+    /// whole window two times in three for a frame that had not changed, on the
+    /// one page a fresh install opens on, which is wasted work on every machine
+    /// and competes with typing on a slow one.
     ///
     /// The phase is wall-clock seconds, not a tick counter: the heartbeat's
     /// cadence changes with the run state, and the field must not speed up
-    /// while something else streams. The clock only runs while the page is
-    /// actually on screen (`render` records that), so a backdrop nobody can see
-    /// costs nothing. Reduce Motion holds the frame it was showing — a halftone
+    /// while something else streams. The clock only runs while a field is
+    /// actually on screen — the new-task page, or a wallpaper with its Dither
+    /// effect on (`render` records both) — so a field nobody can see costs
+    /// nothing. Reduce Motion holds the frame it was showing — a halftone
     /// is a perfectly good still.
     fn advance_backdrop(&mut self, reduce_motion: bool) -> bool {
         if !self.backdrop_live || reduce_motion {
@@ -821,7 +866,13 @@ impl OrbitApp {
                     success,
                     data,
                     ..
-                } if path.is_none() && *success => {
+                } if path.is_none() => {
+                    if !*success {
+                        if matches!(command.as_str(), "clone" | "new_session") {
+                            let _ = parked.client.send(CommandBody::GetState);
+                        }
+                        continue;
+                    }
                     let file = data
                         .as_ref()
                         .and_then(|data| data.get("sessionFile"))
@@ -1004,6 +1055,8 @@ impl OrbitApp {
             if matches!(command, "switch_session" | "get_state") {
                 self.pending_session_rename = None;
                 self.session_rename_ready = false;
+                self.pending_session_branch = None;
+                self.session_branch_ready = false;
             }
             if command == "get_state" {
                 // The branch reload a regenerate waits on never completed.
@@ -1128,6 +1181,7 @@ impl OrbitApp {
             // `clone` duplicates the session and moves the process onto the
             // copy. Adopt the new file/id when pi reports them, then reload.
             "clone" => {
+                self.account_clone_pending = false;
                 self.execution = SessionExecution::default();
                 self.transcript.clear();
                 self.current_title = None;
@@ -1224,17 +1278,26 @@ impl OrbitApp {
                     }
                     _ => {}
                 }
-                if let Some(path) = self.pending_session_rename.as_ref() {
-                    if self.current_session_path.as_ref() == Some(path)
-                        && data
-                            .get("sessionFile")
-                            .and_then(Value::as_str)
-                            .is_some_and(|file| std::path::Path::new(file) == path)
-                    {
-                        self.pending_session_rename = None;
-                        self.session_rename_ready = true;
-                        cx.notify();
-                    }
+                let loaded = |pending: Option<&PathBuf>| {
+                    pending.is_some_and(|path| {
+                        self.current_session_path.as_ref() == Some(path)
+                            && data
+                                .get("sessionFile")
+                                .and_then(Value::as_str)
+                                .is_some_and(|file| std::path::Path::new(file) == path)
+                    })
+                };
+                let rename_loaded = loaded(self.pending_session_rename.as_ref());
+                let branch_loaded = loaded(self.pending_session_branch.as_ref());
+                if rename_loaded {
+                    self.pending_session_rename = None;
+                    self.session_rename_ready = true;
+                    cx.notify();
+                }
+                if branch_loaded {
+                    self.pending_session_branch = None;
+                    self.session_branch_ready = true;
+                    cx.notify();
                 }
                 self.sync_model_selector(cx);
                 self.refresh_context_stats();
@@ -1413,6 +1476,9 @@ impl OrbitApp {
                 // is pushed once `get_state` reports the new id (see
                 // `apply_default_model`).
                 self.default_model_armed = true;
+                if let Some(file) = data.get("sessionFile").and_then(Value::as_str) {
+                    self.adopt_session_file(PathBuf::from(file));
+                }
                 self.send(CommandBody::GetState, "get_state");
                 self.refresh_catalogs();
             }
@@ -1732,7 +1798,7 @@ impl OrbitApp {
             if prefs.toasts {
                 let title = title
                     .filter(|title| !title.trim().is_empty())
-                    .unwrap_or("Orbit Pi");
+                    .unwrap_or("HIQ");
                 self.push_toast(
                     kind,
                     title,
@@ -1747,7 +1813,7 @@ impl OrbitApp {
         if prefs.desktop {
             let title = title
                 .filter(|title| !title.trim().is_empty())
-                .unwrap_or("Orbit Pi");
+                .unwrap_or("HIQ");
             notifications::notify(session, title, subtitle, body);
         }
         if prefs.sound {

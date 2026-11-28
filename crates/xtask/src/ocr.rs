@@ -14,6 +14,17 @@ use objc2_vision::{
 };
 
 pub fn recognize(path: &str) -> Result<Vec<String>, String> {
+    Ok(recognize_boxes(path)?
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect())
+}
+
+/// 文字 + Vision 归一化包围盒（原点在左下，0..1）。
+///
+/// 加这个是因为 UI 探针需要**点得到**控件，而不只是知道它渲染了：
+/// 猜坐标点 composer 的代价是静默失败（输入没进去，OCR 看起来又"没问题"）。
+pub fn recognize_boxes(path: &str) -> Result<Vec<(String, (f64, f64, f64, f64))>, String> {
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     let handler = unsafe {
         VNImageRequestHandler::initWithURL_options(
@@ -35,7 +46,9 @@ pub fn recognize(path: &str) -> Result<Vec<String>, String> {
 
     let reqs: Retained<NSArray<VNRequest>> = {
         let arr = NSArray::from_slice(&[&*request as &VNRequest]);
-        unsafe { std::mem::transmute::<Retained<NSArray<VNRequest>>, Retained<NSArray<VNRequest>>>(arr) }
+        unsafe {
+            std::mem::transmute::<Retained<NSArray<VNRequest>>, Retained<NSArray<VNRequest>>>(arr)
+        }
     };
     unsafe { handler.performRequests_error(&reqs) }.map_err(|e| format!("performRequests: {e}"))?;
 
@@ -43,7 +56,11 @@ pub fn recognize(path: &str) -> Result<Vec<String>, String> {
     if let Some(results) = unsafe { request.results() } {
         for obs in results.iter() {
             if let Some(top) = unsafe { obs.topCandidates(1) }.iter().next() {
-                out.push(unsafe { top.string() }.to_string());
+                let b = unsafe { obs.boundingBox() };
+                out.push((
+                    unsafe { top.string() }.to_string(),
+                    (b.origin.x, b.origin.y, b.size.width, b.size.height),
+                ));
             }
         }
     }

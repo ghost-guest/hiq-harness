@@ -1,0 +1,107 @@
+diff --git a/crates/engine/src/core/engine.rs b/crates/engine/src/core/engine.rs
+index 6912808..85f5289 100644
+--- a/crates/engine/src/core/engine.rs
++++ b/crates/engine/src/core/engine.rs
+@@ -2313,11 +2313,24 @@ impl Engine {
+     }
+ 
+     fn current_runtime_route(&self) -> Result<ResolvedRuntimeRoute, String> {
+-        let config = self
++        let mut config = self
+             .authoritative_route_config
+             .as_ref()
+             .map(|config| config.read().clone())
+             .unwrap_or_else(|| self.api_config.clone());
++        if let Some(session_id) = self
++            .config
++            .session_id
++            .as_deref()
++            .map(str::trim)
++            .filter(|id| !id.is_empty())
++        {
++            config
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| session_id.to_string());
++        }
+         let identity = self
+             .api_provider_identity
+             .as_ref()
+@@ -2347,6 +2360,29 @@ impl Engine {
+     ) -> (Self, EngineHandle) {
+         let _timing = codewhale_runtime::logging::PhaseTimer::start("engine_init");
+         codewhale_release::tls::ensure_rustls_crypto_provider();
++        // OpenCode sends `x-session-affinity: <sessionID>` on every provider
++        // request (packages/opencode/src/session/llm/request.ts). Mirror that
++        // at the engine boundary so a gateway can pin one conversation to one
++        // upstream; otherwise every Runtime thread shares the process-wide
++        // default and a rebalance invalidates DeepSeek's prefix cache. The
++        // Runtime thread id is stable across turns and engine rebuilds.
++        let mut scoped_api_config = None;
++        let api_config = if let Some(session_id) = config
++            .session_id
++            .as_deref()
++            .map(str::trim)
++            .filter(|id| !id.is_empty())
++        {
++            let scoped = scoped_api_config.insert(api_config.clone());
++            scoped
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| session_id.to_string());
++            scoped
++        } else {
++            api_config
++        };
+         let mut instruction_settings =
+             crate::project_context::InstructionSettings::from_config(api_config);
+         let instruction_budget_error = instruction_settings.budget.validate().err();
+diff --git a/crates/engine/src/runtime_threads/manager.rs b/crates/engine/src/runtime_threads/manager.rs
+index 72313e7..1481219 100644
+--- a/crates/engine/src/runtime_threads/manager.rs
++++ b/crates/engine/src/runtime_threads/manager.rs
+@@ -4107,6 +4107,22 @@ impl RuntimeThreadManager {
+         config: &Config,
+         thread: &ThreadRecord,
+     ) -> Result<ResolvedRuntimeRoute> {
++        // The Runtime turn carries its own resolved route into the engine, so
++        // this is the authoritative place to pin the conversation. OpenCode
++        // does the same with `x-session-affinity: <sessionID>`
++        // (packages/opencode/src/session/llm/request.ts).
++        let mut scoped_config = None;
++        let config = if thread.id.trim().is_empty() {
++            config
++        } else {
++            let scoped = scoped_config.insert(config.clone());
++            scoped
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| thread.id.clone());
++            scoped
++        };
+         let provider_identity = self.provider_identity_for_thread(config, thread)?;
+         if !thread.model.trim().eq_ignore_ascii_case("auto") {
+             return resolve_runtime_thread_route_for_identity(
+@@ -14610,6 +14626,19 @@ impl RuntimeThreadManager {
+                 cfg_snapshot.extra_trusted_paths.push(path.clone());
+             }
+         }
++        // Pin this conversation to one upstream for the whole turn. `start_turn`
++        // rebuilds the HTTP client from this snapshot (route.preflight_async),
++        // so the header has to live here rather than only on the engine-level
++        // config. OpenCode pins the same way with
++        // `x-session-affinity: <sessionID>` in
++        // packages/opencode/src/session/llm/request.ts.
++        if let Some(affinity) = Some(thread.id.trim()).filter(|id| !id.is_empty()) {
++            cfg_snapshot
++                .http_headers
++                .get_or_insert_with(HashMap::new)
++                .entry("x-session-affinity".to_string())
++                .or_insert_with(|| affinity.to_string());
++        }
+         // Optional per-turn provider override: routes this turn only. The
+         // saved thread keeps its provider; `route_thread` is the view the
+         // route, fingerprint and turn receipt are resolved from.

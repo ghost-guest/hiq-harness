@@ -12,6 +12,13 @@ members = [
     "crates/cli",
     "crates/desktop",
     "crates/harnessd",
+    "crates/hiq-proxy",
+    "crates/hiq-capabilities",
+    "crates/hiq-memory-mcp",
+    "crates/hiq-tools-mcp",
+    "crates/hiq-gateway",
+    "crates/orbit-dim-bridge",
+    "crates/hiq-external-runner",
 ]
 
 [workspace.package]
@@ -29,6 +36,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "sync", "time"] }
 clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 
 [profile.release]
 opt-level = 3

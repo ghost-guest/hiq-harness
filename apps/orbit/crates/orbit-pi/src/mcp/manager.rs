@@ -7,11 +7,6 @@
 //! `pi mcp list --json` probe into per-server runtime state. Connection
 //! testing, tool discovery, and reconnection are therefore always Pi's
 //! answer, never an Orbit approximation.
-// 改造：MCP 探测（`probe_with_agent_dir` 等）已改成零进程实现 ——
-// harness 内核没有 pi 那种「外部运行时持有 MCP 连接」的模型，
-// 探测结果恒为默认值。原本解析探测输出的代码因此没有调用点，
-// 保留作对照。有意的死代码。
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -19,12 +14,14 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 use super::config::{self, SecretUpdate};
+use super::dima;
 use super::secrets::McpSecrets;
 use super::{
     McpError, McpExposure, McpScope, McpServer, McpServerDef, McpServerRuntime, McpServerStatus,
+    McpTransport, MASK,
 };
 
 /// Upper bound on one `pi mcp list --json` probe. Pi's own per-server request
@@ -43,6 +40,13 @@ const PROBE_STDERR_CAP: usize = 8 * 1024;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct McpProbe {
     pub servers: Vec<McpProbeServer>,
+    /// Dima's probe also returns the full server list and each redacted
+    /// configuration, so the manager can replace its catalog in the same
+    /// completion. Pi's legacy probe leaves this empty.
+    pub definitions: Vec<McpServer>,
+    /// `true` means `definitions` is the complete catalog, including an empty
+    /// one. Pi's legacy probe leaves this false.
+    pub definitions_authoritative: bool,
     /// Pi's own config parse errors.
     pub errors: Vec<String>,
     /// Pi's note about ignored project config (untrusted project).
@@ -73,10 +77,20 @@ pub(crate) struct McpDraft {
     pub def: McpServerDef,
     /// Literal secrets the form collected; stored before the config write.
     pub new_secrets: Vec<SecretUpdate>,
+    /// Dima hides stored argv values. `true` replaces the argument vector;
+    /// `false` keeps it while editing.
+    pub replace_args: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Pi,
+    Dima,
 }
 
 /// The MCP domain state the app holds. One instance lives on `OrbitApp`.
 pub(crate) struct McpManager {
+    backend: Backend,
     home: PathBuf,
     workspace: Option<PathBuf>,
     global_path: PathBuf,
@@ -105,13 +119,15 @@ pub(crate) struct McpManager {
 impl McpManager {
     /// Load the manager for `workspace` from the real user directories.
     pub(crate) fn load(workspace: Option<&Path>) -> Self {
-        Self::load_in(&crate::platform::home_dir(), workspace)
+        Self::load_dima_in(&crate::platform::home_dir(), workspace)
     }
 
-    /// Explicit-home constructor — the seam the tests drive.
+    /// Explicit-home Pi constructor — retained for the legacy parser and its
+    /// regression tests. Production never calls this.
     pub(crate) fn load_in(home: &Path, workspace: Option<&Path>) -> Self {
         let metadata = McpMetadata::load(home.join(".orbit-pi").join("mcp-metadata.json"));
         let mut manager = Self {
+            backend: Backend::Pi,
             home: home.to_path_buf(),
             workspace: workspace.map(Path::to_path_buf),
             global_path: home.join(".pi").join("agent").join("mcp.json"),
@@ -133,6 +149,37 @@ impl McpManager {
         manager
     }
 
+    /// Dima-backed constructor used by the desktop app. It deliberately does
+    /// no IPC: the first probe fills the catalog off the UI thread.
+    pub(crate) fn load_dima_in(home: &Path, workspace: Option<&Path>) -> Self {
+        let metadata = McpMetadata::load(home.join(".orbit-pi").join("mcp-metadata.json"));
+        let mut manager = Self {
+            backend: Backend::Dima,
+            home: home.to_path_buf(),
+            workspace: workspace.map(Path::to_path_buf),
+            global_path: PathBuf::from("Dima · 用户配置"),
+            project_path: workspace.map(|_| PathBuf::from("Dima · 项目配置")),
+            servers: Vec::new(),
+            runtime: HashMap::new(),
+            errors: Vec::new(),
+            probe_errors: Vec::new(),
+            note: None,
+            auto_enable_codemode: None,
+            loading: false,
+            probe_inflight: false,
+            last_probed: None,
+            secrets: McpSecrets::load_from(super::secrets::default_path_for(home)),
+            metadata,
+            fingerprint: 0,
+        };
+        manager.refresh();
+        manager
+    }
+
+    pub(crate) fn is_dima(&self) -> bool {
+        self.backend == Backend::Dima
+    }
+
     /// Point the manager at a new workspace (project scope follows it) and
     /// re-read the files.
     pub(crate) fn set_workspace(&mut self, workspace: Option<&Path>) {
@@ -141,6 +188,15 @@ impl McpManager {
             return;
         }
         self.workspace = next;
+        if self.is_dima() {
+            self.servers.clear();
+            self.runtime.clear();
+            self.project_path = self
+                .workspace
+                .as_ref()
+                .map(|_| PathBuf::from("Dima · 项目配置"));
+            self.fingerprint = 0;
+        }
         self.refresh();
     }
 
@@ -151,6 +207,16 @@ impl McpManager {
         // same Refresh the page exposes for its config files.
         self.secrets.reload();
         self.metadata.reload();
+        if self.is_dima() {
+            for server in &mut self.servers {
+                server.description = self.metadata.description_for(
+                    server.scope,
+                    self.workspace.as_deref(),
+                    &server.name,
+                );
+            }
+            return;
+        }
         let load = config::load(&self.home, self.workspace.as_deref());
         self.global_path = load.global_path;
         self.project_path = load.project_path;
@@ -302,6 +368,25 @@ impl McpManager {
             .map(|error| self.secrets.redact(error))
             .collect();
 
+        if probe.definitions_authoritative {
+            let mut definitions = probe.definitions;
+            for server in &mut definitions {
+                server.description = self.metadata.description_for(
+                    server.scope,
+                    self.workspace.as_deref(),
+                    &server.name,
+                );
+            }
+            self.servers = definitions;
+            self.fingerprint = dima_fingerprint(&self.servers);
+            let names: BTreeSet<String> = self
+                .servers
+                .iter()
+                .map(|server| server.name.clone())
+                .collect();
+            self.runtime.retain(|name, _| names.contains(name));
+        }
+
         if let Some(fatal) = probe.fatal {
             let fatal = self.secrets.redact(&fatal);
             self.probe_errors.insert(0, fatal.clone());
@@ -351,11 +436,115 @@ impl McpManager {
         );
     }
 
-    /// Add or update a server. Secrets are stored first so a successful
-    /// config write can never reference a value that was not saved; a failed
-    /// config write leaves the previous file (and the orphaned secret, which
-    /// pruning removes later) untouched.
     pub(crate) fn define(&mut self, draft: &McpDraft) -> Result<(), McpError> {
+        if self.is_dima() {
+            return self.define_dima(draft);
+        }
+        self.define_pi(draft)
+    }
+
+    fn define_dima(&mut self, draft: &McpDraft) -> Result<(), McpError> {
+        config::validate_name(&draft.name).map_err(McpError::InvalidConfiguration)?;
+        validate_dima_def(&draft.name, &draft.def).map_err(McpError::InvalidConfiguration)?;
+        if draft.scope == McpScope::Plugin {
+            return Err(McpError::InvalidConfiguration(
+                "Plugin MCP servers are read-only".into(),
+            ));
+        }
+        let workspace = self.workspace.clone().ok_or_else(|| {
+            McpError::InvalidConfiguration(tr!("mcp.error_project_without_workspace"))
+        })?;
+        let (original_name, original_scope, original) = match &draft.original {
+            Some((name, scope)) => (Some(name.clone()), Some(*scope), self.server(name).cloned()),
+            None => (None, None, None),
+        };
+
+        let mut moved = false;
+        if let (Some(from), Some(original)) = (original_scope, original.as_ref()) {
+            if from != draft.scope {
+                let from_version = original
+                    .dima
+                    .as_ref()
+                    .and_then(|info| info.revision.clone())
+                    .ok_or_else(|| {
+                        McpError::ConfigurationSyncFailed(
+                            "Dima did not return a source revision for this server".into(),
+                        )
+                    })?;
+                let to_version = dima::revision(&workspace, draft.scope)?;
+                dima::move_scope(
+                    &workspace,
+                    &draft.name,
+                    from,
+                    draft.scope,
+                    &from_version,
+                    &to_version,
+                )?;
+                moved = true;
+            }
+        }
+
+        if let Some(original) = original.as_ref() {
+            let revision = (!moved)
+                .then(|| {
+                    original
+                        .dima
+                        .as_ref()
+                        .and_then(|info| info.revision.clone())
+                })
+                .flatten()
+                .or_else(|| dima::revision(&workspace, draft.scope).ok())
+                .ok_or_else(|| {
+                    McpError::ConfigurationSyncFailed(
+                        "Dima did not return a source revision for this server".into(),
+                    )
+                })?;
+            let patch = dima_patch(original, draft);
+            if patch.as_object().is_some_and(|patch| !patch.is_empty()) {
+                dima::update(&workspace, &draft.name, draft.scope, &revision, patch)?;
+            }
+        } else {
+            let expected = dima::revision(&workspace, draft.scope)?;
+            let configuration = dima_configuration(&draft.def, draft.scope);
+            dima::save(
+                &workspace,
+                &draft.name,
+                draft.scope,
+                &expected,
+                configuration,
+            )?;
+        }
+        if let Some(original_name) = original_name.as_ref() {
+            if original_name != &draft.name {
+                let revision = dima::revision(&workspace, original_scope.unwrap_or(draft.scope))?;
+                dima::remove(
+                    &workspace,
+                    original_name,
+                    original_scope.unwrap_or(draft.scope),
+                    &revision,
+                )?;
+            }
+        }
+        self.metadata.set(
+            draft.scope,
+            self.workspace.as_deref(),
+            &draft.name,
+            draft.description.as_deref(),
+        )?;
+        if let Some((old_name, old_scope)) = &draft.original {
+            if old_name != &draft.name || *old_scope != draft.scope {
+                let _ = self
+                    .metadata
+                    .remove(*old_scope, self.workspace.as_deref(), old_name);
+            }
+        }
+        self.log_event("config_updated", "");
+        Ok(())
+    }
+
+    /// Add or update a server in Pi's legacy files. Secrets are stored first
+    /// so a successful config write can never reference an unsaved value.
+    fn define_pi(&mut self, draft: &McpDraft) -> Result<(), McpError> {
         config::validate_name(&draft.name).map_err(McpError::InvalidConfiguration)?;
         config::validate_def(&draft.name, &draft.def).map_err(McpError::InvalidConfiguration)?;
         for update in &draft.new_secrets {
@@ -413,6 +602,44 @@ impl McpManager {
     /// Remove a server and prune the Orbit-generated secrets only it
     /// referenced.
     pub(crate) fn remove(&mut self, name: &str) -> Result<(), McpError> {
+        if self.is_dima() {
+            return self.remove_dima(name);
+        }
+        self.remove_pi(name)
+    }
+
+    fn remove_dima(&mut self, name: &str) -> Result<(), McpError> {
+        let server = self
+            .server(name)
+            .cloned()
+            .ok_or_else(|| McpError::ServerNotFound(name.to_string()))?;
+        if server.scope == McpScope::Plugin {
+            return Err(McpError::InvalidConfiguration(
+                "Plugin MCP servers are read-only".into(),
+            ));
+        }
+        let workspace = self.workspace.clone().ok_or_else(|| {
+            McpError::InvalidConfiguration(tr!("mcp.error_project_without_workspace"))
+        })?;
+        let revision = server
+            .dima
+            .as_ref()
+            .and_then(|info| info.revision.clone())
+            .or_else(|| dima::revision(&workspace, server.scope).ok())
+            .ok_or_else(|| {
+                McpError::ConfigurationSyncFailed("Dima returned no MCP revision".into())
+            })?;
+        dima::remove(&workspace, name, server.scope, &revision)?;
+        let _ = self
+            .metadata
+            .remove(server.scope, self.workspace.as_deref(), name);
+        self.servers.retain(|server| server.name != name);
+        self.runtime.remove(name);
+        self.log_event("server_removed", "");
+        Ok(())
+    }
+
+    fn remove_pi(&mut self, name: &str) -> Result<(), McpError> {
         let server = self
             .server(name)
             .cloned()
@@ -449,6 +676,58 @@ impl McpManager {
     }
 
     pub(crate) fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<(), McpError> {
+        if self.is_dima() {
+            return self.set_enabled_dima(name, enabled);
+        }
+        self.set_enabled_pi(name, enabled)
+    }
+
+    fn set_enabled_dima(&mut self, name: &str, enabled: bool) -> Result<(), McpError> {
+        let server = self
+            .server(name)
+            .cloned()
+            .ok_or_else(|| McpError::ServerNotFound(name.to_string()))?;
+        if server.scope == McpScope::Plugin {
+            return Err(McpError::InvalidConfiguration(
+                "Plugin MCP servers are read-only".into(),
+            ));
+        }
+        if server.def.enabled == enabled {
+            return Ok(());
+        }
+        let workspace = self.workspace.clone().ok_or_else(|| {
+            McpError::InvalidConfiguration(tr!("mcp.error_project_without_workspace"))
+        })?;
+        let revision = server
+            .dima
+            .as_ref()
+            .and_then(|info| info.revision.clone())
+            .or_else(|| dima::revision(&workspace, server.scope).ok())
+            .ok_or_else(|| {
+                McpError::ConfigurationSyncFailed("Dima returned no MCP revision".into())
+            })?;
+        dima::set_enabled(&workspace, name, server.scope, &revision, enabled)?;
+        if let Some(server) = self.servers.iter_mut().find(|server| server.name == name) {
+            server.def.enabled = enabled;
+        }
+        if !enabled {
+            let runtime = self.runtime.entry(name.to_string()).or_default();
+            runtime.status = McpServerStatus::Disabled;
+            runtime.tools.clear();
+            runtime.error = None;
+        }
+        self.log_event(
+            if enabled {
+                "server_enabled"
+            } else {
+                "server_disabled"
+            },
+            "",
+        );
+        Ok(())
+    }
+
+    fn set_enabled_pi(&mut self, name: &str, enabled: bool) -> Result<(), McpError> {
         let server = self
             .server(name)
             .cloned()
@@ -475,10 +754,36 @@ impl McpManager {
         stamp == self.fingerprint
     }
 
+    /// Dima owns live MCP connections and reloads its catalog without
+    /// restarting the bridge process. Only the legacy Pi backend needs the
+    /// session-preserving process swap.
+    pub(crate) fn requires_restart(&self) -> bool {
+        self.backend == Backend::Pi
+    }
+
     /// The config files' current hash without mutating any state. The MCP
     /// page polls this (cheaply) to notice edits made outside Orbit.
     pub(crate) fn disk_fingerprint(&self) -> u64 {
+        if self.is_dima() {
+            return self.fingerprint;
+        }
         config::fingerprint(&self.home, self.workspace.as_deref())
+    }
+
+    pub(crate) fn config_label(&self) -> String {
+        if self.is_dima() {
+            "Dima 用户配置".into()
+        } else {
+            mcp_dir_label(&self.global_path)
+        }
+    }
+
+    pub(crate) fn project_config_label(&self) -> Option<String> {
+        if self.is_dima() {
+            self.workspace.as_ref().map(|_| "Dima 项目配置".into())
+        } else {
+            self.project_path.as_deref().map(mcp_dir_label)
+        }
     }
 
     /// Scrub known secret values from any text before display or logging.
@@ -489,33 +794,100 @@ impl McpManager {
 
 // ── the probe ──────────────────────────────────────────────────────────────
 
+/// Query Dima's catalog, redacted configurations, live connection snapshots,
+/// and tools in one bridge invocation. Blocking: call on the background
+/// executor.
+pub(crate) fn probe_dima(workspace: &Path) -> McpProbe {
+    match dima::probe(workspace) {
+        Ok(probe) => McpProbe {
+            servers: probe.runtime,
+            definitions: probe.servers,
+            definitions_authoritative: true,
+            errors: probe.errors,
+            note: None,
+            fatal: None,
+        },
+        Err(error) => McpProbe {
+            fatal: Some(error.user_message()),
+            ..McpProbe::default()
+        },
+    }
+}
+
 /// Run `pi mcp list --json` in `workspace` with Orbit's secrets in the
 /// environment. Blocking: call it on `cx.background_executor()`.
 pub(crate) fn probe(workspace: &Path, env: &[(String, String)]) -> McpProbe {
     probe_with_agent_dir(workspace, env, None)
 }
 
-/// [`probe`] with an explicit `PI_CODING_AGENT_DIR`.
-///
-/// **改造说明**：上游 spawn `pi mcp list --json` 读它的 MCP 服务器清单。
-/// harness 内核没有 MCP 子命令，也没有扩展机制，所以这里不启动任何进程，
-/// 直接报告「无 MCP 服务器」。
-///
-/// 这一点很关键：改造初期这个探测每个心跳都会跑一次，若仍去 spawn
-/// `pi_binary()`（那时它被错指成自身路径），就会不断自我复制，
-/// Dock 里堆出几十个图标。**这里必须保持零进程。**
+/// [`probe`] with an explicit `PI_CODING_AGENT_DIR`. The live test drives a
+/// throwaway configuration through the real pi CLI without touching the
+/// user's store; production callers pass `None` and follow the environment.
 pub(crate) fn probe_with_agent_dir(
-    _workspace: &Path,
-    _env: &[(String, String)],
-    _agent_dir: Option<&Path>,
+    workspace: &Path,
+    env: &[(String, String)],
+    agent_dir: Option<&Path>,
 ) -> McpProbe {
-    McpProbe::default()
+    let mut command = pi_mcp_command(&["mcp", "list", "--json"], workspace, env);
+    if let Some(dir) = agent_dir {
+        command.env("PI_CODING_AGENT_DIR", dir);
+    }
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return McpProbe {
+                fatal: Some(tr!("mcp.error_pi_spawn", detail = err.to_string())),
+                ..McpProbe::default()
+            };
+        }
+    };
+    let (stdout, stderr, timed_out, _) = drain_child(&mut child, PROBE_TIMEOUT, None);
+    if timed_out {
+        return McpProbe {
+            fatal: Some(tr!("mcp.error_probe_timeout")),
+            ..McpProbe::default()
+        };
+    }
+    let text = String::from_utf8_lossy(&stdout);
+    if text.trim().is_empty() {
+        // `pi mcp list` exits 1 when a server fails but still prints JSON; an
+        // empty stdout means the command itself refused to run.
+        let detail = String::from_utf8_lossy(&stderr);
+        let detail = detail.trim();
+        return McpProbe {
+            fatal: Some(if detail.is_empty() {
+                tr!("mcp.error_probe_empty")
+            } else {
+                tr!("mcp.error_probe_failed", detail = truncate(detail, 400))
+            }),
+            ..McpProbe::default()
+        };
+    }
+    match parse_probe_json(&text) {
+        Ok((servers, errors, note)) => McpProbe {
+            servers,
+            errors,
+            note,
+            fatal: None,
+            ..McpProbe::default()
+        },
+        Err(detail) => McpProbe {
+            fatal: Some(tr!("mcp.error_probe_parse", detail = detail)),
+            ..McpProbe::default()
+        },
+    }
 }
 
 /// The shared `pi mcp <args>` invocation: the resolved binary, an augmented
 /// `PATH` (a bundled `.app` lacks `node`), quiet non-interactive env, and
 /// Orbit's secret values so `${NAME}` references resolve exactly as they do
 /// in a session.
+///
+/// No `--approve` / `--no-approve`: `pi mcp` rejects both ("Unknown option"),
+/// and placed before `mcp` they turn the call into a prompt run. Pi applies its
+/// own project-trust rule to `.pi/mcp.json`; Orbit's trust decision only picks
+/// which secrets the caller passes in `env`.
 fn pi_mcp_command(args: &[&str], workspace: &Path, env: &[(String, String)]) -> Command {
     let bin = orbit_rpc::pi_binary();
     let mut command = Command::new(&bin);
@@ -799,6 +1171,225 @@ fn truncate(text: &str, max: usize) -> String {
     out
 }
 
+fn mcp_dir_label(path: &Path) -> String {
+    path.parent()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn dima_fingerprint(servers: &[McpServer]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for server in servers {
+        server.name.hash(&mut hasher);
+        server.scope.hash(&mut hasher);
+        server.def.enabled.hash(&mut hasher);
+        server
+            .dima
+            .as_ref()
+            .and_then(|info| info.revision.as_deref())
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Build the full configuration for a new Dima entry. Project entries start
+/// disabled, matching Dima's own settings page and its "project servers stay
+/// disabled until enabled locally" contract.
+fn dima_configuration(def: &McpServerDef, scope: McpScope) -> Value {
+    let enabled = scope == McpScope::Global && def.enabled;
+    match &def.transport {
+        McpTransport::Stdio {
+            command,
+            args,
+            env,
+            cwd,
+        } => {
+            let mut configuration = json!({
+                "type": "stdio",
+                "command": command,
+                "args": args,
+                "env": literal_secrets(env),
+                "enabled": enabled,
+            });
+            if let Some(cwd) = cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+                configuration["cwd"] = Value::String(cwd.to_string());
+            }
+            if let Some(timeout) = def.timeout {
+                configuration["timeout"] = timeout.into();
+            }
+            configuration
+        }
+        McpTransport::StreamableHttp { url, headers } => {
+            let mut configuration = json!({
+                "type": "http",
+                "url": url,
+                "headers": literal_secrets(headers),
+                "enabled": enabled,
+            });
+            if let Some(oauth) = &def.oauth {
+                configuration["oauth"] = oauth_json(oauth);
+            }
+            if let Some(timeout) = def.timeout {
+                configuration["timeout"] = timeout.into();
+            }
+            configuration
+        }
+    }
+}
+
+/// Dima accepts `${NAME}` references anywhere in a URL and resolves them at
+/// connection time. Pi's stricter validator rejects those URLs, so the Dima
+/// backend validates the parts Dima actually requires instead of reusing it.
+fn validate_dima_def(name: &str, def: &McpServerDef) -> Result<(), String> {
+    config::validate_name(name)?;
+    match &def.transport {
+        McpTransport::Stdio { command, cwd, .. } => {
+            if command.trim().is_empty() {
+                return Err(tr!("mcp.error_command_required"));
+            }
+            if command.contains('\0') {
+                return Err(tr!("mcp.error_command_invalid"));
+            }
+            if cwd.as_deref().is_some_and(|cwd| cwd.contains('\0')) {
+                return Err(tr!("mcp.error_cwd_invalid"));
+            }
+        }
+        McpTransport::StreamableHttp { url, .. } => {
+            if !url.contains("${") {
+                config::validate_url(url)?;
+            }
+        }
+    }
+    if def.timeout == Some(0) {
+        return Err(tr!("mcp.error_timeout_positive"));
+    }
+    Ok(())
+}
+
+/// Sparse Dima patch for an edit. Values Dima did not return must be omitted
+/// (keep), never rounded through an empty placeholder.
+fn dima_patch(original: &McpServer, draft: &McpDraft) -> Value {
+    let mut patch = Map::new();
+    let original_info = original.dima.as_ref();
+    match (&original.def.transport, &draft.def.transport) {
+        (
+            McpTransport::Stdio {
+                command: old_command,
+                env: old_env,
+                ..
+            },
+            McpTransport::Stdio {
+                command, args, env, ..
+            },
+        ) => {
+            if command != old_command {
+                patch.insert("command".into(), Value::String(command.clone()));
+            }
+            if draft.replace_args {
+                patch.insert(
+                    "args".into(),
+                    Value::Array(args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            let env_patch = secret_patch(old_env, env, original_info.map(|info| &info.env_names));
+            if !env_patch.is_empty() {
+                patch.insert("env".into(), Value::Object(env_patch));
+            }
+        }
+        (
+            McpTransport::StreamableHttp {
+                url: old_url,
+                headers: old_headers,
+            },
+            McpTransport::StreamableHttp { url, headers },
+        ) => {
+            if url != old_url {
+                patch.insert("url".into(), Value::String(url.clone()));
+            }
+            let header_patch = secret_patch(
+                old_headers,
+                headers,
+                original_info.map(|info| &info.header_names),
+            );
+            if !header_patch.is_empty() {
+                patch.insert("headers".into(), Value::Object(header_patch));
+            }
+            match (&original.def.oauth, &draft.def.oauth) {
+                (None, Some(oauth)) => {
+                    let mut action = oauth_json(oauth);
+                    action["action"] = Value::String("set".into());
+                    patch.insert("oauth".into(), action);
+                }
+                (Some(old), Some(oauth)) if old != oauth => {
+                    let mut action = oauth_json(oauth);
+                    action["action"] = Value::String("set".into());
+                    patch.insert("oauth".into(), action);
+                }
+                (Some(_), None) => {
+                    patch.insert("oauth".into(), json!({"action": "remove"}));
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Value::Object(patch)
+}
+
+fn oauth_json(oauth: &super::McpOAuth) -> Value {
+    let mut value = json!({});
+    value["clientId"] = oauth
+        .client_id
+        .clone()
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    value["callbackPort"] = oauth.callback_port.map(Into::into).unwrap_or(Value::Null);
+    value["scopes"] = oauth
+        .scope
+        .clone()
+        .map(Value::String)
+        .unwrap_or(Value::Null);
+    value
+}
+
+fn literal_secrets(values: &BTreeMap<String, String>) -> Map<String, Value> {
+    values
+        .iter()
+        .filter(|(_, value)| value.as_str() != MASK)
+        .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+        .collect()
+}
+
+/// Dima patches an environment/header map by name: absent keeps the stored
+/// value, a string sets it, and `null` removes it. The form renders stored
+/// names with [`MASK`], so an unchanged mask must stay absent.
+fn secret_patch(
+    old: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+    original_names: Option<&Vec<String>>,
+) -> Map<String, Value> {
+    let mut patch = Map::new();
+    let old_names: BTreeSet<&str> = original_names
+        .map(|names| names.iter().map(String::as_str).collect())
+        .unwrap_or_else(|| old.keys().map(String::as_str).collect());
+    for (name, value) in current {
+        if value != MASK {
+            patch.insert(name.clone(), Value::String(value.clone()));
+        } else if !old_names.contains(name.as_str()) {
+            // A new field cannot have a stored value; an untouched mask from
+            // a stale form is safer ignored than written literally.
+            continue;
+        }
+    }
+    for name in old_names {
+        if !current.contains_key(name) {
+            patch.insert(name.to_string(), Value::Null);
+        }
+    }
+    patch
+}
+
 /// Ask the child to exit before the hard kill. Pi closes its stdio MCP
 /// servers' process groups on a graceful shutdown; a bare `kill` would leave
 /// them orphaned. Non-Unix falls back to `kill` (TerminateProcess).
@@ -1017,6 +1608,7 @@ mod tests {
             description: Some(format!("{name} description")),
             def: stdio_def(command),
             new_secrets: Vec::new(),
+            replace_args: true,
         }
     }
 
@@ -1293,6 +1885,8 @@ mod tests {
                 resource_templates: 0,
                 error: Some("stderr said topsecretvalue".into()),
             }],
+            definitions: Vec::new(),
+            definitions_authoritative: false,
             errors: vec!["bad entry with topsecretvalue".into()],
             note: Some("project not trusted".into()),
             fatal: None,
@@ -1438,6 +2032,18 @@ process.stdin.on('data', (chunk) => {
   }
 });
 "#;
+
+    /// `pi mcp` accepts no project-trust flag: pi 1.6 answers
+    /// `Unknown option --approve` and every probe/login/logout fails.
+    #[test]
+    fn pi_mcp_command_passes_no_project_trust_flag() {
+        let command = pi_mcp_command(&["mcp", "list", "--json"], Path::new("."), &[]);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["mcp", "list", "--json"]);
+    }
 
     /// Live end-to-end: a config Orbit wrote is read back and connected by
     /// the real installed pi (`pi mcp list --json`), and the probe result

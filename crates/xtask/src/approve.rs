@@ -42,7 +42,13 @@ pub fn run(engine: &str, home: &str) -> Result<()> {
     let base = format!("http://127.0.0.1:{port}");
     let log = std::fs::File::create("/tmp/probe-approval-engine.log")?;
     let mut child: Child = Command::new(engine)
-        .args(["app-server", "--http", "--insecure-no-auth", "--port", &port.to_string()])
+        .args([
+            "app-server",
+            "--http",
+            "--insecure-no-auth",
+            "--port",
+            &port.to_string(),
+        ])
         .env("CODEWHALE_HOME", home)
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
@@ -52,7 +58,10 @@ pub fn run(engine: &str, home: &str) -> Result<()> {
     let result = (|| -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if call(&base, "GET", "/healthz", None).map(|(c, _)| c == 200).unwrap_or(false) {
+            if call(&base, "GET", "/healthz", None)
+                .map(|(c, _)| c == 200)
+                .unwrap_or(false)
+            {
                 break;
             }
             if Instant::now() > deadline {
@@ -72,7 +81,11 @@ pub fn run(engine: &str, home: &str) -> Result<()> {
                 "model": std::env::var("HARNESS_MODEL").unwrap_or_else(|_| "auto/deepseek-v4.1-flash".into()),
             })),
         )?;
-        let tid = thread.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let tid = thread
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         if code != 201 || tid.is_empty() {
             bail!("create thread → {code} {thread}");
         }
@@ -81,26 +94,53 @@ pub fn run(engine: &str, home: &str) -> Result<()> {
         let rx = subscribe(&base, &tid)?;
         std::thread::sleep(Duration::from_secs(1));
 
-        let (code, _) = call(&base, "POST", &format!("/v1/threads/{tid}/turns"), Some(&json!({ "prompt": "运行 echo hi" })))?;
+        let (code, _) = call(
+            &base,
+            "POST",
+            &format!("/v1/threads/{tid}/turns"),
+            Some(&json!({ "prompt": "运行 echo hi" })),
+        )?;
         if code != 200 && code != 201 {
             bail!("start turn → {code}");
         }
 
         let approval = wait_for(&rx, 60.0, |ev| {
-            ev.get("kind").and_then(Value::as_str).map(|k| k.contains("approval")).unwrap_or(false)
+            ev.get("kind")
+                .and_then(Value::as_str)
+                .map(|k| k.contains("approval"))
+                .unwrap_or(false)
         })
         .ok_or_else(|| anyhow!("no approval.required arrived (auto_approve off?)"))?;
 
         let pl = approval.get("payload").cloned().unwrap_or(Value::Null);
-        let aid = pl.get("approval_id").or_else(|| pl.get("id")).and_then(Value::as_str).unwrap_or_default().to_string();
-        let tool = pl.get("tool_name").and_then(Value::as_str).unwrap_or_default().to_string();
-        let cmd = pl.get("input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or_default().to_string();
+        let aid = pl
+            .get("approval_id")
+            .or_else(|| pl.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let tool = pl
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let cmd = pl
+            .get("input")
+            .and_then(|i| i.get("command"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         println!("approval: id={aid} tool={tool} command={cmd:?}");
         if aid.is_empty() || tool.is_empty() || cmd.is_empty() {
             bail!("the event is missing id/tool/command — this is what broke the channel before");
         }
 
-        let (code, body) = call(&base, "POST", &format!("/v1/approvals/{aid}"), Some(&json!({ "decision": "deny" })))?;
+        let (code, body) = call(
+            &base,
+            "POST",
+            &format!("/v1/approvals/{aid}"),
+            Some(&json!({ "decision": "deny" })),
+        )?;
         println!("POST /v1/approvals/{aid} {{'decision':'deny'}} → {code}");
         if code != 200 {
             bail!("engine refused the denial (wrong id or wrong word?): {body}");
@@ -135,11 +175,15 @@ fn subscribe(base: &str, tid: &str) -> Result<Receiver<Value>> {
     let (tx, rx) = channel();
     let url = format!("{base}/v1/threads/{tid}/events");
     std::thread::spawn(move || {
-        let Ok(resp) = reqwest::blocking::get(url) else { return };
+        let Ok(resp) = reqwest::blocking::get(url) else {
+            return;
+        };
         let reader = BufReader::new(resp);
         for line in reader.lines() {
             let Ok(line) = line else { break };
-            let Some(data) = line.strip_prefix("data:") else { continue };
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
             if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
                 if tx.send(v).is_err() {
                     break;

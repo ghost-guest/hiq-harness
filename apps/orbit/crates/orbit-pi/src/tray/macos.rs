@@ -109,7 +109,7 @@ fn create(labels: &TrayLabels, mtm: MainThreadMarker) -> Icon {
     if let Some(button) = item.button(mtm) {
         match template_image().or_else(|| app_icon(mtm)) {
             Some(image) => button.setImage(Some(&image)),
-            None => button.setTitle(&NSString::from_str("Orbit")),
+            None => button.setTitle(&NSString::from_str("HIQ")),
         }
     }
     set_tooltip(&item, &labels.tooltip, mtm);

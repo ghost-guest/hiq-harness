@@ -1,12 +1,12 @@
-//! Orbit Pi — a native desktop workbench for the pi coding agent.
+//! HIQ — a native desktop workbench for the Dima coding agent.
 //!
-//! Pure Rust on GPUI; the agent runtime is the `pi` CLI spoken to over its
-//! JSONL RPC protocol (see `crates/orbit-rpc`). Quit with cmd-q.
+//! Pure Rust on GPUI; the agent runtime is Dima's App Server spoken to through
+//! the `orbit-dim-bridge` JSONL adapter (see `crates/orbit-rpc`). Quit with cmd-q.
 
 // Windows release builds are GUI applications: this sets the PE subsystem to
-// `WINDOWS`, so double-clicking `orbit-pi.exe` (or the installer launching it)
-// never spawns a console window. Debug builds keep the console so `eprintln!`
-// diagnostics stay visible while developing.
+// `WINDOWS`, so double-clicking the HIQ executable never spawns a console
+// window. Debug builds keep the console so `eprintln!` diagnostics stay visible
+// while developing.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 // Compile every `locales/<locale>.yml` into the binary and make `en` the
@@ -68,6 +68,7 @@ mod gh;
 mod gh_templates;
 mod git;
 mod git_accounts;
+mod git_activity;
 mod git_ops;
 mod git_panel;
 mod hidden_models;
@@ -88,31 +89,40 @@ mod notifications;
 mod onboarding;
 mod palette_recents;
 mod pi_install;
-mod pi_update;
 mod pins;
 mod platform;
+mod session_order;
 // Frame-time sampling for the render baseline. Debug builds only: a release
 // binary must not carry a frame hook or a recorder.
 #[cfg(debug_assertions)]
 mod perf;
 mod permissions;
 mod plugins;
+mod project_trust;
+mod provider_accounts;
 mod providers;
 mod quota;
 mod quota_hidden;
 mod recent_models;
+mod remote_hosts;
+mod remote_sessions;
 mod repository_clone;
 mod review;
 mod rewind;
 mod rewind_picker;
+mod right_dock;
+mod rpc_patches;
+mod server_clone;
 mod session_defaults;
 mod session_retention;
 mod sessions;
 mod shimmer;
 mod sidepane;
 mod skills;
+mod spellcheck;
 mod subagent;
 mod subagent_file;
+mod subagent_log;
 mod subagents;
 mod terminal;
 mod theme;
@@ -121,10 +131,14 @@ mod transcript;
 mod transcript_view;
 mod tray;
 mod turn_review;
+mod ui;
 mod updater;
 mod usage;
+mod version_utils;
 mod wallpaper;
+mod wallpaper_builtin;
 mod wallpaper_fx;
+mod wallpaper_library;
 mod watch;
 mod widgets;
 mod window_state;
@@ -243,6 +257,9 @@ actions!(switch_keys, [SwitchToggle]);
 // Enter/Space open that child's log, Escape closes it (and otherwise falls
 // through to the global abort).
 actions!(subagent_keys, [SubagentRowToggle, SubagentRowClose]);
+// A transcript activity disclosure (a group's summary line, a tool row, a
+// thought row), while its focus handle owns the keyboard: Enter/Space fold it.
+actions!(activity_keys, [ActivityToggle]);
 actions!(
     git_list_keys,
     [
@@ -299,9 +316,11 @@ actions!(
     [
         WorkInMenuNext,
         WorkInMenuPrev,
+        WorkInMenuFirst,
+        WorkInMenuLast,
         WorkInMenuConfirm,
-        WorkInMenuClose,
-        WorkInMenuDetails
+        WorkInMenuOpenSubmenu,
+        WorkInMenuClose
     ]
 );
 
@@ -333,7 +352,14 @@ actions!(
 // card and `DialogInput` on its text field).
 actions!(
     dialog_keys,
-    [DialogCancel, DialogConfirm, DialogNext, DialogPrev]
+    [
+        DialogCancel,
+        DialogConfirm,
+        DialogNext,
+        DialogPrev,
+        DialogFirst,
+        DialogLast
+    ]
 );
 
 // Inline ask questionnaire actions (bound to the `AskPanel` context on the
@@ -365,7 +391,8 @@ actions!(queue_edit_keys, [QueueEditConfirm, QueueEditCancel]);
 // Sessions-sidebar keyboard navigation (bound to the `Sidebar` context, which
 // rides the sidebar's focus handle while it is keyboard-focused). Arrow keys
 // move the cursor, Enter activates the row, Escape hands focus back to the
-// composer.
+// composer, and Option+↑/↓ move the row under the cursor — a project header,
+// or a session inside its project (the keyboard twin of dragging a row).
 actions!(
     sidebar_keys,
     [
@@ -374,7 +401,12 @@ actions!(
         SidebarHome,
         SidebarEnd,
         SidebarConfirm,
-        SidebarClose
+        SidebarClose,
+        SidebarMoveRowUp,
+        SidebarMoveRowDown,
+        SidebarOpenRowMenu,
+        SidebarPreviewUp,
+        SidebarPreviewDown
     ]
 );
 
@@ -441,9 +473,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("right", Right, Some("Composer")),
         KeyBinding::new("shift-left", SelectLeft, Some("Composer")),
         KeyBinding::new("shift-right", SelectRight, Some("Composer")),
-        // Text-field conventions: the primary modifier (Cmd on macOS, Ctrl
-        // elsewhere) + Left/Right jumps to the ends of the line (or the
-        // wrapped row); Alt+Left/Right moves word by word.
+        // macOS: Cmd+Left/Right jumps to line ends; Alt+Left/Right moves by word.
         KeyBinding::new("secondary-left", LineLeft, Some("Composer")),
         KeyBinding::new("secondary-right", LineRight, Some("Composer")),
         KeyBinding::new("secondary-shift-left", SelectLineLeft, Some("Composer")),
@@ -536,10 +566,12 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", AccessMenuNext, Some("AccessMenu")),
         // Work-in picker keys — same shape again.
         KeyBinding::new("escape", WorkInMenuClose, Some("WorkInMenu")),
-        KeyBinding::new("space", WorkInMenuDetails, Some("WorkInMenu")),
         KeyBinding::new("enter", WorkInMenuConfirm, Some("WorkInMenu")),
+        KeyBinding::new("right", WorkInMenuOpenSubmenu, Some("WorkInMenu")),
         KeyBinding::new("up", WorkInMenuPrev, Some("WorkInMenu")),
         KeyBinding::new("down", WorkInMenuNext, Some("WorkInMenu")),
+        KeyBinding::new("home", WorkInMenuFirst, Some("WorkInMenu")),
+        KeyBinding::new("end", WorkInMenuLast, Some("WorkInMenu")),
         KeyBinding::new("tab", CloneDialogNext, Some("CloneDialog")),
         KeyBinding::new("shift-tab", CloneDialogPrev, Some("CloneDialog")),
         KeyBinding::new("enter", CloneDialogActivate, Some("CloneDialog")),
@@ -567,6 +599,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", DialogConfirm, Some("DialogInput")),
         KeyBinding::new("up", DialogPrev, Some("DialogSelect")),
         KeyBinding::new("down", DialogNext, Some("DialogSelect")),
+        KeyBinding::new("home", DialogFirst, Some("DialogSelect")),
+        KeyBinding::new("end", DialogLast, Some("DialogSelect")),
         // Inline ask questionnaire keys. Registered after the Composer
         // bindings so Enter answers instead of submitting the composer, and
         // Escape declines instead of aborting the run.
@@ -638,6 +672,18 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("end", SidebarEnd, Some("Sidebar")),
         KeyBinding::new("enter", SidebarConfirm, Some("Sidebar")),
         KeyBinding::new("escape", SidebarClose, Some("Sidebar")),
+        // Option+↑/↓ reorder the row under the cursor — the keyboard path to
+        // what dragging a header or a session row does (issue #143).
+        KeyBinding::new("alt-up", SidebarMoveRowUp, Some("Sidebar")),
+        KeyBinding::new("alt-down", SidebarMoveRowDown, Some("Sidebar")),
+        // The arrows are spent moving the row cursor, so the session preview
+        // scrolls by the page. Nothing else in the sidebar pages.
+        KeyBinding::new("pageup", SidebarPreviewUp, Some("Sidebar")),
+        KeyBinding::new("pagedown", SidebarPreviewDown, Some("Sidebar")),
+        // Shift-F10 / the Menu key open the cursor row's context menu — the
+        // keyboard route to what a right-click opens.
+        KeyBinding::new("shift-f10", SidebarOpenRowMenu, Some("Sidebar")),
+        KeyBinding::new("menu", SidebarOpenRowMenu, Some("Sidebar")),
         // `j`/`k` move the row cursor too, but only while no text field is
         // focused: the sidebar's search input sits inside this context, and a
         // plain letter binding would otherwise swallow what the user types.
@@ -663,6 +709,22 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", SubagentRowToggle, Some("SubagentRow")),
         KeyBinding::new("space", SubagentRowToggle, Some("SubagentRow")),
         KeyBinding::new("escape", SubagentRowClose, Some("SubagentRow")),
+        // A focused activity disclosure folds or unfolds, like a native
+        // disclosure button.
+        KeyBinding::new("enter", ActivityToggle, Some("ActivityToggle")),
+        KeyBinding::new("space", ActivityToggle, Some("ActivityToggle")),
+    ]);
+    // Ctrl+arrow moves by word off macOS; registered later so it wins over secondary-left/right.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-left", WordLeft, Some("Composer")),
+        KeyBinding::new("ctrl-right", WordRight, Some("Composer")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("Composer")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("Composer")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("Editor")),
+        KeyBinding::new("ctrl-right", WordRight, Some("Editor")),
+        KeyBinding::new("ctrl-shift-left", SelectWordLeft, Some("Editor")),
+        KeyBinding::new("ctrl-shift-right", SelectWordRight, Some("Editor")),
     ]);
 }
 
@@ -752,13 +814,17 @@ fn main() {
     main_window::install_reopen_handler(&mut application);
     application.run(|cx: &mut App| {
         // Rename the process before the menu bar is built so macOS labels the
-        // application menu "Orbit" instead of the executable (`orbit-pi`).
-        platform::set_process_name("hiq");
+        // application menu "HIQ" instead of the bundle executable.
+        platform::set_process_name("HIQ");
         bind_keys(cx);
         theme::init(cx);
         // Adopt the persisted interface language before the first paint (and
         // before the menu bar below reads its labels).
         i18n::set_language(theme::get(cx).ui.language);
+        // The composer spell-checks its own text through AppKit, which a unit
+        // test has no window server for. This is the running app on the main
+        // thread, so the platform checker may be used from here on.
+        spellcheck::start();
         // Install the native menu bar after the keymap exists so each item
         // picks up its key equivalent.
         set_app_menus(cx);

@@ -102,36 +102,46 @@ fn refresh_is_quiet_with_no_page_open(cx: &mut gpui::TestAppContext) {
 }
 
 /// The global Refresh is a full resync, not a repaint of whichever Settings
-/// page happens to be open: packages written to the workspace's `.pi`
-/// settings are picked up with the Plugins page closed.
+/// page happens to be open: Dima's plugin catalog is refreshed with the
+/// Plugins page closed. The loader is injected so this UI regression test
+/// never spawns the bridge.
 #[gpui::test]
 fn refresh_rereads_plugins_with_the_plugins_page_closed(cx: &mut gpui::TestAppContext) {
     let app = test_app(cx);
     let cx = cx.add_empty_window();
-    let workspace = std::env::temp_dir().join(format!(
-        "orbit-refresh-plugins-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let settings = workspace.join(".pi/settings.json");
-    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, r#"{"packages":["local:./extensions/demo"]}"#).unwrap();
+    let workspace = std::env::temp_dir();
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
             app.client = None;
             app.settings_open = false;
             app.current_workspace = Some(workspace.clone());
             assert!(app.plugins.is_empty());
+            app.plugin_loader = |_| {
+                (
+                    vec![crate::plugins::PluginPackage {
+                        id: "hiq-review".into(),
+                        source: "/tmp/hiq-review".into(),
+                        name: "HIQ Review".into(),
+                        scope: crate::plugins::PackageScope::User,
+                        kind: crate::plugins::PackageKind::Mcp,
+                        runtime: Some("rust".into()),
+                        install_path: std::path::PathBuf::new(),
+                        installed: true,
+                        version: None,
+                        enabled: true,
+                        status: "running".into(),
+                        can_update: false,
+                    }],
+                    None,
+                )
+            };
 
             app.on_refresh(&crate::RefreshSessions, window, cx);
 
             assert!(
-                app.plugins
-                    .iter()
-                    .any(|package| package.source == "local:./extensions/demo"),
-                "Refresh must re-read the workspace plugin list"
+                app.plugins.iter().any(|package| package.id == "hiq-review"),
+                "Refresh must re-read Dima's plugin catalog"
             );
         });
     });
-    let _ = std::fs::remove_dir_all(&workspace);
 }

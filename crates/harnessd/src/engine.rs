@@ -123,7 +123,9 @@ impl Engine for JsonRpcEngine {
         let id = self.next_id;
         self.next_id += 1;
         let line = protocol::encode(&Frame::request(id, method, params));
-        self.stdin.write_all(line.as_bytes()).context("write to engine")?;
+        self.stdin
+            .write_all(line.as_bytes())
+            .context("write to engine")?;
         self.stdin.flush()?;
 
         loop {
@@ -142,7 +144,9 @@ impl Engine for JsonRpcEngine {
 
     fn respond(&mut self, id: u64, result: Value) -> Result<()> {
         let line = protocol::encode(&Frame::response(id, result));
-        self.stdin.write_all(line.as_bytes()).context("write response")?;
+        self.stdin
+            .write_all(line.as_bytes())
+            .context("write response")?;
         self.stdin.flush()?;
         Ok(())
     }
@@ -203,7 +207,9 @@ impl Default for MockEngine {
         Self::new(|method, _params| match method {
             "thread/start" => json!({ "thread": { "id": "thr_mock" } }),
             "thread/read" => json!({ "thread": { "id": "thr_mock", "turns": [] } }),
-            "prompt/run" | "prompt/request" => json!({ "output": "mock", "model": "deepseek-flash", "events": [] }),
+            "prompt/run" | "prompt/request" => {
+                json!({ "output": "mock", "model": "deepseek-flash", "events": [] })
+            }
             "app/models" => json!({ "models": [ { "id": "deepseek-v4-pro" } ] }),
             "thread/fork" => json!({ "thread": { "id": "thr_fork" } }),
             "thread/items/list" => json!({ "items": [] }),

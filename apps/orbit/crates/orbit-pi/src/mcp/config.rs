@@ -212,6 +212,7 @@ fn read_file(path: &Path, scope: McpScope) -> (Vec<McpServer>, Vec<String>, Opti
                 source: path.to_path_buf(),
                 description: None,
                 def,
+                dima: None,
             }),
             Err(detail) => errors.push(tr!(
                 "mcp.error_entry",
@@ -894,6 +895,7 @@ pub(crate) fn secret_namespace(scope: McpScope, workspace: Option<&Path>) -> Str
                 .unwrap_or_default();
             format!("MCP_P{:016X}_", stable_hash(&path))
         }
+        McpScope::Plugin => "MCP_PLUGIN_".to_string(),
     }
 }
 

@@ -13,18 +13,24 @@ fn test_app(cx: &mut gpui::TestAppContext) -> Entity<OrbitApp> {
     })
 }
 
+/// Outside a repository the folder picker still opens on the current folder:
+/// it is a list of folders, and the current one is always its first row.
 #[gpui::test]
-fn clone_is_available_on_the_new_task_page_outside_a_repository(cx: &mut gpui::TestAppContext) {
+fn the_folder_picker_starts_with_the_current_folder_outside_a_repository(
+    cx: &mut gpui::TestAppContext,
+) {
     let app = test_app(cx);
+    let folder = std::env::temp_dir();
     cx.update(|cx| {
         app.update(cx, |app, _cx| {
-            app.current_workspace = None;
             app.worktree_repo_root = None;
             app.worktrees.clear();
-            assert!(app
-                .folder_actions()
-                .iter()
-                .any(|action| action.id == "clone-repository"));
+            app.current_workspace = Some(folder.clone());
+            app.sessions = vec![];
+            app.workspaces = vec![folder.clone()];
+            let entries = app.workspace_entries();
+            assert_eq!(entries.len(), 1, "the sidebar copy is the same folder");
+            assert_eq!(entries[0].path, folder);
         });
     });
 }

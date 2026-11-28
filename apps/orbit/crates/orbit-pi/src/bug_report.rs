@@ -1,11 +1,11 @@
 //! In-app bug reporting.
 //!
 //! Settings → Report a bug collects a description, attaches the machine's
-//! build details (Orbit version, bundle identifier, host OS, pi CLI version,
+//! build details (HIQ version, bundle identifier, host OS, Dima CLI version,
 //! and the signed-in `gh` user), and files a GitHub issue against the
 //! project's own repository. Filing goes through the `gh` CLI when it is
 //! installed and signed in — see [`crate::gh`] — and falls back to opening
-//! GitHub's new-issue page with the report prefilled when it is not. Orbit
+//! GitHub's new-issue page with the report prefilled when it is not. HIQ
 //! never stores a GitHub token either way.
 
 use std::path::{Path, PathBuf};
@@ -14,11 +14,11 @@ use crate::gh;
 use crate::issue_message::{self, ReportKind};
 
 /// The repository every in-app report is filed against.
-pub const REPO: &str = "imrj05/orbit";
+pub const REPO: &str = "ghost-guest/hiq-harness";
 
 /// The bundle identifier in `[package.metadata.bundle]`. Reported alongside the
 /// version so a bug is never ambiguous with a renamed or forked build.
-pub const APP_ID: &str = "dev.orbit.pi";
+pub const APP_ID: &str = "dev.hiq.desktop";
 
 /// The build facts attached to every report. All are read once, off the UI
 /// thread, at submission time.
@@ -65,14 +65,14 @@ impl Diagnostics {
     /// The Markdown block appended under the reporter's own text.
     fn markdown(&self) -> String {
         let mut rows: Vec<(&str, String)> = vec![
-            ("Orbit", self.orbit_version.clone()),
+            ("HIQ", self.orbit_version.clone()),
             ("App ID", self.app_id.clone()),
             ("OS", self.os.clone()),
             ("Architecture", self.arch.clone()),
             ("Install", self.install.clone()),
         ];
         if let Some(pi) = self.pi_version.as_deref().filter(|v| !v.is_empty()) {
-            rows.push(("pi CLI", pi.to_string()));
+            rows.push(("Dima CLI", pi.to_string()));
         }
         if let Some(gh) = self.gh_version.as_deref().filter(|v| !v.is_empty()) {
             rows.push(("gh CLI", gh.to_string()));
@@ -377,7 +377,7 @@ const MAX_PREFILL_URL: usize = 2000;
 
 /// The prefilled body used when the real one is too long for the URL.
 const PASTE_PROMPT: &str =
-    "_Orbit copied the full report to your clipboard. Paste it here to replace this line._\n";
+    "_HIQ copied the full report to your clipboard. Paste it here to replace this line._\n";
 
 /// The new-issue URL for the browser fallback, and the body to put on the
 /// clipboard when it did not fit in [`MAX_PREFILL_URL`].
@@ -433,9 +433,9 @@ mod tests {
         assert!(body.starts_with("## What happened?\n\nIt crashed"));
         assert!(body.contains("## Steps to reproduce\n\n1. open\n2. click"));
         // The maintainers' checklist items are attached, not typed by hand.
-        assert!(body.contains("**Orbit:** 1.2.3"), "{body}");
-        assert!(body.contains("**App ID:** dev.orbit.pi"), "{body}");
-        assert!(body.contains("**pi CLI:** 0.9.0"), "{body}");
+        assert!(body.contains("**HIQ:** 1.2.3"), "{body}");
+        assert!(body.contains("**App ID:** dev.hiq.desktop"), "{body}");
+        assert!(body.contains("**Dima CLI:** 0.9.0"), "{body}");
         assert!(body.contains("**Filed by:** @octocat"), "{body}");
     }
 
@@ -497,14 +497,14 @@ mod tests {
         diags.pi_version = None;
         diags.gh_user = None;
         let body = issue_body(ReportKind::Bug, "Broken", "", &diags, false);
-        assert!(!body.contains("pi CLI"), "{body}");
+        assert!(!body.contains("Dima CLI"), "{body}");
         assert!(!body.contains("Filed by"), "{body}");
     }
 
     #[test]
     fn the_browser_fallback_url_is_prefilled_and_encoded() {
         let url = new_issue_url("bug: it crashed", "line one\nline two & more", Some("bug"));
-        assert!(url.starts_with("https://github.com/imrj05/orbit/issues/new?"));
+        assert!(url.starts_with("https://github.com/ghost-guest/hiq-harness/issues/new?"));
         assert!(url.contains("title=bug%3A+it+crashed"), "{url}");
         assert!(url.contains("body=line+one%0Aline+two+%26+more"), "{url}");
         assert!(url.contains("labels=bug"), "{url}");

@@ -44,7 +44,12 @@ pub struct PluginSpec {
 
 impl PluginSpec {
     pub fn new(name: impl Into<String>, program: impl Into<String>, args: Vec<String>) -> Self {
-        Self { name: name.into(), program: program.into(), args, env: Vec::new() }
+        Self {
+            name: name.into(),
+            program: program.into(),
+            args,
+            env: Vec::new(),
+        }
     }
 
     /// 带上一个环境变量（链式）。
@@ -117,17 +122,28 @@ impl Plugin {
 
         let proto = reply.get("protocol").and_then(Value::as_u64).unwrap_or(0);
         if proto != PLUGIN_PROTOCOL as u64 {
-            bail!("plugin `{}` speaks protocol {proto}, we speak {PLUGIN_PROTOCOL}", self.name);
+            bail!(
+                "plugin `{}` speaks protocol {proto}, we speak {PLUGIN_PROTOCOL}",
+                self.name
+            );
         }
         self.tools = reply
             .get("tools")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         self.caps = reply
             .get("caps")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         // Rule 2: caps are ours to grant. A plugin asking to bypass policy loads,
         // but is stripped of that cap before it can be used.
@@ -147,8 +163,12 @@ impl Plugin {
             let raw = self.rx.recv_timeout(timeout).map_err(|e| {
                 self.strikes += 1;
                 match e {
-                    RecvTimeoutError::Timeout => anyhow::anyhow!("plugin `{}` timed out", self.name),
-                    RecvTimeoutError::Disconnected => anyhow::anyhow!("plugin `{}` died", self.name),
+                    RecvTimeoutError::Timeout => {
+                        anyhow::anyhow!("plugin `{}` timed out", self.name)
+                    }
+                    RecvTimeoutError::Disconnected => {
+                        anyhow::anyhow!("plugin `{}` died", self.name)
+                    }
                 }
             })?;
             let v: Value = serde_json::from_str(&raw)?;
@@ -235,12 +255,17 @@ impl PluginHost {
             .iter()
             .position(|p| p.tools.iter().any(|t| t == tool))?;
         if !self.plugins[idx].healthy() {
-            return Some(Err(anyhow::anyhow!("plugin `{}` is disabled", self.plugins[idx].name)));
+            return Some(Err(anyhow::anyhow!(
+                "plugin `{}` is disabled",
+                self.plugins[idx].name
+            )));
         }
         let out = self.plugins[idx].call_tool(tool, input);
         if out.is_err() && !self.plugins[idx].healthy() {
             let name = self.plugins[idx].name.clone();
-            return Some(Err(anyhow::anyhow!("plugin `{name}` disabled after {MAX_STRIKES} strikes")));
+            return Some(Err(anyhow::anyhow!(
+                "plugin `{name}` disabled after {MAX_STRIKES} strikes"
+            )));
         }
         Some(out)
     }
@@ -287,9 +312,15 @@ for line in sys.stdin:
         let mut host = PluginHost::new();
         host.load(&python_plugin(PLUGIN_PROTOCOL)).unwrap();
         assert_eq!(host.names(), ["echo"]);
-        assert_eq!(host.tools(), vec![("echo.run".to_string(), "echo".to_string())]);
+        assert_eq!(
+            host.tools(),
+            vec![("echo.run".to_string(), "echo".to_string())]
+        );
         let p = &host.plugins[0];
-        assert!(!p.caps.contains("policy.bypass"), "a plugin may not grant itself policy bypass");
+        assert!(
+            !p.caps.contains("policy.bypass"),
+            "a plugin may not grant itself policy bypass"
+        );
     }
 
     #[test]
@@ -300,7 +331,10 @@ for line in sys.stdin:
         let mut host = PluginHost::new();
         let err = host.load(&python_plugin(99)).unwrap_err().to_string();
         assert!(err.contains("protocol"), "got: {err}");
-        assert!(host.names().is_empty(), "a bad plugin must not be registered");
+        assert!(
+            host.names().is_empty(),
+            "a bad plugin must not be registered"
+        );
     }
 
     #[test]

@@ -36,8 +36,63 @@ fn open_menu_on(app: &mut OrbitApp, text: &str, cx: &mut Context<OrbitApp>) {
 fn app(cx: &mut gpui::TestAppContext) -> Entity<OrbitApp> {
     cx.update(|cx| {
         cx.set_global(Theme::for_id(ThemeId::Orbit));
-        cx.new(OrbitApp::new)
+        cx.new(|cx| ready_app(OrbitApp::new(cx)))
     })
+}
+
+/// UI tests describe an installed app. The runtime probe is host state, and
+/// `dimcode` now makes its absence render the setup page instead of the
+/// composer. Mark the probe ready without spawning anything.
+fn ready_app(mut app: OrbitApp) -> OrbitApp {
+    for dependency in &mut app.deps {
+        dependency.installed = true;
+    }
+    app
+}
+
+/// Typing and clearing a draft retarget the same control, so the square can
+/// grow and shrink without restarting from an invented position.
+#[gpui::test]
+fn send_morph_tracks_payload_in_both_directions(cx: &mut gpui::TestAppContext) {
+    use crate::motion::registry::Transitions;
+    use crate::theme::MotionPreference;
+    use gpui::{point, px, size, ElementId};
+
+    cx.update(|cx| {
+        let mut theme = Theme::for_id(ThemeId::Orbit);
+        theme.ui.motion = MotionPreference::Full;
+        cx.set_global(theme);
+    });
+    let cx = cx.add_empty_window();
+    let app = cx.update(|_, cx| cx.new(|cx| ready_app(OrbitApp::new(cx))));
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        let app = app.clone();
+        let _ = cx.draw(
+            point(px(0.), px(0.)),
+            size(px(1000.), px(800.)),
+            move |_, _| app,
+        );
+    };
+    let key = ElementId::NamedInteger("send-btn".into(), u64::MAX);
+    draw(cx);
+    assert_eq!(Transitions::get(key.clone()).unwrap().to(), 0.0);
+
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.input
+                .update(cx, |input, cx| input.set_text("hello", cx));
+        });
+    });
+    draw(cx);
+    assert_eq!(Transitions::get(key.clone()).unwrap().to(), 1.0);
+
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.input.update(cx, |input, cx| input.set_text("", cx));
+        });
+    });
+    draw(cx);
+    assert_eq!(Transitions::get(key).unwrap().to(), 0.0);
 }
 
 /// A collapsed paste is a sendable message on its own. The control used to
@@ -245,7 +300,7 @@ fn the_alternate_send_shows_only_mid_run_with_a_payload(cx: &mut gpui::TestAppCo
     };
 
     let idle = cx.add_empty_window();
-    let app = idle.update(|_, cx| cx.new(OrbitApp::new));
+    let app = idle.update(|_, cx| cx.new(|cx| ready_app(OrbitApp::new(cx))));
     idle.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.input.update(cx, |input, cx| input.set_text("hi", cx))
@@ -260,7 +315,7 @@ fn the_alternate_send_shows_only_mid_run_with_a_payload(cx: &mut gpui::TestAppCo
 
     // A fresh window: `debug_bounds` remembers anything a window ever painted.
     let running = cx.add_empty_window();
-    let app = running.update(|_, cx| cx.new(OrbitApp::new));
+    let app = running.update(|_, cx| cx.new(|cx| ready_app(OrbitApp::new(cx))));
     running.update(|_, cx| {
         app.update(cx, |app, cx| {
             app.busy = true;
@@ -277,4 +332,49 @@ fn the_alternate_send_shows_only_mid_run_with_a_payload(cx: &mut gpui::TestAppCo
         alternate.right() <= primary.left(),
         "the alternate leads the primary"
     );
+}
+
+/// Mid-run with a draft, the composer's three send-area controls — the
+/// alternate lane, the primary send and Stop — are one height on one centre
+/// line, and Stop is the same 28px circle an icon-only send is (#166).
+#[gpui::test]
+fn send_and_stop_share_one_height_and_centre(cx: &mut gpui::TestAppContext) {
+    let mut theme = Theme::for_id(ThemeId::Orbit);
+    // Reduced motion paints the send morph at rest on the first frame.
+    theme.ui.motion = crate::theme::MotionPreference::Reduced;
+    cx.update(|cx| cx.set_global(theme));
+    let window = cx.add_empty_window();
+    let app = window.update(|_, cx| cx.new(|cx| ready_app(OrbitApp::new(cx))));
+    window.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.busy = true;
+            app.input
+                .update(cx, |input, cx| input.set_text("nudge", cx));
+        })
+    });
+    let draw = app.clone();
+    let _ = window.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(1200.), gpui::px(820.)),
+        move |_, _| draw,
+    );
+    let send = window.debug_bounds("send-btn").expect("send");
+    let stop = window.debug_bounds("stop-btn").expect("stop");
+    let alternate = window
+        .debug_bounds("send-alternate-btn")
+        .expect("alternate lane");
+    let side = crate::theme::tokens::ButtonSize::Medium.height(&theme);
+    assert_eq!(
+        stop.size.width, side,
+        "Stop is a circle of the control height"
+    );
+    assert_eq!(stop.size.height, side);
+    for (name, bounds) in [("send", send), ("alternate", alternate)] {
+        assert_eq!(bounds.size.height, side, "{name} shares Stop's height");
+        assert_eq!(
+            bounds.center().y,
+            stop.center().y,
+            "{name} shares Stop's centre line"
+        );
+    }
 }

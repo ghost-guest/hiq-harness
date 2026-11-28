@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "hiq_echo_rust": {
+      "type": "stdio",
+      "command": "bin/hiq-echo-rust",
+      "args": []
+    }
+  }
+}
+

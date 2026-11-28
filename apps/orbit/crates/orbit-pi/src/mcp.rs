@@ -13,17 +13,13 @@
 //! Transports, tool invocation, OAuth, and reconnection stay in Pi; this
 //! module only decides which servers *should* run and reports what Pi says
 //! happened. See `docs/mcp.md` for the full architecture.
-// 改造：MCP 探测（`probe_with_agent_dir` 等）已改成零进程实现 ——
-// harness 内核没有 pi 那种「外部运行时持有 MCP 连接」的模型，
-// 探测结果恒为默认值。原本解析探测输出的代码因此没有调用点，
-// 保留作对照。有意的死代码。
-#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(crate) mod config;
+pub(crate) mod dima;
 pub(crate) mod manager;
 pub(crate) mod secrets;
 
@@ -34,22 +30,43 @@ pub(crate) use manager::McpManager;
 /// value it hides (see [`config::merge_secret_lines`]).
 pub(crate) const MASK: &str = "••••••••";
 
-/// Where an MCP server is defined — Pi's global config or the active
-/// project's `.pi/mcp.json`. Project entries replace global entries with the
-/// same name, matching Pi's own merge rule.
+/// Where an MCP server is defined. Dima calls the first two `user` and
+/// `project`; plugin entries are read-only. `Global` is kept as the internal
+/// name for Dima's user scope so the existing UI vocabulary stays stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum McpScope {
     Global,
     Project,
+    Plugin,
 }
 
 impl McpScope {
-    pub(crate) const ALL: [Self; 2] = [Self::Global, Self::Project];
+    pub(crate) const ALL: [Self; 3] = [Self::Global, Self::Project, Self::Plugin];
+    pub(crate) const WRITABLE: [Self; 2] = [Self::Global, Self::Project];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Global => "global",
             Self::Project => "project",
+            Self::Plugin => "plugin",
+        }
+    }
+
+    /// Dima's wire name for the same scope.
+    pub(crate) fn api_str(self) -> &'static str {
+        match self {
+            Self::Global => "user",
+            Self::Project => "project",
+            Self::Plugin => "plugin",
+        }
+    }
+
+    pub(crate) fn from_api(value: &str) -> Option<Self> {
+        match value {
+            "user" => Some(Self::Global),
+            "project" => Some(Self::Project),
+            "plugin" => Some(Self::Plugin),
+            _ => None,
         }
     }
 
@@ -57,6 +74,7 @@ impl McpScope {
         match self {
             Self::Global => "mcp.scope_global",
             Self::Project => "mcp.scope_project",
+            Self::Plugin => "mcp.scope_plugin",
         }
     }
 
@@ -67,14 +85,20 @@ impl McpScope {
         match self {
             Self::Global => Some(home.join(".pi").join("agent").join("mcp.json")),
             Self::Project => workspace.map(|dir| dir.join(".pi").join("mcp.json")),
+            Self::Plugin => None,
         }
+    }
+
+    pub(crate) fn is_writable(self) -> bool {
+        self != Self::Plugin
     }
 }
 
 /// How the model reaches a server's tools. Mirrors Pi's `McpExposure`
 /// exactly; the default is `codemode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum McpExposure {
+    #[default]
     Codemode,
     CodemodeDeferred,
     Deferred,
@@ -267,6 +291,25 @@ pub(crate) struct McpServer {
     pub source: PathBuf,
     pub description: Option<String>,
     pub def: McpServerDef,
+    /// Metadata Dima exposes in its redacted configuration view. `None` for
+    /// Pi-backed managers and tests.
+    pub dima: Option<McpDimaInfo>,
+}
+
+/// Dima's deliberately lossy view of one configuration. Argument values,
+/// environment values, headers, bearer tokens, and a URL's path/query are
+/// never returned, so the UI can show counts/names but must patch an edit
+/// rather than rebuild it from this struct.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct McpDimaInfo {
+    pub revision: Option<String>,
+    pub api_transport: String,
+    pub args_count: usize,
+    pub env_names: Vec<String>,
+    pub header_names: Vec<String>,
+    pub auth_configured: bool,
+    pub oauth_configured: bool,
+    pub secrets_in_user_scope: bool,
 }
 
 impl McpServer {
@@ -275,6 +318,14 @@ impl McpServer {
     /// for these and reports `needs-auth` when the server rejects the
     /// connection; a server with an explicit header is never a candidate.
     pub(crate) fn oauth_candidate(&self) -> bool {
+        if let Some(info) = &self.dima {
+            return info.api_transport != "stdio"
+                && !info.auth_configured
+                && !info
+                    .header_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("authorization"));
+        }
         match &self.def.transport {
             McpTransport::StreamableHttp { headers, .. } => !headers
                 .keys()
@@ -532,6 +583,7 @@ mod tests {
                 transport,
                 ..McpServerDef::default()
             },
+            dima: None,
         };
         // HTTP without an Authorization header: Pi attempts OAuth.
         assert!(server(McpTransport::StreamableHttp {

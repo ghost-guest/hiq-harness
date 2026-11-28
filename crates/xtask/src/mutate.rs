@@ -37,11 +37,17 @@ pub fn sweep(root: &Path, only: Option<&str>) {
     let lock = root.join(".mutate.lock");
     if lock.exists() {
         // 扫描期间工作区里是"被改坏"的代码。别人这时候跑测试会看到假红。
-        println!("!! 已经有一个扫描在跑（锁 {}）。等它结束，或删掉它。", lock.display());
+        println!(
+            "!! 已经有一个扫描在跑（锁 {}）。等它结束，或删掉它。",
+            lock.display()
+        );
         std::process::exit(2);
     }
     std::fs::write(&lock, std::process::id().to_string()).ok();
-    println!("# 变异扫描：{} 个变异体（锁：.mutate.lock）\n", picked.len());
+    println!(
+        "# 变异扫描：{} 个变异体（锁：.mutate.lock）\n",
+        picked.len()
+    );
 
     let mut rows: Vec<(String, &'static str, String)> = Vec::new();
     let mut bad: Vec<String> = Vec::new();
@@ -50,7 +56,11 @@ pub fn sweep(root: &Path, only: Option<&str>) {
         let path = root.join(&m.file);
         let original = std::fs::read_to_string(&path).unwrap_or_default();
         if !original.contains(&m.old) {
-            rows.push((m.name.clone(), "**STALE**", "原文没找到，变异体过期了".into()));
+            rows.push((
+                m.name.clone(),
+                "**STALE**",
+                "原文没找到，变异体过期了".into(),
+            ));
             bad.push(format!("{}：{}（变异体过期）", m.name, m.desc));
             println!("  !! STALE {}：{}", m.name, m.desc);
             continue;
@@ -92,12 +102,25 @@ pub fn sweep(root: &Path, only: Option<&str>) {
     println!("\n| 变异体 | 含义 | 判定 | 说明 |");
     println!("|---|---|---|---|");
     for (n, v, why) in &rows {
-        println!("| {n} | {} | {v} | {why} |", table.iter().find(|m| &m.name == n).map(|m| m.desc.as_str()).unwrap_or(""));
+        println!(
+            "| {n} | {} | {v} | {why} |",
+            table
+                .iter()
+                .find(|m| &m.name == n)
+                .map(|m| m.desc.as_str())
+                .unwrap_or("")
+        );
     }
     if bad.is_empty() {
-        println!("\n全部 {} 个变异体都被抓到（没有 STALE，也没有 SURVIVED）。", rows.len());
+        println!(
+            "\n全部 {} 个变异体都被抓到（没有 STALE，也没有 SURVIVED）。",
+            rows.len()
+        );
     } else {
-        println!("\n## !! {} 个变异体没被抓住 —— 这些地方测试抓不住", bad.len());
+        println!(
+            "\n## !! {} 个变异体没被抓住 —— 这些地方测试抓不住",
+            bad.len()
+        );
         for b in &bad {
             println!("- {b}");
         }

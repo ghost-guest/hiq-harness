@@ -7,7 +7,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use harness_cli::durable;
 use harness_cli::{
-    exec, host, host_service, llm, memory as memory, rest, routes, runner, server, sop, sse, tools,
+    exec, host, host_service, llm, memory, rest, routes, runner, server, sop, sse, tools,
 };
 use harness_context::effort::Effort;
 use harness_context::{validate_summary, BudgetPolicy, SummaryDefect, ToolResultTier};
@@ -23,7 +23,6 @@ use harness_plugin::{
     Verdict,
 };
 use std::path::PathBuf;
-
 
 #[derive(Parser)]
 #[command(name = "harness", version, about = "personal-AgentHarness")]

@@ -19,13 +19,40 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use crate::engine::Engine;
+use crate::permission::{self, AccessMode};
 use crate::protocol::Frame;
+
+/// Read the `POST /v1/threads` body from an operator-supplied source.
+///
+/// File first: `open --env` (used for the packaged .app) strips embedded
+/// quotes, so the JSON has to travel as a file when the app is launched that
+/// way. The inline variable remains for `DEV=1` runs, which exec the binary
+/// directly and do not go through LaunchServices.
+fn thread_body_from_env() -> Result<Value> {
+    parse_thread_body(
+        std::env::var("HARNESSD_THREAD_BODY").ok(),
+        std::env::var_os("HARNESSD_THREAD_BODY_FILE").map(std::path::PathBuf::from),
+    )
+}
+
+fn parse_thread_body(inline: Option<String>, file: Option<std::path::PathBuf>) -> Result<Value> {
+    if let Some(path) = file {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("read HARNESSD_THREAD_BODY_FILE {}", path.display()))?;
+        return serde_json::from_str(&text)
+            .with_context(|| format!("parse HARNESSD_THREAD_BODY_FILE {}", path.display()));
+    }
+    match inline {
+        Some(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+            .context("parse HARNESSD_THREAD_BODY (expected a JSON object)"),
+        _ => Ok(json!({})),
+    }
+}
 
 pub struct HttpEngine {
     base: String,
@@ -35,8 +62,28 @@ pub struct HttpEngine {
     /// can pick the posture without a code change — the runtime API rejects
     /// unknown keys loudly, so keeping this data-driven beats hardcoding.
     thread_body: Value,
+    /// Orbit's three-way access choice, read fresh from the same file the UI
+    /// writes. `HARNESSD_THREAD_BODY` may override it explicitly for probes.
+    access: AccessMode,
+    access_override: bool,
+    /// Whether the current thread has actually been told this posture. A
+    /// resumed thread starts with an unknown posture, so the next turn PATCHes
+    /// it before running anything.
+    access_applied: bool,
     thread_id: Option<String>,
     last_turn: Option<String>,
+    /// Highest SSE journal `seq` already handled.
+    ///
+    /// codewhale's runtime API is a durable journal and resumes an event
+    /// stream from the standard `Last-Event-ID` header
+    /// (`app-server/src/runtime_api.rs`: `event_stream_resume`; the async
+    /// handler folds the header into `since_seq`). Without this cursor every
+    /// fresh subscription replays the whole thread — the UI sees every old
+    /// delta again, and the replay may end with the previous turn's
+    /// `turn.completed`.
+    last_event_id: Option<u64>,
+    /// Turn that the events currently being drained belong to.
+    active_turn: Option<String>,
     inbox: VecDeque<Frame>,
     client: reqwest::blocking::Client,
     sse: Option<SseHandle>,
@@ -57,16 +104,34 @@ pub struct HttpEngine {
 
 impl HttpEngine {
     pub fn new(base: impl Into<String>, token: Option<String>) -> Self {
+        Self::try_new(base, token).unwrap_or_else(|error| panic!("{error:#}"))
+    }
+
+    /// Strict constructor for the real runtime.
+    ///
+    /// The thread body decides `auto_approve` / `mode` / `model`. Silently
+    /// falling back to `{}` when an operator gave us a malformed value hides a
+    /// configuration bug behind a stalled approval prompt, so this fails loudly.
+    ///
+    /// `HARNESSD_THREAD_BODY_FILE` exists because `open --env` (used to launch
+    /// the packaged .app) mangles embedded quotes: `{"auto_approve":true}`
+    /// arrives as `{auto_approve:true`. A file survives intact.
+    pub fn try_new(base: impl Into<String>, token: Option<String>) -> Result<Self> {
         let base = base.into();
-        Self {
+        let thread_body = thread_body_from_env()?;
+        let access_override = thread_body.get("permission_posture").is_some()
+            || thread_body.get("auto_approve").is_some();
+        Ok(Self {
             base: base.trim_end_matches('/').to_string(),
             token,
-            thread_body: std::env::var("HARNESSD_THREAD_BODY")
-                .ok()
-                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
-                .unwrap_or_else(|| json!({})),
+            thread_body,
+            access: permission::current(),
+            access_override,
+            access_applied: false,
             thread_id: None,
             last_turn: None,
+            last_event_id: None,
+            active_turn: None,
             inbox: VecDeque::new(),
             client: reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
@@ -77,7 +142,7 @@ impl HttpEngine {
             pending_approvals: HashMap::new(),
             next_approval: 0,
             seen_approvals: HashSet::new(),
-        }
+        })
     }
 
     /// 一个 HTTP 请求。用 `reqwest`，不再 spawn `curl`。
@@ -89,28 +154,60 @@ impl HttpEngine {
         let url = format!("{}{}", self.base, path);
         let m = reqwest::Method::from_bytes(method.as_bytes())
             .with_context(|| format!("bad method {method}"))?;
-        let mut req = self
-            .client
-            .request(m, &url)
-            .header("content-type", "application/json");
-        if let Some(t) = &self.token {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
-        if let Some(b) = body {
-            req = req.body(serde_json::to_string(b)?);
-        }
-        let resp = req.send().with_context(|| format!("{method} {path}"))?;
+        let payload = body.map(serde_json::to_string).transpose()?;
+        // A connection refusal is the one failure that is safe to retry for
+        // every method here: the request never reached the engine. Timeouts
+        // are not retried — a turn POST may already have been accepted, and a
+        // second one would run the prompt twice.
+        //
+        // This also fixes the unactionable "POST /v1/threads" banner: the
+        // outer `anyhow` context used to be the whole message, so the actual
+        // cause (engine died, port moved) never reached the UI.
+        let mut attempt = 0u32;
+        let resp = loop {
+            let mut req = self
+                .client
+                .request(m.clone(), &url)
+                .header("content-type", "application/json");
+            if let Some(t) = &self.token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            if let Some(p) = &payload {
+                req = req.body(p.clone());
+            }
+            match req.send() {
+                Ok(resp) => break resp,
+                Err(error) if attempt < 2 && error.is_connect() => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(200 * (1 << attempt)));
+                }
+                Err(error) => {
+                    bail!("{method} {path} → 无法连接引擎 {url}：{error}")
+                }
+            }
+        };
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
         let body_text = text.trim().to_string();
         if !status.is_success() {
-            bail!("{method} {path} → HTTP {} {body}", status.as_u16(), body = truncate(&body_text));
+            bail!(
+                "{method} {path} → HTTP {} {body}",
+                status.as_u16(),
+                body = truncate(&body_text)
+            );
         }
         if body_text.is_empty() {
-            bail!("{method} {path} → HTTP {} with an empty body", status.as_u16());
+            bail!(
+                "{method} {path} → HTTP {} with an empty body",
+                status.as_u16()
+            );
         }
-        serde_json::from_str(&body_text)
-            .with_context(|| format!("{method} {path} returned non-JSON: {}", truncate(&body_text)))
+        serde_json::from_str(&body_text).with_context(|| {
+            format!(
+                "{method} {path} returned non-JSON: {}",
+                truncate(&body_text)
+            )
+        })
     }
 
     /// 建线程的请求体：`HARNESSD_THREAD_BODY` + 兜底的工作目录。
@@ -128,10 +225,12 @@ impl HttpEngine {
         // 不再产生）。界面那边显示"已工作 0s"、后续消息排队——用户看到的就是
         // "一直没反应"，而内核日志里连一条错误都没有。
         //
-        // 我们的桌面端权限档位是"完全访问"，所以默认 true；
-        // 探针要验审批通道时会显式传 false。
-        if body.get("auto_approve").is_none() {
-            body["auto_approve"] = json!(true);
+        // 权限档位以 Orbit 的 `access.json` 为准。以前这里硬编码 true，
+        // 界面选 Supervised 也照样全放行——那是安全语义错误，不是默认值问题。
+        // 探针仍可用 HARNESSD_THREAD_BODY 显式覆盖。
+        if !self.access_override {
+            body["permission_posture"] = json!(self.access.posture());
+            body["auto_approve"] = json!(self.access.auto_approve());
         }
         if body.get("workspace").is_none() {
             if let Ok(cwd) = std::env::current_dir() {
@@ -141,7 +240,52 @@ impl HttpEngine {
         body
     }
 
+    /// Re-read Orbit's access file and, when it changed, move the live thread
+    /// to the new posture before the next turn. The engine's named posture is
+    /// authoritative; `auto_approve` is kept in sync for older builds.
+    fn sync_access(&mut self) -> Result<()> {
+        if self.access_override {
+            return Ok(());
+        }
+        let current = permission::current();
+        if current != self.access {
+            self.access = current;
+            self.access_applied = false;
+        }
+        if self.access_applied {
+            return Ok(());
+        }
+        self.thread_body["permission_posture"] = json!(self.access.posture());
+        self.thread_body["auto_approve"] = json!(self.access.auto_approve());
+        let Some(thread) = self.thread_id.clone() else {
+            return Ok(());
+        };
+        self.http(
+            "PATCH",
+            &format!("/v1/threads/{thread}"),
+            Some(&json!({
+                "permission_posture": self.access.posture(),
+                "auto_approve": self.access.auto_approve(),
+            })),
+        )?;
+        self.access_applied = true;
+        Ok(())
+    }
+
+    /// Read a thread's journal tail without loading its events.
+    ///
+    /// Switching to an existing thread must start at "now", not replay every
+    /// delta from the beginning: Orbit rebuilds the transcript from
+    /// `thread/read`, so replayed deltas would be drawn twice. The runtime API
+    /// exposes the durable cursor as `latest_seq` on `GET /v1/threads/{id}`.
+    fn latest_seq(&self, id: &str) -> Option<u64> {
+        self.http("GET", &format!("/v1/threads/{id}"), None)
+            .ok()
+            .and_then(|v| v.get("latest_seq").and_then(Value::as_u64))
+    }
+
     fn ensure_thread(&mut self) -> Result<String> {
+        self.sync_access()?;
         if let Some(t) = &self.thread_id {
             return Ok(t.clone());
         }
@@ -157,6 +301,7 @@ impl HttpEngine {
             .context("thread creation returned no id")?
             .to_string();
         self.thread_id = Some(id.clone());
+        self.access_applied = true;
         Ok(id)
     }
 
@@ -183,9 +328,12 @@ impl HttpEngine {
             }
             self.sse = None;
         }
-        let Some(thread) = self.thread_id.clone() else { return };
+        let Some(thread) = self.thread_id.clone() else {
+            return;
+        };
         let url = format!("{}/v1/threads/{}/events", self.base, thread);
         let token = self.token.clone();
+        let resume_from = self.last_event_id;
         let (tx, rx) = mpsc::channel::<String>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let closed = Arc::new(AtomicBool::new(false));
@@ -193,7 +341,10 @@ impl HttpEngine {
         std::thread::Builder::new()
             .name("http-sse".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
                     Ok(rt) => rt,
                     Err(_) => {
                         closed_thread.store(true, Ordering::SeqCst);
@@ -205,32 +356,94 @@ impl HttpEngine {
                     let client = reqwest::Client::new();
                     let mut rb = client.get(&url);
                     if let Some(t) = token.as_deref() {
-                        rb = rb.header(
-                            reqwest::header::AUTHORIZATION,
-                            format!("Bearer {t}"),
-                        );
+                        rb = rb.header(reqwest::header::AUTHORIZATION, format!("Bearer {t}"));
+                    }
+                    // Resume, don't replay. The engine uses this header as its
+                    // `since_seq` cursor, so a reconnect after an engine restart
+                    // receives only what we have not consumed yet.
+                    if let Some(seq) = resume_from {
+                        rb = rb.header("Last-Event-ID", seq.to_string());
                     }
                     let mut es = match reqwest_eventsource::EventSource::new(rb) {
                         Ok(es) => es,
-                        Err(_) => {
+                        Err(error) => {
+                            eprintln!("sse {url} could not be created: {error}");
                             closed_thread.store(true, Ordering::SeqCst);
                             return;
                         }
                     };
+                    let debug = std::env::var_os("HARNESS_DEBUG_SSE").is_some();
+                    let stamp = || {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0)
+                    };
+                    if debug {
+                        eprintln!("[{}] sse {url} subscribing", stamp());
+                    }
+                    // 连续失败到第 3 次就把这条订阅判死，让 `ensure_stream`
+                    // 能在下一条命令时换一条新的。单次 `Err` 不退出：库会按
+                    // 300ms→5s 退避重连，引擎重启后能自己接上。
+                    let mut failures = 0u32;
                     loop {
                         if stop_rx.try_recv().is_ok() {
                             break;
                         }
                         match es.next().await {
                             Some(Ok(reqwest_eventsource::Event::Message(msg))) => {
+                                failures = 0;
+                                if debug {
+                                    eprintln!(
+                                        "[{}] sse {url} msg {}",
+                                        stamp(),
+                                        truncate(&msg.data)
+                                    );
+                                }
                                 // 我们下游只认 `data:` 里的 JSON，和以前一样。
                                 let line = format!("data:{}", msg.data);
                                 if tx.send(line).is_err() {
                                     break;
                                 }
                             }
-                            Some(Ok(reqwest_eventsource::Event::Open)) => {}
-                            Some(Err(_)) | None => break,
+                            Some(Ok(reqwest_eventsource::Event::Open)) => {
+                                if debug {
+                                    eprintln!("[{}] sse {url} open", stamp());
+                                }
+                            }
+                            Some(Err(error)) => {
+                                // 以前这里是 `Some(Err(_)) | None => break`：
+                                // 握手失败、TLS 失败、404 全被吞掉，只留下
+                                // “回合起了但永远不闭合”。错误必须能被看见。
+                                eprintln!("[{}] sse {url} failed: {error}", stamp());
+                                // **看见之后不能立刻退出**：`reqwest-eventsource`
+                                // 收到 `Err` 时会按 300ms→5s 指数退避安排重连
+                                // （`DEFAULT_RETRY`），下一轮 `next()` 自动带
+                                // `Last-Event-ID` 续传。以前这里直接 break，
+                                // 等于把库的重连能力关掉：引擎重启一次，
+                                // harnessd 这条订阅就永久死亡，界面从此
+                                // “已连接但收不到任何事件”。
+                                //
+                                // 但也不能无限重试：对端彻底没了的时候，
+                                // `is_closed` 永远不会翻，`ensure_stream` 会
+                                // 把一条“看起来还活着”的死订阅一直用下去。
+                                // 3 次（约 2s）足够覆盖引擎重启的窗口。
+                                failures += 1;
+                                if failures >= 3 {
+                                    eprintln!(
+                                        "[{}] sse {url} gave up after {failures} attempts",
+                                        stamp()
+                                    );
+                                    break;
+                                }
+                                continue;
+                            }
+                            None => {
+                                if debug {
+                                    eprintln!("[{}] sse {url} ended", stamp());
+                                }
+                                break;
+                            }
                         }
                     }
                     es.close();
@@ -238,7 +451,12 @@ impl HttpEngine {
                 });
             })
             .ok();
-        self.sse = Some(SseHandle { rx, stop: stop_tx, closed, thread: thread.clone() });
+        self.sse = Some(SseHandle {
+            rx,
+            stop: stop_tx,
+            closed,
+            thread: thread.clone(),
+        });
     }
 }
 
@@ -350,7 +568,11 @@ fn out_method(kind: &str) -> String {
 
 fn truncate(s: &str) -> String {
     let s = s.trim();
-    if s.len() <= 300 { s.to_string() } else { format!("{}…", &s[..300]) }
+    if s.len() <= 300 {
+        s.to_string()
+    } else {
+        format!("{}…", &s[..300])
+    }
 }
 
 impl Engine for HttpEngine {
@@ -359,7 +581,9 @@ impl Engine for HttpEngine {
             // The stdio handshake has no HTTP equivalent; /healthz is the check.
             "initialize" => {
                 let v = self.http("GET", "/healthz", None)?;
-                Ok(json!({ "userAgent": v.get("service").cloned().unwrap_or(Value::Null), "protocol": v.get("protocol") }))
+                Ok(
+                    json!({ "userAgent": v.get("service").cloned().unwrap_or(Value::Null), "protocol": v.get("protocol") }),
+                )
             }
             // There is no /v1/models: the catalogue hangs off the provider.
             "app/models" | "model/list" => {
@@ -372,7 +596,10 @@ impl Engine for HttpEngine {
                 let entry = providers
                     .get("providers")
                     .and_then(Value::as_array)
-                    .and_then(|a| a.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(current.as_str())))
+                    .and_then(|a| {
+                        a.iter()
+                            .find(|p| p.get("id").and_then(Value::as_str) == Some(current.as_str()))
+                    })
                     .cloned()
                     .unwrap_or(Value::Null);
                 let models = self
@@ -418,9 +645,25 @@ impl Engine for HttpEngine {
                 }))
             }
             "thread/start" => {
+                // L4 recall rides in as `system_prompt`; the engine only reads
+                // it at creation, so merge it into the body first.
+                if let Some(system) = params.get("system_prompt").and_then(Value::as_str) {
+                    self.thread_body["system_prompt"] = json!(system);
+                }
+                // 权限档位可能在界面切换后、建线程前就变了。`thread_body`
+                // 的默认值只在 `sync_access()` 里刷新；这里若直接 POST，
+                // 新线程会带着启动时的旧档位。先同步一次，确保"选了
+                // Supervised 却全放行"不会从这条路径复活。
+                self.sync_access()?;
                 let v = self.http("POST", "/v1/threads", Some(&self.thread_body()))?;
                 if let Some(id) = v.get("id").and_then(Value::as_str) {
                     self.thread_id = Some(id.to_string());
+                    // A new thread has its own journal. Carrying the previous
+                    // thread's cursor would ask this journal to start after a
+                    // sequence it has never produced.
+                    self.last_event_id = None;
+                    self.active_turn = None;
+                    self.access_applied = true;
                 }
                 // 换线程后订阅要跟着换——这件事由 `ensure_stream()` 的不变式
                 // 负责（订阅线程 != 当前线程就重订），这里不用手写重置。
@@ -428,21 +671,55 @@ impl Engine for HttpEngine {
                 Ok(v)
             }
             "thread/read" => {
-                let id = params.get("threadId").and_then(Value::as_str).map(str::to_string)
+                let id = params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
                     .or_else(|| self.thread_id.clone())
                     .context("thread/read without a thread id")?;
                 let v = self.http("GET", &format!("/v1/threads/{id}"), None)?;
                 Ok(with_entries_from_items(v))
             }
+            // 手动压缩：引擎真的实现了这个端点（runtime API 的
+            // `/v1/threads/{id}/compact`），只是以前我们回了 na，界面上的
+            // "压缩上下文"因此永远不可用。压缩只改投影、不改日志，属于 L3。
+            "thread/compact" => {
+                let id = params
+                    .get("thread_id")
+                    .or_else(|| params.get("threadId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| self.thread_id.clone())
+                    .context("thread/compact without a thread id")?;
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("manual compaction");
+                let v = self.http(
+                    "POST",
+                    &format!("/v1/threads/{id}/compact"),
+                    Some(&json!({ "reason": reason })),
+                )?;
+                Ok(v)
+            }
             // Tool-enabled turn: this is the whole reason the HTTP transport exists.
             "prompt/run" | "prompt/request" => {
-                let id = self.ensure_thread()?;
                 let prompt = params
                     .get("prompt")
                     .or_else(|| params.get("text"))
                     .and_then(Value::as_str)
                     .context("prompt/run without a prompt")?
                     .to_string();
+                // L4: harnessd put a memory block in the thread's system prompt
+                // before this call. The system prompt is fixed at thread
+                // creation, which is what the prefix cache wants: recall is
+                // paid once per thread, not once per turn.
+                if self.thread_id.is_none() {
+                    if let Some(system) = params.get("system_prompt").and_then(Value::as_str) {
+                        self.thread_body["system_prompt"] = json!(system);
+                    }
+                }
+                let id = self.ensure_thread()?;
                 let mut body = json!({ "prompt": prompt });
                 if let Some(m) = params.get("model").and_then(Value::as_str) {
                     body["model"] = json!(m);
@@ -458,10 +735,27 @@ impl Engine for HttpEngine {
                 //  `turn.started` 都不出现；下一回合直接 409
                 //  `Thread already has an active turn`）。
                 // 之前的顺序是发完才订阅，于是第一回合永远不结束。
+                //
+                // 每个回合都**换一条新订阅**，不复用上一回合那条。引擎进程
+                // 重启后，旧 TCP 可能安静地半开着：`is_closed` 一直是 false，
+                // 新引擎的事件全丢，界面表现为“消息发出去了、永远没回复”。
+                // 换订阅的代价只是重放一小段历史，换来的是“重启引擎后
+                // 不需要重启 app”。
+                self.sse = None;
                 self.ensure_stream();
                 let v = self.http("POST", &format!("/v1/threads/{id}/turns"), Some(&body))?;
-                if let Some(t) = v.get("turn_id").or_else(|| v.pointer("/turn/id")).and_then(Value::as_str) {
-                    self.last_turn = Some(t.to_string());
+                // 三种方言：顶层 `turn_id`、嵌套 `turn.id`、以及 POST 返回的
+                // 裸 `id`。三者都算同一轮，否则 active_turn 留空，后续把
+                // 这一轮自己的事件全当成旧回合过滤掉。
+                let turn_id = v
+                    .get("turn_id")
+                    .or_else(|| v.pointer("/turn/id"))
+                    .or_else(|| v.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(turn) = &turn_id {
+                    self.last_turn = Some(turn.clone());
+                    self.active_turn = Some(turn.clone());
                 }
                 self.ensure_stream();
                 // 回合 id 要带到顶层。引擎的响应是 `{"thread":…, "turn":{"id":…}}`，
@@ -469,11 +763,6 @@ impl Engine for HttpEngine {
                 // `turn` 整个丢掉。丢掉之后上层**无法判断引擎到底接没接这一轮**——
                 // 判据查不到，回合被误判成"被拒"。（真实踩过：第 1 回合正常，
                 // 第 2 回合被拒，而引擎其实 201 返回了。）
-                let turn_id = v
-                    .get("id")
-                    .or_else(|| v.pointer("/turn/id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
                 Ok(json!({ "thread": { "id": id }, "turn": v, "turn_id": turn_id }))
             }
             // 切会话。HTTP 上"恢复"不是一个引擎动作，而是**我们自己换目标**：
@@ -489,6 +778,14 @@ impl Engine for HttpEngine {
                     .context("thread/resume needs a threadId")?
                     .to_string();
                 self.thread_id = Some(id.clone());
+                // We do not know which posture the resumed thread was created
+                // with; PATCH it before the next turn.
+                self.access_applied = false;
+                // A different thread means a different journal cursor. Start
+                // at its tail: `thread/read` is the authority for history,
+                // while the stream is for events that happen from now on.
+                self.last_event_id = self.latest_seq(&id);
+                self.active_turn = None;
                 self.ensure_stream();
                 Ok(json!({ "thread": { "id": id } }))
             }
@@ -497,7 +794,12 @@ impl Engine for HttpEngine {
                 let id = self
                     .thread_id
                     .clone()
-                    .or_else(|| params.get("threadId").and_then(Value::as_str).map(str::to_string))
+                    .or_else(|| {
+                        params
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
                     .context("fork without a thread")?;
                 let v = self.http("POST", &format!("/v1/threads/{id}/fork"), Some(&json!({})))?;
                 // fork 换了 thread_id，就**必须**把 SSE 订阅一起换掉。
@@ -515,6 +817,9 @@ impl Engine for HttpEngine {
                         // Drop 会把停止信号发给订阅线程，连接随之关闭。
                         self.sse = None;
                         self.thread_id = Some(new_id.to_string());
+                        self.access_applied = false;
+                        self.last_event_id = self.latest_seq(new_id);
+                        self.active_turn = None;
                     }
                 }
                 Ok(v)
@@ -525,7 +830,12 @@ impl Engine for HttpEngine {
                 let turn = self
                     .last_turn
                     .clone()
-                    .or_else(|| params.get("turnId").and_then(Value::as_str).map(str::to_string))
+                    .or_else(|| {
+                        params
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
                     .context("steer without a turn")?;
                 // 三种方言都要认：
                 //   - orbit 直接发 `{"text": "..."}`；
@@ -547,14 +857,28 @@ impl Engine for HttpEngine {
                 let thread = self
                     .thread_id
                     .clone()
-                    .or_else(|| params.get("threadId").and_then(Value::as_str).map(str::to_string))
+                    .or_else(|| {
+                        params
+                            .get("threadId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
                     .context("interrupt without a thread")?;
                 let turn = self
                     .last_turn
                     .clone()
-                    .or_else(|| params.get("turnId").and_then(Value::as_str).map(str::to_string))
+                    .or_else(|| {
+                        params
+                            .get("turnId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
                     .context("interrupt without a turn id")?;
-                self.http("POST", &format!("/v1/threads/{thread}/turns/{turn}/interrupt"), Some(&json!({})))
+                self.http(
+                    "POST",
+                    &format!("/v1/threads/{thread}/turns/{turn}/interrupt"),
+                    Some(&json!({})),
+                )
             }
             other => bail!("`{other}` is not mapped on the HTTP transport"),
         }
@@ -563,19 +887,19 @@ impl Engine for HttpEngine {
     /// Answers to approvals are POSTed, not returned on a pipe: there is no
     /// reverse-request channel here.
     fn respond(&mut self, id: u64, result: Value) -> Result<()> {
-        let decision = result.get("decision").and_then(Value::as_str).unwrap_or("decline");
-        let approval_id = self
-            .pending_approvals
-            .remove(&id)
-            .or_else(|| {
-                self.inbox
-                    .iter()
-                    .find(|f| f.id == Some(id))
-                    .and_then(|f| f.params.as_ref())
-                    .and_then(|p| p.get("approval_id").or_else(|| p.get("approvalId")))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+        let decision = result
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("decline");
+        let approval_id = self.pending_approvals.remove(&id).or_else(|| {
+            self.inbox
+                .iter()
+                .find(|f| f.id == Some(id))
+                .and_then(|f| f.params.as_ref())
+                .and_then(|p| p.get("approval_id").or_else(|| p.get("approvalId")))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
         let Some(approval_id) = approval_id else {
             bail!("no approval {id} to answer");
         };
@@ -598,12 +922,47 @@ impl Engine for HttpEngine {
                         let line = line.trim();
                         if let Some(data) = line.strip_prefix("data:") {
                             if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                                let seq = v.get("seq").and_then(Value::as_u64);
+                                let turn_id =
+                                    v.get("turn_id").and_then(Value::as_str).map(str::to_string);
+                                // Duplicate delivery is possible while a
+                                // dropped subscription is still draining its
+                                // socket. The journal seq is monotonic within
+                                // a thread, so anything at or below the
+                                // watermark was already handed downstream.
+                                let duplicate = match (seq, self.last_event_id) {
+                                    (Some(seq), Some(last)) => seq <= last,
+                                    _ => false,
+                                };
+                                if let Some(seq) = seq {
+                                    self.last_event_id = Some(seq);
+                                }
+                                if duplicate {
+                                    continue;
+                                }
                                 let kind = v
                                     .get("kind")
                                     .or_else(|| v.get("event"))
                                     .and_then(Value::as_str)
                                     .unwrap_or("event")
                                     .to_string();
+                                // Resuming a thread that still has a live turn
+                                // is the only case where we learn the turn id
+                                // from the stream rather than the POST reply.
+                                if kind == "turn.started" && self.active_turn.is_none() {
+                                    self.active_turn = turn_id.clone();
+                                }
+                                // A journal replay can contain the previous
+                                // turn's terminal event. Once the prompt POST
+                                // names the new turn, everything carrying an
+                                // older turn id is history, not progress.
+                                if let (Some(active), Some(event_turn)) =
+                                    (self.active_turn.as_deref(), turn_id.as_deref())
+                                {
+                                    if active != event_turn {
+                                        continue;
+                                    }
+                                }
                                 // 事件名直接对上 `ui_kind_for`，UI 才能拿到
                                 // `turn_end` / `text_delta` 这类认识的种类；
                                 // 认不出的照样转发，不丢。
@@ -628,11 +987,11 @@ impl Engine for HttpEngine {
                                     // 事件的内容在 `payload` 里，信封只是外壳。
                                     // 把整个信封往下传，下游就永远看见 item=None，
                                     // 工具调用一条也记不到——指标全绿但什么都没量。
-                                    let payload = v
-                                        .get("payload")
-                                        .cloned()
-                                        .unwrap_or_else(|| v.clone());
-                                    out.push(Frame::notification(&method, payload));
+                                    let payload =
+                                        v.get("payload").cloned().unwrap_or_else(|| v.clone());
+                                    let mut frame = Frame::notification(&method, payload);
+                                    frame.turn_id = turn_id.clone();
+                                    out.push(frame);
                                 }
                             }
                         }
@@ -662,6 +1021,7 @@ impl Engine for HttpEngine {
             "model/list",
             "thread/start",
             "thread/read",
+            "thread/compact",
             "thread/fork",
             "thread/message",
             "thread/resume",
@@ -672,11 +1032,39 @@ impl Engine for HttpEngine {
             "prompt/request",
         ])
     }
-
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// `open --env` 会把 JSON 的引号吃掉；文件通道必须原样读回。
+    #[test]
+    fn thread_body_prefers_the_file_over_the_inline_value() {
+        let path = std::env::temp_dir().join(format!(
+            "hiq-thread-body-{}-{}.json",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&path, r#"{"auto_approve":false,"mode":"plan"}"#).unwrap();
+        let body =
+            parse_thread_body(Some(r#"{"auto_approve":true}"#.into()), Some(path.clone())).unwrap();
+        assert_eq!(body["auto_approve"], false);
+        assert_eq!(body["mode"], "plan");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 坏配置必须报错，不能静默退回 `{}`：那会让权限档位悄悄失效。
+    #[test]
+    fn malformed_inline_thread_body_is_an_error() {
+        let error = parse_thread_body(Some("{auto_approve:true}".into()), None).unwrap_err();
+        assert!(error.to_string().contains("HARNESSD_THREAD_BODY"));
+    }
+
+    #[test]
+    fn missing_thread_body_defaults_to_an_empty_object() {
+        assert_eq!(parse_thread_body(None, None).unwrap(), json!({}));
+    }
 
     /// 引擎的能力清单会列出 `prompt/capabilities` 这类**它自己那边**的方法，
     /// 我们的 HTTP 传输没实现。不取交集就会被当成可路由方法去调，
@@ -697,10 +1085,13 @@ mod tests {
         let seen = connections.clone();
         std::thread::spawn(move || {
             for _ in 0..4 {
-                let Ok((mut sock, _)) = listener.accept() else { break };
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
                 seen.fetch_add(1, Ordering::SeqCst);
                 // 回一个 SSE 响应头，然后立刻断开——模拟"对端静默关流"。
-                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
+                let _ =
+                    sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
             }
         });
 
@@ -717,7 +1108,10 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(closed, "对端断开后订阅应被标记为已关闭（否则死订阅会被当成活的）");
+        assert!(
+            closed,
+            "对端断开后订阅应被标记为已关闭（否则死订阅会被当成活的）"
+        );
 
         e.ensure_stream();
         let mut again = false;
@@ -731,15 +1125,191 @@ mod tests {
         assert!(again, "死订阅之后必须重订（服务端应看到第二条连接）");
     }
 
+    /// A fresh subscription must resume, not replay. codewhale's runtime API
+    /// treats `Last-Event-ID` as the journal cursor (see
+    /// `app-server/src/runtime_api.rs`, `event_stream_resume`). Without the
+    /// header the UI receives every previous delta again on each turn.
+    #[test]
+    fn resubscribe_sends_the_journal_cursor() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+
+        let mut e = HttpEngine::new(format!("http://127.0.0.1:{port}"), None);
+        e.thread_id = Some("thr_cursor".into());
+        e.last_event_id = Some(20_909);
+        e.ensure_stream();
+
+        let request = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("SSE 连接必须建立");
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("last-event-id: 20909"),
+            "重订必须带日志游标，否则引擎从头重放：{request}"
+        );
+    }
+
+    /// Switching back to a saved session must not redraw its whole history.
+    /// The thread read exposes `latest_seq`; use it as the stream's starting
+    /// point, otherwise every old delta is delivered again on top of the
+    /// transcript Orbit just rebuilt from `thread/read`.
+    #[test]
+    fn resume_starts_at_the_thread_journal_tail() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                if request.starts_with("GET /v1/threads/thr_resume ") {
+                    let body = r#"{"latest_seq":42,"thread":{"id":"thr_resume"}}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(response.as_bytes());
+                } else {
+                    let _ = tx.send(request);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n");
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+            }
+        });
+
+        let mut e = HttpEngine::new(format!("http://127.0.0.1:{port}"), None);
+        let reply = e
+            .request("thread/resume", json!({"threadId":"thr_resume"}))
+            .expect("resume must succeed");
+        assert_eq!(reply["thread"]["id"], "thr_resume");
+
+        let request = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("resume must attach the stream");
+        assert!(
+            request.to_ascii_lowercase().contains("last-event-id: 42"),
+            "切回会话必须从日志尾部开始，不能重放历史：{request}"
+        );
+    }
+
+    /// The event journal can replay the previous turn's terminal frame while
+    /// the new turn is starting. It must not reach the UI as current progress.
+    #[test]
+    fn replay_from_another_turn_is_filtered_out() {
+        use std::io::Write as _;
+
+        let body = concat!(
+            "event: item.delta\n",
+            "id: 10\n",
+            r#"data: {"seq":10,"event":"item.delta","kind":"item.delta","turn_id":"turn_old","payload":{"delta":"OLD","kind":"agent_message"}}"#,
+            "\n\n",
+            "event: turn.completed\n",
+            "id: 11\n",
+            r#"data: {"seq":11,"event":"turn.completed","kind":"turn.completed","turn_id":"turn_old","payload":{}}"#,
+            "\n\n",
+            "event: item.delta\n",
+            "id: 12\n",
+            r#"data: {"seq":12,"event":"item.delta","kind":"item.delta","turn_id":"turn_new","payload":{"delta":"NEW","kind":"agent_message"}}"#,
+            "\n\n",
+            "event: item.delta\n",
+            "id: 12\n",
+            r#"data: {"seq":12,"event":"item.delta","kind":"item.delta","turn_id":"turn_new","payload":{"delta":"NEW","kind":"agent_message"}}"#,
+            "\n\n",
+            "event: turn.completed\n",
+            "id: 13\n",
+            r#"data: {"seq":13,"event":"turn.completed","kind":"turn.completed","turn_id":"turn_new","payload":{}}"#,
+            "\n\n",
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut sock, &mut buf);
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+        });
+
+        let mut e = HttpEngine::new(format!("http://127.0.0.1:{port}"), None);
+        e.thread_id = Some("thr_replay".into());
+        e.active_turn = Some("turn_new".into());
+        e.ensure_stream();
+
+        let mut frames = Vec::new();
+        for _ in 0..80 {
+            frames.extend(e.notifications());
+            if frames
+                .iter()
+                .any(|frame| frame.method.as_deref() == Some("turn/completed"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let deltas: Vec<&str> = frames
+            .iter()
+            .filter(|frame| frame.method.as_deref() == Some("item/agentMessage/delta"))
+            .filter_map(|frame| frame.params.as_ref())
+            .filter_map(|params| params.get("delta").and_then(Value::as_str))
+            .collect();
+        assert_eq!(deltas, vec!["NEW"], "旧回合的重放不能再次显示");
+        let terminal = frames
+            .iter()
+            .find(|frame| frame.method.as_deref() == Some("turn/completed"))
+            .expect("新回合的终态必须送达");
+        assert_eq!(
+            terminal.turn_id.as_deref(),
+            Some("turn_new"),
+            "终态必须能对上是哪一轮"
+        );
+        assert_eq!(e.last_event_id, Some(13), "游标必须推进到最后一个事件");
+    }
+
     /// 建线程时必须带工作目录。不带的话引擎用它自己进程的 cwd——
     /// 实测让模型写两个语言的文件，全落进了启动引擎的那个仓库里。
     #[test]
     fn thread_body_carries_a_workspace() {
         let e = HttpEngine::new("http://127.0.0.1:1", None);
         let body = e.thread_body();
-        let ws = body.get("workspace").and_then(Value::as_str).unwrap_or_default();
+        let ws = body
+            .get("workspace")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         assert!(!ws.is_empty(), "建线程没带 workspace，引擎会用自己的 cwd");
-        assert!(std::path::Path::new(ws).is_absolute(), "workspace 必须是绝对路径：{ws}");
+        assert!(
+            std::path::Path::new(ws).is_absolute(),
+            "workspace 必须是绝对路径：{ws}"
+        );
     }
 
     /// 外部显式给了 workspace 就不覆盖——探针/桌面版各自指定自己的项目目录。
@@ -828,7 +1398,10 @@ mod tests {
         let mut e = HttpEngine::new(base, None);
         let v = e.request("app/models", json!({})).unwrap();
         assert_eq!(v["models"][0]["id"], "deepseek-v4-pro");
-        assert_eq!(v["credential"], "missing", "a missing key must be visible to the UI");
+        assert_eq!(
+            v["credential"], "missing",
+            "a missing key must be visible to the UI"
+        );
     }
 
     #[test]
@@ -872,6 +1445,9 @@ mod tests {
     fn effort_is_sent_as_reasoning_effort() {
         let base = serve_expect("reasoning_effort", r#"{"turn_id":"turn_1"}"#);
         let mut e = HttpEngine::new(base, None);
+        // This mock only implements the turn endpoint; the access PATCH is
+        // covered by its own test.
+        e.access_override = true;
         e.thread_id = Some("thr_1".into());
         let v = e
             .request("prompt/run", json!({"prompt":"hi","effort":"high"}))
@@ -886,7 +1462,11 @@ mod tests {
         e.thread_id = Some("thr_1".into());
         let v = e.request("thread/fork", json!({})).unwrap();
         assert_eq!(v["id"], "thr_2");
-        assert_eq!(e.thread_id.as_deref(), Some("thr_2"), "fork must move the session");
+        assert_eq!(
+            e.thread_id.as_deref(),
+            Some("thr_2"),
+            "fork must move the session"
+        );
     }
 
     /// 每一种 SSE 事件都必须映射到自己那一档。
@@ -910,12 +1490,22 @@ mod tests {
             }}
         });
         let method = sse_method_for(
-            v.get("kind").and_then(serde_json::Value::as_str).unwrap_or("event"), &v);
+            v.get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("event"),
+            &v,
+        );
         assert_eq!(method, "thread/tokenUsage/updated");
         let payload = v.get("payload").cloned().unwrap_or(v.clone());
         let inner = payload.get("usage").unwrap_or(&payload);
-        let input = inner.get("input_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        assert_eq!(input, 13582, "usage 必须能被解析出来，否则缓存命中率永远没有");
+        let input = inner
+            .get("input_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        assert_eq!(
+            input, 13582,
+            "usage 必须能被解析出来，否则缓存命中率永远没有"
+        );
     }
 
     #[test]
@@ -947,7 +1537,10 @@ mod tests {
         );
 
         // 认不出的要带名字转发，不能丢。
-        assert_eq!(sse_method_for("turn.usage", &empty), "thread/tokenUsage/updated");
+        assert_eq!(
+            sse_method_for("turn.usage", &empty),
+            "thread/tokenUsage/updated"
+        );
         assert_eq!(sse_method_for("weird.thing", &empty), "engine/weird.thing");
     }
 
@@ -957,7 +1550,9 @@ mod tests {
         let mut e = HttpEngine::new(base, None);
         e.thread_id = Some("thr_1".into());
         e.last_turn = Some("turn_9".into());
-        let v = e.request("thread/message", json!({"text":"wait, use the other file"})).unwrap();
+        let v = e
+            .request("thread/message", json!({"text":"wait, use the other file"}))
+            .unwrap();
         assert_eq!(v["ok"], true);
     }
 
@@ -988,7 +1583,11 @@ mod tests {
         let both = with_entries_from_items(json!({
             "items": [1], "entries": [2, 3]
         }));
-        assert_eq!(both["entries"], json!([2, 3]), "已有 entries 不能被 items 盖掉");
+        assert_eq!(
+            both["entries"],
+            json!([2, 3]),
+            "已有 entries 不能被 items 盖掉"
+        );
 
         // 连 items 都没有的空线程，也要给个空数组（orbit 要求 entries 是数组）。
         let empty = with_entries_from_items(json!({ "thread": { "id": "t" } }));
@@ -1031,7 +1630,10 @@ mod tests {
 /// 早先版本只搬 `approval_id`，结果内核看到 `tool:"unknown"`、命令也是一坨 JSON，
 /// 插件因此永远认不出"这是不是一条危险命令"。这里把 tool / command 摊平。
 pub fn approval_frame(id: u64, event: &Value) -> Frame {
-    let payload = event.get("payload").cloned().unwrap_or_else(|| event.clone());
+    let payload = event
+        .get("payload")
+        .cloned()
+        .unwrap_or_else(|| event.clone());
     let approval_id = payload
         .get("approval_id")
         .or_else(|| payload.get("approvalId"))
@@ -1092,7 +1694,10 @@ mod approval_shape_tests {
         let f = approval_frame(3, &real_event());
         assert_eq!(f.id, Some(3));
         let p = f.params.clone().unwrap();
-        assert_eq!(p["approval_id"], "approval_2ad1dc5c21aa46b3b9a7094e88a383d1");
+        assert_eq!(
+            p["approval_id"],
+            "approval_2ad1dc5c21aa46b3b9a7094e88a383d1"
+        );
         assert_eq!(p["tool"], "bash");
         assert_eq!(p["command"], "echo hi");
     }
@@ -1101,9 +1706,15 @@ mod approval_shape_tests {
     #[test]
     fn the_command_is_flat_not_a_json_blob() {
         let f = approval_frame(1, &real_event());
-        let cmd = f.params.as_ref().unwrap()["command"].as_str().unwrap().to_string();
+        let cmd = f.params.as_ref().unwrap()["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_eq!(cmd, "echo hi");
-        assert!(!cmd.starts_with('{'), "command must not be the whole params: {cmd}");
+        assert!(
+            !cmd.starts_with('{'),
+            "command must not be the whole params: {cmd}"
+        );
     }
 }
 

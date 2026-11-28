@@ -34,7 +34,11 @@ fn default_timeout() -> u64 {
 
 fn repo_root() -> PathBuf {
     // xtask 在 crates/xtask 下，仓库根是再上两级
-    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .to_path_buf()
 }
 
 fn load_tasks(only: Option<&str>) -> Result<Vec<Task>> {
@@ -94,7 +98,11 @@ fn sh(cmd: &str, cwd: &Path, extra_env: &[(&str, String)], timeout_s: u64) -> (b
         c.env(k, v);
     }
     // 超时靠外部 `timeout` 不存在（macOS 没有），这里用轮询 + kill。
-    let mut child = match c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn() {
+    let mut child = match c
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
         Ok(ch) => ch,
         Err(e) => return (false, format!("spawn: {e}"), 0.0),
     };
@@ -106,7 +114,11 @@ fn sh(cmd: &str, cwd: &Path, extra_env: &[(&str, String)], timeout_s: u64) -> (b
                 if Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return (false, format!("timeout after {timeout_s}s"), t0.elapsed().as_secs_f64());
+                    return (
+                        false,
+                        format!("timeout after {timeout_s}s"),
+                        t0.elapsed().as_secs_f64(),
+                    );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -126,9 +138,17 @@ fn sh(cmd: &str, cwd: &Path, extra_env: &[(&str, String)], timeout_s: u64) -> (b
 fn apply_gold(t: &Task, dir: &Path) -> Result<()> {
     for (name, script) in &t.gold {
         if name == "__script__" {
-            let st = Command::new("python3").arg("-c").arg(script).current_dir(dir).output()?;
+            let st = Command::new("python3")
+                .arg("-c")
+                .arg(script)
+                .current_dir(dir)
+                .output()?;
             if !st.status.success() {
-                bail!("gold failed for {}: {}", t.id, String::from_utf8_lossy(&st.stderr));
+                bail!(
+                    "gold failed for {}: {}",
+                    t.id,
+                    String::from_utf8_lossy(&st.stderr)
+                );
             }
         } else {
             std::fs::write(dir.join(name), script)?;
@@ -146,15 +166,22 @@ fn read_log(dir: &Path) -> Value {
     let Ok(text) = std::fs::read_to_string(&p) else {
         return json!({});
     };
-    let (mut calls, mut denied, mut repeats, mut input, mut cached) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut calls, mut denied, mut repeats, mut input, mut cached) =
+        (0i64, 0i64, 0i64, 0i64, 0i64);
     let mut blocked = false;
     for line in text.lines() {
-        let Ok(e) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(e) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         let payload = e.get("payload").cloned().unwrap_or(Value::Null);
         match e.get("kind").and_then(Value::as_str) {
             Some("tool.call") => {
                 calls += 1;
-                if payload.get("repeat").and_then(Value::as_bool).unwrap_or(false) {
+                if payload
+                    .get("repeat")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
                     repeats += 1;
                 }
                 if payload.get("status").and_then(Value::as_str) == Some("uncertain") {
@@ -163,13 +190,23 @@ fn read_log(dir: &Path) -> Value {
             }
             Some("guard.deny") => denied += 1,
             Some("usage") => {
-                input += payload.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                cached += payload.get("cached_tokens").and_then(Value::as_i64).unwrap_or(0);
+                input += payload
+                    .get("input_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                cached += payload
+                    .get("cached_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
             }
             _ => {}
         }
     }
-    let rework = if calls > 0 { (repeats as f64 / calls as f64 * 1000.0).round() / 1000.0 } else { 0.0 };
+    let rework = if calls > 0 {
+        (repeats as f64 / calls as f64 * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    };
     json!({
         "tool_calls": calls,
         "denials": denied,
@@ -184,7 +221,10 @@ fn read_log(dir: &Path) -> Value {
 pub fn main_cmd(args: &[String]) -> Result<i32> {
     let has = |f: &str| args.iter().any(|a| a == f);
     let val = |f: &str| -> Option<String> {
-        args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned()
+        args.iter()
+            .position(|a| a == f)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
     };
     let tasks = load_tasks(val("--task").as_deref())?;
     if tasks.is_empty() {
@@ -192,7 +232,12 @@ pub fn main_cmd(args: &[String]) -> Result<i32> {
     }
     if has("--list") {
         for t in &tasks {
-            println!("{:<22} {:<11} {}", t.id, t.kind, t.prompt.chars().take(70).collect::<String>());
+            println!(
+                "{:<22} {:<11} {}",
+                t.id,
+                t.kind,
+                t.prompt.chars().take(70).collect::<String>()
+            );
         }
         return Ok(0);
     }
@@ -249,7 +294,12 @@ fn run(tasks: &[Task], solver: String, out_path: Option<String>) -> Result<i32> 
             apply_gold(t, &d)?;
             (true, "gold".to_string(), 0.0)
         } else {
-            let r = sh(&solver, &d, &[("TASK_PROMPT", t.prompt.clone())], t.timeout_s + 120);
+            let r = sh(
+                &solver,
+                &d,
+                &[("TASK_PROMPT", t.prompt.clone())],
+                t.timeout_s + 120,
+            );
             if !r.0 {
                 solver_failures.push(json!({
                     "id": t.id,
@@ -260,7 +310,12 @@ fn run(tasks: &[Task], solver: String, out_path: Option<String>) -> Result<i32> 
                     "!! solver failed on {} after {:.1}s: {}",
                     t.id,
                     r.2,
-                    r.1.lines().next().unwrap_or("(no output)").chars().take(160).collect::<String>()
+                    r.1.lines()
+                        .next()
+                        .unwrap_or("(no output)")
+                        .chars()
+                        .take(160)
+                        .collect::<String>()
                 );
             }
             r
@@ -281,23 +336,43 @@ fn run(tasks: &[Task], solver: String, out_path: Option<String>) -> Result<i32> 
         }
         println!(
             "{:<22} {:<11} {:<4} {:>6}s tools={} denied={} rework={}",
-            t.id, t.kind, if ok { "PASS" } else { "FAIL" },
-            res["duration_s"], res["tool_calls"], res["denials"], res["rework_rate"]
+            t.id,
+            t.kind,
+            if ok { "PASS" } else { "FAIL" },
+            res["duration_s"],
+            res["tool_calls"],
+            res["denials"],
+            res["rework_rate"]
         );
         results.push(res);
         let _ = std::fs::remove_dir_all(&d);
-        let _ = ok_solve; let _ = solve_out;
+        let _ = ok_solve;
+        let _ = solve_out;
     }
 
     let n = results.len() as f64;
-    let passed = results.iter().filter(|r| r["pass"].as_bool().unwrap_or(false)).count();
+    let passed = results
+        .iter()
+        .filter(|r| r["pass"].as_bool().unwrap_or(false))
+        .count();
     let sum = |k: &str| -> f64 { results.iter().map(|r| r[k].as_f64().unwrap_or(0.0)).sum() };
     let input_total = sum("input_tokens");
-    let greenfield: Vec<_> = results.iter().filter(|r| r["kind"] == "greenfield").collect();
-    let brownfield: Vec<_> = results.iter().filter(|r| r["kind"] == "brownfield").collect();
+    let greenfield: Vec<_> = results
+        .iter()
+        .filter(|r| r["kind"] == "greenfield")
+        .collect();
+    let brownfield: Vec<_> = results
+        .iter()
+        .filter(|r| r["kind"] == "brownfield")
+        .collect();
     let pass_rate = |v: &[&Value]| -> f64 {
-        if v.is_empty() { 0.0 } else {
-            let p = v.iter().filter(|r| r["pass"].as_bool().unwrap_or(false)).count() as f64;
+        if v.is_empty() {
+            0.0
+        } else {
+            let p = v
+                .iter()
+                .filter(|r| r["pass"].as_bool().unwrap_or(false))
+                .count() as f64;
             (p / v.len() as f64 * 1000.0).round() / 1000.0
         }
     };
@@ -322,16 +397,27 @@ fn run(tasks: &[Task], solver: String, out_path: Option<String>) -> Result<i32> 
     });
 
     if !solver_failures.is_empty() {
-        println!("\n!! {} 道题的 solver 自己失败了——这些分数不说明模型能力，先查 solver：", solver_failures.len());
+        println!(
+            "\n!! {} 道题的 solver 自己失败了——这些分数不说明模型能力，先查 solver：",
+            solver_failures.len()
+        );
         for f in solver_failures.iter().take(3) {
-            println!("   - {} ({}s): {:?}", f["id"], f["seconds"], f["output"].get(0));
+            println!(
+                "   - {} ({}s): {:?}",
+                f["id"],
+                f["seconds"],
+                f["output"].get(0)
+            );
         }
     }
     println!("\n{}", serde_json::to_string_pretty(&summary)?);
     if let Some(p) = out_path {
-        std::fs::write(&p, serde_json::to_string_pretty(&json!({
-            "summary": summary, "results": results, "solver_failures": solver_failures
-        }))?)?;
+        std::fs::write(
+            &p,
+            serde_json::to_string_pretty(&json!({
+                "summary": summary, "results": results, "solver_failures": solver_failures
+            }))?,
+        )?;
         println!("written: {p}");
     }
     Ok(if passed == results.len() { 0 } else { 1 })

@@ -1,0 +1,26 @@
+[package]
+name = "hiq-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hiq-gateway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+futures = "0.3"
+hiq-capabilities = { path = "../hiq-capabilities" }
+local-ip-address = "0.6"
+orbit-dim-bridge = { path = "../orbit-dim-bridge" }
+qrcode = "0.14"
+rand = "0.9"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2"
+tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "sync", "time"] }
+uuid.workspace = true

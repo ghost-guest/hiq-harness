@@ -19,19 +19,20 @@ use std::time::Duration;
 use gpui::{
     div, img, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable,
     Font, FontFeatures, FontStyle, FontWeight, Hsla, Image, ImageFormat, ImageSource,
-    ListAlignment, ListState, ObjectFit, Render, ScrollHandle, StyledText, Subscription, TextRun,
-    Timer, Window,
+    ListAlignment, ListState, ObjectFit, Pixels, Render, ScrollHandle, StyledText, Subscription,
+    TextRun, Timer, Window,
 };
 
-use crate::app::{
-    button_frame, empty_state, file_badge, file_glyph, icon, icon_button_frame, nerd_font_family,
-    press, ControlExt, EmptyFill, TipExt,
-};
 use crate::composer::ComposerInput;
 use crate::highlight::{self, Lang, Token};
-use crate::theme::tokens::RaisedExt;
-use crate::theme::tokens::{button, ButtonSize, DynamicSpacing, IconSize, Radius, TextSize};
+use crate::theme::tokens::{ButtonSize, DynamicSpacing, IconSize, TextSize};
 use crate::theme::{self, Theme, ThemeMode};
+use crate::ui::button::IconButton;
+use crate::ui::button::{Button, ButtonVariant};
+use crate::ui::chip::{Badge, BadgeFill};
+use crate::ui::list::virtual_list;
+use crate::ui::prelude::{empty_state, file_badge, file_glyph, icon, nerd_font_family, EmptyFill};
+use crate::ui::tab::{tab_strip, Tab as TabButton};
 
 /// Files above this are not previewed. Two megabytes is far past any source
 /// file a person reads and well under anything that would stall a frame.
@@ -46,6 +47,37 @@ const BINARY_SNIFF_BYTES: usize = 8_000;
 
 /// Idle beat after the last keystroke before the editor writes to disk.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// The open-file tabs and the strip's close button share this frame.
+const TAB_SIZE: ButtonSize = ButtonSize::Medium;
+
+/// The path toolbar's height at the default UI size (scaled with it).
+const TOOLBAR_H: f32 = 34.;
+
+/// The room around the tabs inside their strip, on every side. Small enough
+/// that the first tab's corner (the button radius) runs nearly concentric
+/// with the card's own rounded corner just outside it. Whole pixels: a scaled
+/// UI makes it fractional, and layout rounding would then split it unevenly
+/// above and below the tab.
+fn strip_inset(theme: &Theme) -> Pixels {
+    DynamicSpacing::Base04.px(theme).round()
+}
+
+/// The tab strip's height: a tab plus [`strip_inset`] above and below, so the
+/// tabs stay centred however large the UI font makes them. Layout boxes are
+/// border-box, so the bottom hairline is added on top rather than taken out
+/// of the bottom inset.
+fn tab_strip_height(theme: &Theme) -> Pixels {
+    TAB_SIZE.height(theme) + strip_inset(theme) * 2. + crate::theme::tokens::BORDER_WIDTH
+}
+
+/// The header's shared content edge, from the card's sides: where a tab's
+/// glyph starts (the strip inset plus the tab's own padding). The path
+/// toolbar under the strip insets its text by the same amount, so the file
+/// name, the path and the trailing controls line up in two columns.
+fn header_content_inset(theme: &Theme) -> Pixels {
+    strip_inset(theme) + TAB_SIZE.padding_x(theme)
+}
 
 /// How a loaded file should be painted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,7 +338,7 @@ enum SaveState {
     Failed(String),
 }
 
-struct Tab {
+struct FileTab {
     /// Stable id: observers and save timers outlive a shift in the tab vec.
     id: u64,
     path: PathBuf,
@@ -333,7 +365,7 @@ struct Tab {
     _sub: Subscription,
 }
 
-impl Tab {
+impl FileTab {
     fn editable(&self) -> bool {
         self.content.as_ref().is_some_and(FileContent::editable)
     }
@@ -347,18 +379,10 @@ impl Tab {
 /// [`ComposerInput`].
 pub struct FileViewer {
     open: bool,
-    tabs: Vec<Tab>,
+    tabs: Vec<FileTab>,
     active: usize,
     loading: bool,
     list: ListState,
-    /// Leading inset the tab strip gives its first tab. The surface spans the
-    /// window when the sessions sidebar is collapsed, so this clears the macOS
-    /// traffic lights and the sidebar/history controls overlaid in the
-    /// titlebar (mirrors the Git/Usage page headers).
-    chrome_leading: f32,
-    /// Reserve the top-right caption-controls inset (Windows only, and only
-    /// while this surface is the window's rightmost column).
-    reserve_controls: bool,
     /// Horizontal scroll of the tab strip, so a long run of open files stays
     /// reachable instead of being clipped off the right edge.
     tab_scroll: ScrollHandle,
@@ -381,8 +405,6 @@ impl FileViewer {
             active: 0,
             loading: false,
             list: ListState::new(0, ListAlignment::Top, px(400.)),
-            chrome_leading: 12.,
-            reserve_controls: false,
             tab_scroll: ScrollHandle::new(),
             focus: cx.focus_handle().tab_stop(true),
             focus_pending: false,
@@ -482,7 +504,7 @@ impl FileViewer {
         let sub = cx.observe(&editor, move |this, editor, cx| {
             this.on_editor_changed(id, &editor, cx);
         });
-        self.tabs.push(Tab {
+        self.tabs.push(FileTab {
             id,
             path,
             display,
@@ -769,14 +791,7 @@ impl FileViewer {
         // The tabs live in their own horizontally scrollable row: a long run of
         // open files stays reachable (trackpad / shift-wheel) instead of
         // clipping off the right edge. The close button stays pinned outside it.
-        let mut tabs = div()
-            .id("viewer-tabs")
-            .h_full()
-            .flex()
-            .items_center()
-            .gap(DynamicSpacing::Base06.px(&theme))
-            .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll);
+        let mut tabs = tab_strip("viewer-tabs", &self.tab_scroll, TAB_SIZE, &theme);
         for (index, tab) in self.tabs.iter().enumerate() {
             let active = index == self.active;
             let name = tab
@@ -796,148 +811,94 @@ impl FileViewer {
                 fallback,
             );
             tabs = tabs.child(
-                press(
-                    div()
-                        .id(gpui::ElementId::Name(format!("viewer-tab-{index}").into()))
-                        .h(ButtonSize::Medium.height(&theme))
-                        .max_w(px(220.))
-                        // Never shrink below a readable width: past the strip's
-                        // edge the row scrolls instead of crushing every tab.
-                        .flex_none()
-                        .px(DynamicSpacing::Base08.px(&theme))
-                        .flex()
-                        .items_center()
-                        .gap(DynamicSpacing::Base06.px(&theme))
-                        .rounded(button::RADIUS.px(&theme))
-                        .cursor_pointer()
-                        .text_size(TextSize::Small.px(&theme))
-                        .when(active, |el| el.bg(theme.surface_active))
-                        .when(!active, |el| {
-                            el.text_color(theme.text_muted).hover_quiet(&theme)
-                        }),
+                TabButton::new(
+                    gpui::ElementId::Name(format!("viewer-tab-{index}").into()),
+                    name,
                 )
+                .size(TAB_SIZE)
+                .glyph(glyph)
+                .active(active)
+                .dirty(tab.dirty)
+                .close(
+                    gpui::ElementId::Name(format!("viewer-tab-close-{index}").into()),
+                    tr!("explorer.close_tab"),
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.close_tab(index, cx);
+                    }),
+                )
+                .render(&theme)
+                .debug_selector(move || format!("viewer-tab-{index}"))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.activate(index, cx);
                     // Reveal the tab the user just activated if the strip has
                     // scrolled.
                     this.tab_scroll.scroll_to_item(index);
-                }))
-                .child(glyph)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            theme.text_primary
-                        } else {
-                            theme.text_muted
-                        })
-                        .child(name),
-                )
-                .when(tab.dirty, |el| {
-                    el.child(
-                        div()
-                            .size(DynamicSpacing::Base06.px(&theme))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(theme.accent),
-                    )
-                })
-                .child(
-                    icon_button_frame(
-                        div().id(gpui::ElementId::Name(
-                            format!("viewer-tab-close-{index}").into(),
-                        )),
-                        &theme,
-                        ButtonSize::None,
-                    )
-                    .tip(tr!("explorer.close_tab"))
-                    .cursor_pointer()
-                    .hover_state(&theme)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.close_tab(index, cx);
-                        // Click handlers bubble: without this the tab's
-                        // own `on_click` below would also run with the
-                        // now-stale `index` and index past the shrunken
-                        // tab list (out-of-bounds panic).
-                        cx.stop_propagation();
-                    }))
-                    .child(icon(
-                        "icons/x.svg",
-                        ButtonSize::None.icon_size().px(&theme),
-                        if active {
-                            theme.text_primary
-                        } else {
-                            theme.text_muted
-                        },
-                    )),
-                ),
+                })),
             );
         }
+        // One inset on every side of the tabs: the strip is the tab's own
+        // height plus that inset above and below, so the tab stays centred at
+        // any UI size, and the first tab sits the same distance from the
+        // card's top and leading edges, just inside its rounded corner. The
+        // page sits in a card under the shared top bar, so no titlebar or
+        // caption-button clearance is needed here.
+        let inset = strip_inset(&theme);
         div()
-            .h(px(40.))
+            .debug_selector(|| "viewer-tab-strip".into())
+            .h(tab_strip_height(&theme))
             .flex_none()
             .flex()
             .items_center()
             .gap(DynamicSpacing::Base06.px(&theme))
-            // The surface spans the window when the sidebar is collapsed, so
-            // the leading inset keeps the first tab clear of the macOS traffic
-            // lights and the overlaid titlebar controls; the trailing inset
-            // clears the app's own caption buttons where it draws them.
-            .pl(px(self.chrome_leading))
-            .pr(px(if self.reserve_controls {
-                crate::platform::WINDOW_CONTROLS_W
-            } else {
-                f32::from(DynamicSpacing::Base16.px(&theme))
-            }))
+            .px(inset)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline())
             .child(tabs.flex_1().min_w_0())
             .child(
-                icon_button_frame(div().id("viewer-close"), &theme, ButtonSize::Default)
+                // The tab's height, so the row's two controls share one top
+                // and bottom edge and the ✕ lines up with the toolbar's
+                // trailing badge below.
+                IconButton::new("viewer-close", "icons/x.svg")
+                    .size(TAB_SIZE)
+                    .ink(theme.text_muted)
                     .tip(tr!("common.close"))
-                    .cursor_pointer()
-                    .hover_state(&theme)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        // Close here — this listener already holds the viewer's
-                        // lease, so the app callback must not re-enter `update`
-                        // on this entity (that would double-lease and abort).
-                        let on_close = this.on_close.clone();
-                        this.hide(cx);
-                        on_close(cx);
-                    }))
-                    .child(icon(
-                        "icons/x.svg",
-                        ButtonSize::Default.icon_size().px(&theme),
-                        theme.text_muted,
-                    )),
+                    .on_click(
+                        &theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            // Close here — this listener already holds the viewer's
+                            // lease, so the app callback must not re-enter `update`
+                            // on this entity (that would double-lease and abort).
+                            let on_close = this.on_close.clone();
+                            this.hide(cx);
+                            on_close(cx);
+                        }),
+                    ),
             )
             .into_any_element()
     }
 
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let height = theme.ui_px(TOOLBAR_H);
         let Some(tab) = self.tabs.get(self.active) else {
-            return div().h(px(34.)).flex_none().into_any_element();
+            return div().h(height).flex_none().into_any_element();
         };
         let Some(content) = tab.content.as_ref() else {
-            return div().h(px(34.)).flex_none().into_any_element();
+            return div().h(height).flex_none().into_any_element();
         };
         let size = format_bytes(content.bytes);
         let lines = tr!("explorer.lines", count = content.line_count());
         div()
-            .h(px(34.))
+            .debug_selector(|| "viewer-toolbar".into())
+            .h(height)
             .flex_none()
-            .px(DynamicSpacing::Base16.px(&theme))
+            // The path starts on the tab label's leading edge above it, and
+            // the trailing badge ends where the strip's ✕ glyph does.
+            .px(header_content_inset(&theme))
             .flex()
             .items_center()
             .gap(DynamicSpacing::Base12.px(&theme))
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.hairline())
             .font_family(theme::code_font_family())
             .text_size(TextSize::Small.px(&theme))
             .text_color(theme.text_muted)
@@ -964,22 +925,19 @@ impl FileViewer {
             })
             .when(content.mode == Mode::Markdown && content.editable(), |el| {
                 el.child(
-                    button_frame(div().id("viewer-md-toggle"), &theme, ButtonSize::Compact)
-                        .raised(theme.surface_elevated, &theme)
-                        .border_1()
-                        .border_color(theme.border)
-                        .font_family(theme::ui_font_family())
-                        .cursor_pointer()
-                        .text_color(theme.text_secondary)
-                        .hover_state(&theme)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.toggle_markdown_preview(cx)
-                        }))
-                        .child(if tab.markdown_preview {
+                    Button::new("viewer-md-toggle", ButtonVariant::Secondary)
+                        .size(ButtonSize::Compact)
+                        .label(if tab.markdown_preview {
                             tr!("explorer.edit")
                         } else {
                             tr!("explorer.preview")
-                        }),
+                        })
+                        .on_click(
+                            &theme,
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_markdown_preview(cx)
+                            }),
+                        ),
                 )
             })
             .child(self.status_chip(theme, tab))
@@ -987,7 +945,7 @@ impl FileViewer {
     }
 
     /// Read-only lock for non-editable modes; autosave status for editable ones.
-    fn status_chip(&self, theme: Theme, tab: &Tab) -> AnyElement {
+    fn status_chip(&self, theme: Theme, tab: &FileTab) -> AnyElement {
         let (label, color) = if !tab.editable() {
             (tr!("explorer.read_only"), theme.text_muted)
         } else if tab.conflict {
@@ -1003,27 +961,24 @@ impl FileViewer {
                 ),
             }
         };
-        div()
-            .flex_none()
-            .h(px(20.))
-            .px(DynamicSpacing::Base06.px(&theme))
-            .rounded(Radius::Small.px(&theme))
-            .bg(theme.surface_elevated)
-            .border_1()
-            .border_color(theme.border)
-            .font_family(theme::ui_font_family())
-            .flex()
-            .items_center()
-            .gap(DynamicSpacing::Base04.px(&theme))
-            .when(!tab.editable(), |el| {
-                el.child(icon(
-                    "icons/lock.svg",
-                    IconSize::Indicator.px(&theme),
-                    theme.text_muted,
-                ))
-            })
-            .child(div().text_color(color).child(label))
-            .into_any_element()
+        let badge = Badge::new(
+            label,
+            color,
+            BadgeFill::Framed {
+                face: theme.surface_elevated,
+                edge: theme.hairline(),
+            },
+        );
+        let badge = if tab.editable() {
+            badge
+        } else {
+            badge.leading(icon(
+                "icons/lock.svg",
+                IconSize::Indicator.px(&theme),
+                theme.text_muted,
+            ))
+        };
+        badge.render(&theme)
     }
 
     fn body(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1142,13 +1097,13 @@ impl FileViewer {
 
     fn text_body(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity().downgrade();
-        let list = gpui::list(self.list.clone(), move |index, _window, cx| {
+        let list = virtual_list(self.list.clone(), move |index, _window, cx| {
             entity
                 .upgrade()
                 .map(|entity| entity.update(cx, |this, cx| this.render_line(index, cx)))
                 .unwrap_or_else(|| div().into_any_element())
         })
-        .size_full();
+        .w_full();
         div()
             .flex_1()
             .min_h_0()
@@ -1193,7 +1148,7 @@ impl FileViewer {
                     .flex()
                     .justify_end()
                     .border_r_1()
-                    .border_color(theme.border)
+                    .border_color(theme.hairline())
                     .text_color(theme.text_muted)
                     .child((index + 1).to_string()),
             )
@@ -1255,7 +1210,7 @@ fn loading_state(theme: &Theme) -> AnyElement {
         .items_center()
         .justify_center()
         .gap(DynamicSpacing::Base08.px(theme))
-        .child(crate::app::spinner(
+        .child(crate::ui::prelude::spinner(
             "viewer-loading",
             IconSize::Small.px(theme),
             theme.text_muted,
@@ -1349,7 +1304,7 @@ fn active_after_close(active: usize, index: usize, len_after: usize) -> usize {
 /// Whether a tab currently paints its editor, as opposed to a read-only body
 /// or the Markdown preview. Used to pick a focus target that exists in the
 /// tree: focusing a hidden editor would drop focus and the `Files` context.
-fn editor_shown(tab: &Tab) -> bool {
+fn editor_shown(tab: &FileTab) -> bool {
     let Some(content) = tab.content.as_ref() else {
         return false;
     };
@@ -1362,7 +1317,7 @@ fn editor_shown(tab: &Tab) -> bool {
 
 /// The Explorer's editing surface. A column so the editor's `flex_1` grows
 /// vertically; a row would leave its height auto and collapse the buffer to 0.
-fn editor_body(theme: Theme, tab: &Tab) -> AnyElement {
+fn editor_body(theme: Theme, tab: &FileTab) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -1419,7 +1374,7 @@ impl Render for FileViewer {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(theme.background)
+            .bg(theme.page_canvas())
             .child(self.tab_strip(theme, cx))
             .child(self.toolbar(theme, cx))
             .child(self.body(theme, cx))
@@ -1613,5 +1568,54 @@ mod tests {
             max > px(0.),
             "the strip must scroll when 12 tabs overflow a 420px window, max offset {max:?}"
         );
+    }
+
+    /// The tab sits centred in its strip with the same inset from the top and
+    /// the leading edge, at the default and at a large UI size, and the path
+    /// toolbar starts its text on the tab's content edge. The strip used to be
+    /// a fixed 40px while the tab grew with the UI font, so a large UI left the
+    /// tab pressed against the hairline under it.
+    #[gpui::test]
+    fn the_tab_is_centred_and_aligned_at_every_ui_size(cx: &mut gpui::TestAppContext) {
+        use crate::theme::ThemeId;
+        use gpui::{point, size};
+
+        for font_size in [14., 20.] {
+            let mut theme = Theme::for_id(ThemeId::Orbit);
+            theme.ui.ui_font_size = font_size;
+            cx.update(|app| app.set_global(theme));
+            let cx = cx.add_empty_window();
+            let viewer = cx.new(|cx| FileViewer::new(Rc::new(|_| {}), cx));
+            viewer.update(cx, |viewer, cx| {
+                viewer.show(
+                    PathBuf::from("/tmp/orbit-viewer-centred.md"),
+                    "CHANGELOG.md".into(),
+                    cx,
+                );
+            });
+            let _ = cx.draw(point(px(0.), px(0.)), size(px(800.), px(600.)), |_, _| {
+                viewer.clone()
+            });
+            let strip = cx.debug_bounds("viewer-tab-strip").expect("the strip");
+            let tab = cx.debug_bounds("viewer-tab-0").expect("the tab");
+
+            let above = tab.top() - strip.top();
+            let below = strip.bottom() - crate::theme::tokens::BORDER_WIDTH - tab.bottom();
+            let leading = tab.left() - strip.left();
+            assert!(
+                (above - below).abs() < px(0.5),
+                "{font_size}px UI: the tab is centred ({above:?} above, {below:?} below)"
+            );
+            assert!(
+                (above - leading).abs() < px(0.5),
+                "{font_size}px UI: one inset above and before the tab ({above:?} vs {leading:?})"
+            );
+            assert_eq!(tab.size.height, TAB_SIZE.height(&theme), "{font_size}px UI");
+            assert_eq!(
+                leading + TAB_SIZE.padding_x(&theme),
+                header_content_inset(&theme),
+                "{font_size}px UI: the tab glyph starts on the toolbar's text edge"
+            );
+        }
     }
 }

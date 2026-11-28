@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "hiq_echo_go": {
+      "type": "stdio",
+      "command": "bin/hiq-echo-go",
+      "args": []
+    }
+  }
+}
+

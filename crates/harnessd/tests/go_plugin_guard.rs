@@ -75,7 +75,9 @@ fn decide(host: &mut PluginHost, command: &str) -> serde_json::Value {
 
 #[test]
 fn the_safety_guard_denies_the_four_dangerous_shapes() {
-    let Some(bin) = build_plugin("go_plugin_guard") else { return };
+    let Some(bin) = build_plugin("go_plugin_guard") else {
+        return;
+    };
     let mut host = PluginHost::new();
     host.load(&PluginSpec::new(
         "guard-safety",
@@ -127,7 +129,11 @@ fn the_safety_guard_denies_the_four_dangerous_shapes() {
         .call_tool("safety.rules", json!({}))
         .expect("safety.rules is registered")
         .expect("safety.rules answers");
-    assert_eq!(rules["content"]["rules"].as_array().map(Vec::len), Some(7), "{rules}");
+    assert_eq!(
+        rules["content"]["rules"].as_array().map(Vec::len),
+        Some(7),
+        "{rules}"
+    );
 
     let _ = std::fs::remove_file(&bin);
 }
@@ -135,7 +141,9 @@ fn the_safety_guard_denies_the_four_dangerous_shapes() {
 /// 拒绝理由要能走到内核日志里——否则用户只看到"被拦"，不知道为什么。
 #[test]
 fn a_denial_reason_reaches_the_kernel_log() {
-    let Some(bin) = build_plugin("go_plugin_guard") else { return };
+    let Some(bin) = build_plugin("go_plugin_guard") else {
+        return;
+    };
     use harnessd::engine::MockEngine;
     use harnessd::protocol::Frame;
     use harnessd::server::Supervisor;
@@ -150,7 +158,11 @@ fn a_denial_reason_reaches_the_kernel_log() {
     let log = Log::open(&log_path).expect("open log");
     let mut sup = Supervisor::new(engine, log, 128_000);
     sup.plugins
-        .load(&PluginSpec::new("guard-safety", bin.to_string_lossy(), vec![]))
+        .load(&PluginSpec::new(
+            "guard-safety",
+            bin.to_string_lossy(),
+            vec![],
+        ))
         .expect("load plugin");
 
     sup.engine.emit_request(
@@ -168,7 +180,10 @@ fn a_denial_reason_reaches_the_kernel_log() {
     assert!(declined, "the guard's deny did not become a wire decline");
 
     let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(logged.contains("guard.deny"), "no denial in the log: {logged}");
+    assert!(
+        logged.contains("guard.deny"),
+        "no denial in the log: {logged}"
+    );
     assert!(
         logged.contains("force"),
         "the denial did not carry the plugin's reason: {logged}"
@@ -183,11 +198,16 @@ fn a_denial_reason_reaches_the_kernel_log() {
 /// 这条测的是"内核把配置送进去了"这件事，而不是插件自己怎么读。
 #[test]
 fn a_plugin_can_be_configured_without_rebuilding_it() {
-    let Some(bin) = build_plugin("go_plugin_guard") else { return };
+    let Some(bin) = build_plugin("go_plugin_guard") else {
+        return;
+    };
     let mut cfg_path = std::env::temp_dir();
     cfg_path.push(format!("guard-safety-cfg-{}.json", std::process::id()));
-    std::fs::write(&cfg_path, r#"{"disabled":["force-push"],"protected_env":["secrets.yaml"]}"#)
-        .expect("write config");
+    std::fs::write(
+        &cfg_path,
+        r#"{"disabled":["force-push"],"protected_env":["secrets.yaml"]}"#,
+    )
+    .expect("write config");
 
     let mut host = PluginHost::new();
     host.load(
@@ -209,7 +229,11 @@ fn a_plugin_can_be_configured_without_rebuilding_it() {
         .call_tool("safety.rules", json!({}))
         .expect("registered")
         .expect("answers");
-    assert_eq!(rules["content"]["rules"].as_array().map(Vec::len), Some(6), "{rules}");
+    assert_eq!(
+        rules["content"]["rules"].as_array().map(Vec::len),
+        Some(6),
+        "{rules}"
+    );
     assert_eq!(
         rules["content"]["protected_env"][0], "secrets.yaml",
         "{rules}"

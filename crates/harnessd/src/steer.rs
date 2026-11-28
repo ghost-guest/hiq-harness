@@ -38,7 +38,11 @@ pub struct SteerGate {
 
 impl SteerGate {
     pub fn new(mode: SteerMode) -> Self {
-        Self { mode, queue: VecDeque::new(), released: 0 }
+        Self {
+            mode,
+            queue: VecDeque::new(),
+            released: 0,
+        }
     }
 
     pub fn mode(&self) -> SteerMode {
@@ -93,7 +97,10 @@ mod tests {
     fn immediate_releases_at_item_boundary() {
         let mut g = SteerGate::new(SteerMode::Immediate);
         g.push("actually use postgres");
-        assert_eq!(g.at_safe_point(SafePoint::ItemDone).as_deref(), Some("actually use postgres"));
+        assert_eq!(
+            g.at_safe_point(SafePoint::ItemDone).as_deref(),
+            Some("actually use postgres")
+        );
         assert_eq!(g.pending(), 0);
     }
 
@@ -101,8 +108,15 @@ mod tests {
     fn after_turn_holds_until_turn_end() {
         let mut g = SteerGate::new(SteerMode::AfterTurn);
         g.push("next do X");
-        assert_eq!(g.at_safe_point(SafePoint::ItemDone), None, "must not interrupt the turn");
-        assert_eq!(g.at_safe_point(SafePoint::TurnDone).as_deref(), Some("next do X"));
+        assert_eq!(
+            g.at_safe_point(SafePoint::ItemDone),
+            None,
+            "must not interrupt the turn"
+        );
+        assert_eq!(
+            g.at_safe_point(SafePoint::TurnDone).as_deref(),
+            Some("next do X")
+        );
     }
 
     #[test]

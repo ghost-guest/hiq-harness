@@ -83,8 +83,8 @@ crates/orbit-pi/        GPUI app — window, shell, chat, settings
                         draining while no window is open
   src/commands.rs       command registry (D13): keymap rows, palette metadata, and the shortcut reference
   src/i18n.rs           AppLanguage + locale detection; the `tr!`/`tr_cow!` macros
-  locales/              translations: en.yml is the source of truth, one file per locale
-                        (generated from en.yml + scripts/i18n_glossary*.py)
+  locales/              translations: en.yml is the source of truth for keys, one hand-edited
+                        file per locale (kept in step by scripts/check_i18n.py --sync)
   src/app.rs            OrbitApp state model + shared types + controller wiring (module map in the file header)
   src/backdrop.rs       the new-task page's backdrop: a painted ordered-dither field (8×8 Bayer screen,
                         four dot sizes) with the app monogram screened into it and a light that crosses it
@@ -94,6 +94,8 @@ crates/orbit-pi/        GPUI app — window, shell, chat, settings
   src/app/pickers.rs    model, command-palette, branch, and new-task workspace pickers
   src/app/composer_ops.rs autocomplete, attachments, "+" add-menu, model/thinking chips
   src/app/sidebar.rs    sidebar rows + session/workspace row menus; project-list prefs
+                        and reordering (header and session-row drag, menu Move
+                        up/down, ⌥↑/⌥↓)
   src/app/settings.rs   Settings surface: General/Runtime/Agent/Skills/Subagents/Permissions/Plugins/Models/Appearance/Providers/About (+ provider CRUD, plugin install, model list)
   src/app/permissions_ui.rs  Settings → Permissions: baseline select, scope chips (every session /
                         main only / one subagent), one row per tool family with Inherit·Allow·Ask·Deny,
@@ -109,12 +111,41 @@ crates/orbit-pi/        GPUI app — window, shell, chat, settings
   docs/mcp.md           MCP architecture, configuration, secrets, lifecycle, troubleshooting
   src/app/updater_ui.rs signed-updater modal (check/version+changelog/Download with progress/Restart, Version History), rows, pill, event drain
   src/app/search.rs     in-transcript find (⌘F): matches, counts, prev/next, row wash
+  src/app/remote_ui.rs  remote (SSH) sessions: picker host rows, the `spawn_pi` seam every restart
+                        uses, the host-config action, and the unavailable state for local-disk surfaces
+  src/app/remote_hosts_ui.rs  Settings → Remote hosts: host rows (Test / Edit / Remove), the add/edit
+                        modal with `~/.ssh/config` alias suggestions, and the background Test connection
+  src/app/remote_providers_ui.rs  Providers & models per machine: the Machine selector, a host's
+                        signed-in providers from its own `pi --list-models`, Sign in / Refresh on the host
+  src/app/server_clone_ui.rs  "Add to a server": the dialog (server, folder, SSH/HTTPS, ignored files
+                        to copy) and the connect → clone → copy → save host → start session flow
+  src/app/remote_sessions_ui.rs  a sidebar group per remote host entry (its server's sessions in its
+                        folder), the quiet/interactive list fetches, and resume on the host
+  src/app/ssh_auth_ui.rs  SSH password logins: keys first, then the masked password dialog and the
+                        askpass retry; passwords in memory only, keyed by ssh account
+  src/server_clone.rs   the local half of "Add to a server": origin (credentials stripped) and
+                        ignored files via git, SSH↔HTTPS URLs, the copy payload, host-output parsing
+  src/remote_sessions.rs  a host's session list: parse the host script's lines, group by entry folder
+  src/remote_hosts.rs   `~/.orbit-pi/remote-hosts.json`: lenient host list, validated ssh targets,
+                        surgical upsert/remove, `~/.ssh/config` alias discovery, the read-only probe
+  docs/remote-sessions.md  agent-only SSH sessions: launch script, safety, what is off while remote
   src/app/toast_ui.rs   in-app toast stack: push/dismiss helpers + the bottom-right layer
+  src/app/right_dock_ui.rs  the right pane's tabs: Review + delegated subagents opened from a card
+                        (strip, controller, the subagent view in the shared `dock_shell` frame)
+  src/app/git_activity_ui.rs  the sidebar Git button's GitHub half: the background `gh` check
+                        (every 5 min + window activation), marking Issues / Pull requests seen
+                        on arrival, the Settings → Privacy switch and the button's tooltip
+  src/git_activity.rs   what the Git button flags: changed files + new issues / PRs, "new" =
+                        opened after the last view, `~/.orbit-pi/git-activity.json` (switch +
+                        per-`owner/name` view times, first sight baselined)
+  src/app/repo_star.rs  Settings → About's Star / Starred button: reads and toggles the user's
+                        star on Orbit's repo through their signed-in `gh` (browser fallback)
   src/app/view.rs       top-level chrome: sidebar, transcript, composer, status bar, onboarding, image lightbox
   src/app/open_in.rs    installed-editor/terminal detection and the "open in" menu
   src/app/worktrees.rs  Worktrees page + controller: list/create/open/rename/move/lock/remove, setup progress, settings rows
   src/app/pi_update_ui.rs launch-time pi self-update: background check, install, toasts
-  src/app/helpers.rs    shared UI primitives (icon/file glyphs, the loading spinner, the floating-surface chrome, the empty/error state) + small formatting helpers
+  src/app/format.rs     formatting and small domain helpers (command labels, queue row identity
+                        and previews, session titles, uptime); no UI — elements live in `src/ui/`
   src/auth.rs           non-sensitive provider-auth state machine for the auth.* RPC namespace (login/cancel/timeout/restart recovery)
   src/transcript.rs     virtualized messages (snapshot + stream)
   src/transcript_view.rs Waku-style transcript paint (rail, activity cards, copy); plain-GPUI message rows (no component library)
@@ -124,16 +155,27 @@ crates/orbit-pi/        GPUI app — window, shell, chat, settings
                         (measure.rs);
                         see docs/mermaid.md — anything outside the subset keeps the source block
   src/composer.rs       multi-line EntityInputHandler (wraps, auto-grows, scrolls)
+  src/spellcheck.rs     composer spelling marks + right-click suggestions: which spans are
+                        prose, and the AppKit `NSSpellChecker` calls behind them
+                        (macOS; no grammar, no autocorrect)
   src/model_selector.rs model / thinking picker popover
   src/notifications.rs  background notifications + channel prefs in ~/.orbit-pi/notifications.json: desktop banners (UNUserNotificationCenter; its delegate routes a clicked banner back to the session; osascript fallback when unbundled), system alert sound, and in-app toasts (the frontmost-window stand-in for the banner)
   src/toast.rs          the toast stack model: kinds, TTLs, fade, dedupe, cap (painted by app/toast_ui.rs)
   src/pi_update.rs      pi self-update check + delegated install: latest-version fetch (pi.dev), version ordering, `pi update self`, failure extraction
   src/command_palette.rs  ⌘P / ⌘K command palette (sections, fuzzy match, modal scrim layer)
   src/workspace_picker.rs new-task folder selector (recent folders + native browse)
+  src/wallpaper_builtin.rs built-in backgrounds: generated gradients + bundled images (assets/wallpapers/,
+                        credits in its CREDITS.md), written into the managed wallpaper folder and imported
+                        like a picked file
+  src/wallpaper_library.rs "Your backgrounds": lists the user's own pictures in
+                        ~/.orbit-pi/wallpapers/library/ (read-only, never bundled), cached
+                        240×150 thumbnails, and the debounced folder watch
   src/workspace_logo.rs workspace logo lookup for the new-task folder field (conventional paths, `.orbit-pi/icon.*` override, folder glyph fallback)
   src/workspace_mark.rs per-workspace sidebar mark: curated HugeIcons + semantic tints, persisted in workspaces.json
   src/worktree.rs       Git worktree lifecycle: `WorktreeManager` (list/create/remove/move/lock/unlock/prune/repair), porcelain parsing, name validation, worktree root + `.orbit/worktree.json`
   src/worktree_setup.rs optional worktree setup script: resolution, `ORBIT_ROOT_PATH`/`ORBIT_WORKTREE_PATH`, captured stdout/stderr/exit code (async host in app/worktrees.rs)
+  src/right_dock.rs     the right pane's tab model (Review + subagent tabs), per session on the
+                        transcript; never decides whether the pane is shown
   src/sessions.rs       reads ~/.pi/agent/sessions (+ debounced session-store watcher)
   src/watch.rs          shared debounced fs watching (workspace tree for Review/Git)
   src/explorer/         workspace file tree + file editor
@@ -154,8 +196,32 @@ crates/orbit-pi/        GPUI app — window, shell, chat, settings
   src/terminal.rs       bottom terminal panel (⌘J): tabbed shells (one PTY per tab, background tabs keep
                         running) with each tab's login-shell profile mark; alacritty_terminal VT grid,
                         GPUI canvas render, keys/selection/paste
-  src/theme/tokens.rs   Zed design tokens (DynamicSpacing, TextSize, IconSize, ButtonSize, ElevationIndex + elevation_1/2/3, component metrics) resolved through the Theme; see INTENT.md D11
+  src/ui/               the component layer (INTENT.md D22): every UI element has one owner
+                        here. `ui/prelude.rs` is the everyday import (`use crate::ui::prelude::*`);
+                        named components come from their module. `ui/style/` control states,
+                        press, material (`card_surface`) and text (`num_font`, `text_width`);
+                        `ui/button.rs` `Button`/`IconButton`/`ButtonGroup`/`LinkButton`;
+                        `ui/chip.rs` `ChipButton`/`Badge`/`Pill`; `ui/banner.rs` `Banner`;
+                        `ui/feedback.rs` empty/error/spinner/progress/skeleton; `ui/field.rs`
+                        `TextField`/`FormRow`/`search_field`; `ui/menu.rs` `MenuState`/`MenuCursor`;
+                        `ui/popover.rs` `dropdown_below/above`, `column_menu`, dismissal;
+                        `ui/dialog.rs` `ModalHeader`/footer/`modal_button`/`ModalFocus`;
+                        `ui/row.rs` picker/nav/setting rows + `RowState`/`list_row`;
+                        `ui/table.rs`, `ui/tree.rs`, `ui/tab.rs`, `ui/list.rs` (`virtual_list`),
+                        `ui/diff.rs`, `ui/status_bar.rs`, `ui/rail.rs`, `ui/toast.rs`,
+                        `ui/avatar.rs`, `ui/lightbox.rs`, `ui/kbd.rs`, `ui/switch.rs`,
+                        `ui/resize.rs`, `ui/chrome.rs`, `ui/glyph.rs`, `ui/icon.rs`, `ui/tooltip.rs`.
+                        `ui/*` may use theme/motion/i18n/gpui and must NOT import a surface
+                        (`scripts/check_ui_layers.py`); no element gets a second owner
+                        (`scripts/check_ui_owners.py`). See docs/plans/ui-component-layer.md
+  src/theme/tokens.rs   Zed design tokens (DynamicSpacing, TextSize, IconSize, ButtonSize, ElevationIndex + elevation_2/3, component metrics) resolved through the Theme; see INTENT.md D11
   src/providers.rs      provider catalog + models.json / auth.json read/write for Settings → Providers (provider metadata introspected from pi-ai; curated table is the fallback)
+  src/provider_accounts.rs  extra provider accounts: ~/.orbit-pi/accounts.json (name, provider,
+                        `<provider>~<slug>` alias), v1 migration, the alias label registry
+  src/app/provider_accounts.rs  Accounts panel (add/rename/remove, sign-in state), account rows,
+                        Add/Rename modal, restart pi on change
+  src/app/auth_prompt.rs  transient OAuth text/authorization-code field and profile API-key save
+  docs/provider-accounts.md  accounts as alias providers: storage, extension, migration, limits
   src/quota.rs          account quota/balance/spend reducer over the `quota.*` RPC and the bridge's session entries (no secrets, no I/O)
   src/access.rs         access mode (Supervised / Auto-accept edits / Full access): persistence to `~/.orbit-pi/access.json`, which the guard extension reads
   src/permissions.rs    per-command / per-agent permission rules: tool families, scope, glob matching,
@@ -165,16 +231,24 @@ crates/orbit-pi/        GPUI app — window, shell, chat, settings
   src/workflow.rs       workflow mode (Plan / Build / Ask): per-session persistence to `~/.orbit-pi/workflow.json`, which the workflow extension reads
   src/subagent_file.rs  the agent file format: a lenient reader for `~/.pi/agent/agents/*.md` and a surgical writer that changes only the five keys Orbit owns (name, description, model, thinking, tools), preserving comments, key order, foreign keys and the body
   src/subagents.rs      the Orbit-only half of an agent: `~/.orbit-pi/subagents.json` (enabled, pinned workflow mode, limits), lenient + atomic, preserved for unknown entry fields
+  src/subagent_log.rs   a delegated child's live transcript: tails the extension's event log
+                        (`~/.orbit-pi/subagent-logs/`, trusted paths only) off the UI thread and
+                        feeds pi's own events into a second `Transcript` for its side-pane tab (D24)
   src/subagent.rs       the delegation card's pure half: parses the `subagent/1` details payload leniently and exposes the run's facts (live activity, counts, usage, elapsed); unknown shapes degrade to the generic activity card
   src/bundled_extensions.rs  materializes the bundled pi extensions (quota bridge + access guard + auto-title + workflow + subagents) under `~/.orbit-pi/`, spawns every session with `--extension`, and exports the entry points as `ORBIT_BUNDLED_EXTENSIONS` for child sessions
   src/commit_message.rs one-shot, tool-free `pi -p` conventional-commit generation
   assets/icons/         HugeIcons SVGs (MIT) + provider brand marks
   assets/fonts/         SymbolsNerdFont-Regular.ttf
+  assets/wallpapers/    bundled built-in backgrounds (2560 px JPEGs) + thumbs/ (240 px) + CREDITS.md
   assets/app-icon.png   512px app mark (from assets/icons/logo-icon.png)
   dev-assets/alpha-app-icon.png  512px Alpha mark; macOS debug-only asset overlay (scripts/make-alpha-icon.sh)
 crates/orbit-rpc/       pi CLI process + JSONL protocol
   src/client.rs         spawn, writer/reader/stderr threads, kill-on-drop
   src/types.rs          CommandBody / Event (permissive serde) + auth.* / quota.* wire types
+  src/remote.rs         ssh target validation, ssh argv, the guarded remote launch script (guard +
+                        workflow extension), and the short host scripts (probe, install, key, mode, clone, copy,
+                        session list)
+  tests/remote_fake_ssh.rs  fake-ssh round trip: guard installed, mode pinned, RPC over ssh stdio
   docs/auth-rpc.md      provider-auth RPC server contract (secrets never cross it)
   docs/quota-rpc.md     provider-quota RPC server contract (normalized, non-secret)
   tests/live_pi.rs      live get_state / prompt / process-alive (skip if no pi)
@@ -182,7 +256,11 @@ crates/orbit-rpc/       pi CLI process + JSONL protocol
   tests/auth_fake_pi.rs scripted-server coverage of the auth.* round trip
   tests/quota_fake_pi.rs scripted-server coverage of the quota.list round trip + `--extension` forwarding
 contrib/pi-auth-rpc/    apply.mjs: inject auth.* into an installed pi build
-                        (browser OAuth until pi ships the server upstream)
+                        (browser OAuth until pi ships the server upstream; also auth.respond
+                        for pasted codes and auth.set_api_key through pi's locked writer)
+contrib/pi-auth-profiles/  apply.mjs + routing.js: marker-delimited pi 1.5.2 patch routing
+                        AuthStorage per provider to a canonical profile auth.json
+                        (ORBIT_AUTH_PROFILE_ROUTES); --check is read-only
 contrib/pi-quota-rpc/    apply.mjs + quota-handler.js: inject quota.list into an
                         installed pi build (per-provider usage adapters)
                         quota-handler.test.mjs: node --test coverage of the
@@ -209,7 +287,7 @@ contrib/orbit-title-extension/  Orbit's bundled pi extension (loaded with
                         and sets it with `pi.setSessionName`. Any session
                         without a name is titled (a resumed untitled one
                         included); an existing name is only replaced by the
-                        details popover's explicit `/generate-title`, and a
+                        details panel's explicit `/generate-title`, and a
                         transient failure is retried on a later settle, up to
                         three times.
                         Reads `~/.orbit-pi/auto-title.json` (the model is the
@@ -224,6 +302,12 @@ contrib/orbit-workflow-extension/  Orbit's bundled pi extension (loaded with
                         Reads the per-session mode from `~/.orbit-pi/workflow.json`
                         fresh on every hook; policy.js is the pure decision
                         table and both files are `node --test` covered
+contrib/orbit-accounts-extension/  Orbit's bundled pi extension (loaded with
+                        `pi --extension`): registers every extra account in
+                        `~/.orbit-pi/accounts.json` as a copy of its built-in
+                        provider under `<provider>~<slug>`, so all accounts
+                        sign in separately and are live in one session.
+                        aliases.js is the pure helper; `node --test` covered
 contrib/orbit-subagents-extension/  Orbit's bundled pi extension (loaded with
                         `pi --extension`): registers the `subagent` tool, which
                         runs one child `pi --mode json -p --no-session` per
@@ -233,7 +317,9 @@ contrib/orbit-subagents-extension/  Orbit's bundled pi extension (loaded with
                         argv/env/prompt + JSONL fold; mode.js reads
                         `~/.orbit-pi/{subagents,workflow,access}.json` and decides
                         what the session mode permits; resources.js forwards the
-                        inherited guardrail extensions. All `node --test` covered
+                        inherited guardrail extensions; log.js tees each child's
+                        event lines into `~/.orbit-pi/subagent-logs/` for its live
+                        tab (D24). All `node --test` covered
 assets/icons/           logo-icon.png app-icon source + icon.icns / icon.ico / icon.png
                         + alpha-logo.png / alpha-logo.icns (macOS debug builds)
 PRODUCT.md  INTENT.md  README.md  AGENTS.md  PRIVACY.md
@@ -339,7 +425,7 @@ a second component library.
 | `git` | every Git operation, worktrees, plugins from git URLs | No `git2`/libgit2. Run off-thread, read the exit code and stderr, and surface them. |
 | `gh` | issues, pull requests, auth status, attachments | May be missing or signed out: branch on that instead of assuming, and fall back to the web flow. |
 | `node` | extension and plugin installs, `node --test` | The first-run check reports it missing; never shell to it from a render path. |
-| `python3` | repo scripts, stdlib only | `scripts/gen_locales.py`, `scripts/check_i18n.py`, codemods. Not a runtime dependency. |
+| `python3` | repo scripts, stdlib only | `scripts/check_i18n.py` and the other `check_*` guards, release tooling. Not a runtime dependency. |
 | `cargo` | build, test, clippy, `cargo doc` | `cargo build --workspace` stays warning-free. |
 
 ### Already solved in-repo — do not add a crate for these
@@ -350,7 +436,7 @@ a second component library.
 - **Charts** — Usage is painted directly in `src/usage/`.
 - **Git** — the `git` CLI, not libgit2.
 - **State management / DI / component library / a second HTTP client / tokio /
-  an editor widget** — gpui entities, `app/helpers.rs`, `widgets.rs`,
+  an editor widget** — gpui entities, `src/ui/`, `widgets.rs`,
   `zed-reqwest`, gpui's smol runtime, and `ComposerInput` cover these.
 
 No new dependency without a stated reason (also in *Verification*). When one is
@@ -362,23 +448,29 @@ not cover it, and add it to the table above.
 Orbit collects no telemetry. There is no analytics crate, no installation
 identifier, and no network reporting of product usage; the app talks to the
 network only for things the user asked for — update checks, GitHub metadata
-for the UI, and the model providers the agent is configured to call. Do not
+for the UI, the images in Markdown the user opens (inline, through the bounded
+HTTPS client in `http.rs`), and the model providers the agent is configured to
+call. Do not
 reintroduce an analytics path. See [`PRIVACY.md`](PRIVACY.md) for what leaves
 the machine.
 
 ## Localization (i18n)
 
 UI copy is translated through [rust-i18n](https://github.com/longbridgeapp/rust-i18n).
-`locales/en.yml` is the **source of truth** — every key and its English text.
-The other nine locale files are generated, never hand-edited:
+`locales/en.yml` is the **source of truth** for keys, their order, their
+placeholders and the English text. Each of the other nine locale files holds
+that language's translations and is edited by hand; `check_i18n.py` keeps
+them in step with `en.yml`:
 
 ```
-python3 scripts/gen_locales.py        # regenerate locales/*.yml + report gaps
+python3 scripts/check_i18n.py --sync  # add/drop locale keys to match en.yml (keeps translations)
 cargo test -p orbit-pi --bin orbit-pi i18n  # completeness guard
-python3 scripts/check_i18n.py         # key + placeholder guard
+python3 scripts/check_i18n.py         # key, placeholder and locale-file guard
 python3 scripts/check_states.py       # interaction states must come from the contract
 python3 scripts/check_motion.py       # animations must use a motion primitive
 python3 scripts/check_keyboard.py     # every key binding lands in a declared context
+python3 scripts/check_ui_layers.py    # ui/ imports no surface; material resolved once
+python3 scripts/check_ui_owners.py    # one owner per UI element; raw buttons/popovers only go down (--update)
 python3 scripts/read-perf.py          # frame-time captures from a debug build (⌘⌥P)
 ```
 
@@ -394,9 +486,10 @@ python3 scripts/read-perf.py          # frame-time captures from a debug build (
   rust-i18n leaves an unbound `%{name}` literal in the rendered string.
   `scripts/check_i18n.py` fails on a key/placeholder mismatch, so run it after
   touching call sites.
-- **Translations** live in `scripts/i18n_glossary*.py`, keyed by the exact
-  English string from `en.yml`. Split by surface (core, settings, palette,
-  transcript). A string with no entry falls back to English.
+- **Translations** live in `locales/<locale>.yml`, under the same key as the
+  English. A value left in English is flagged as untranslated unless
+  `scripts/i18n_untranslated_baseline.json` lists it; a translation must keep
+  the English value's `%{…}` placeholders.
 - **Keys** are `surface.slug` (`settings.general`, `transcript.thinking`) so a
   translator sees context; identical English can appear under several keys.
 - **Native menu:** `set_app_menus` rebuilds the macOS menu bar when the
@@ -413,15 +506,15 @@ python3 scripts/read-perf.py          # frame-time captures from a debug build (
 
 1. Wrap the literal with `tr!("surface.slug")` at the call site.
 2. Add `surface.slug: "English"` to `locales/en.yml` (append; keep key order).
-3. Add `"English": "translation"` under each locale in the matching
-   `scripts/i18n_glossary_*.py`.
-4. Run `python3 scripts/gen_locales.py`, `python3 scripts/check_i18n.py`, and
+3. Run `python3 scripts/check_i18n.py --sync`: every locale gains the key, in
+   `en.yml`'s order, with the English text.
+4. Replace that English with the translation in each `locales/<locale>.yml`.
+5. Run `python3 scripts/check_i18n.py` and
    `cargo test -p orbit-pi --bin orbit-pi i18n` once after the string edits are complete.
 
-The codemods in `scripts/` (`localize_calls.py`, `localize_settings.py`,
-`localize_call_args.py`) wrap common GPUI builder patterns in bulk; run one,
-merge its key TSV into `en.yml`, then translate. They skip test code and
-`*_tests.rs` on purpose.
+Removing or renaming a key is the same: edit `en.yml`, run `--sync` (a removed
+key is dropped from every locale; a renamed one comes back in English, so
+carry its translations over).
 
 ## Current state
 
@@ -460,7 +553,8 @@ stack is gone; do not resurrect it.
   `DynamicSpacing` / `TextSize` / `IconSize` / `ButtonSize` / `Radius` and
   `elevation_2` / `elevation_3` instead of px literals. Context menus build on
   `context_menu_surface` / `context_menu_entry` / `context_menu_separator`
-  (`app/helpers.rs`).
+  (`ui/menu.rs`). A new element extends its `ui/` owner instead of starting a
+  second one; a true one-off says why with `// Bespoke:`.
 - Public releases cannot assume the author's providers, models, paths, or machine state.
 - Provider HTTP bodies have hard caps (measured: `ollama.com/v1` accepts ~7.5 MB and
   returns `413` at ~8 MB; much larger bodies surface as `400 failed to read request
@@ -520,7 +614,7 @@ These compiled and ran against the pinned version. When in doubt, check
 - **App icon:** source is `assets/icons/logo-icon.png`. `icon.icns` is for bundled `.app`s (`package.metadata.bundle`); `scripts/make-dmg.sh` ships it under `dev.orbit.pi`. `cargo run` has no bundle, so `app_icon::set_dock_icon()` calls AppKit `setApplicationIconImage` with the embedded 512 PNG, and Settings → About paints the same PNG via `img(app_icon::ASSET)`. **macOS debug builds swap in the Alpha mark** (`assets/icons/alpha-logo.png` → derived `alpha-logo.icns` + `crates/orbit-pi/dev-assets/alpha-app-icon.png`, regenerated by `scripts/make-alpha-icon.sh`; a debug-only asset overlay, so release binaries do not embed it): `debug_assertions` selects `alpha-app-icon.png` for the Dock and About, and `scripts/run-bundled.sh` builds the separate `Orbit Pi Alpha` / `dev.orbit.pi.alpha` bundle from the Alpha icns. Release builds, DMG, and CI still take the production branches (Windows/Linux debug builds keep the production mark).
 - **DMG background:** `assets/icons/background_660x400.tiff` is the checked-in DMG window art (660x400 at 72 dpi, RGB, no alpha), copied into the image as `.background/background.tiff` by `scripts/make-dmg.sh`. Finder draws icon-view labels in **black** whenever the window has a background picture or colour (only the default background adapts to Dark Mode; no `.DS_Store`/AppleScript field controls label colour), so the art must stay light where the labels print — roughly y 267..278 under the icons at `DMG_APP_X`/`DMG_DROP_X`/`DMG_ICON_Y` in `scripts/make-dmg.sh`.
 - **DMG header icon:** `scripts/make-dmg.sh` copies `assets/icons/icon.icns` to `.VolumeIcon.icns` on the image root and sets the volume's custom-icon bit with `SetFile -a C`. Both must run **after** the Finder layout AppleScript: Finder rewrites the volume's icon state while laying out the window and deletes `.VolumeIcon.icns` if it is already there, which leaves the generic disk in the title bar.
-- **macOS chrome:** `appears_transparent` + `traffic_light_position` — no objc2. Drag regions: `.window_control_area(WindowControlArea::Drag)` on the sidebar strip and the top-bar spacer. When the sidebar is hidden, pad the top bar so controls clear the traffic lights (`pl` ≈ 76 px).
+- **macOS chrome:** `appears_transparent` + `traffic_light_position` — no objc2. Drag regions: `.window_control_area(WindowControlArea::Drag)` on the sidebar strip and the top-bar spacer. When the sidebar is hidden, pad the top bar so controls clear the traffic lights (`pl` ≈ 76 px). **`WindowControlArea` is inert on macOS in 0.2.2** — `on_hit_test_window_control` is a no-op there and only the Windows backend reads the registered hitboxes, so the drag itself is AppKit's titlebar; anything the system normally does with a titlebar press has to be asked for. Double-click-to-zoom is the case that matters: the second `on_mouse_down` (`click_count == 2`) on a drag strip calls `window.titlebar_double_click()`, which reads `AppleActionOnDoubleClick` and runs the user's own Zoom / Minimize / Fill / Do-nothing choice — do not hardcode `zoom_window()` there, and do not add the same call on platforms where AppKit already handles it.
 - **Virtualized lists** (transcript **and** sidebar):
   - Transcript uses `message_scroller.rs` (`ListAlignment::Bottom`, 400px overdraw) — 0.2.2 has no `FollowMode::Tail`, so a past-the-end `scroll_to` is the equivalent. Append while following sticks to the live edge; `remeasure_items` grows the streaming row; scroll away shows **Jump to latest**.
   - Rows are plain GPUI flex trees in `transcript_view.rs` (the `Message` component port was removed — no component library anywhere): Start/End alignment, avatar disc, content column, footer. The footer sits outside the avatar row so the 32px disc stays flush with content; the footer is indented `avatar + row gap` to line up with the content column.
@@ -536,7 +630,8 @@ These compiled and ran against the pinned version. When in doubt, check
 - **Any-elements:** `.into_any()` is on `Element` (concrete types); on an opaque `impl IntoElement` return use `.into_any_element()`.
 - **Custom text input:** there is no multi-line editor widget we use. `ComposerInput` is an `EntityInputHandler` adapted from gpui's `input` example (grapheme-aware caret, clipboard, IME stubbed). Keep it single-line until a deliberate composer upgrade (INTENT.md risk #3).
 - **Key-binding precedence:** bindings are ordered by dispatch-tree depth (deepest/focused node first); ties at the same depth break by **registration order (later wins)**. Bindings with no context count as the deepest depth. The picker filter uses `.with_key_context("Composer Picker")` so backspace still edits, and picker `enter`/`escape`/`arrows` are registered **after** composer bindings in `main.rs` so they win over `Submit` / `AbortRun`.
-- **Popovers:** `anchored().position_mode(AnchoredPositionMode::Local).anchor(Corner::BottomLeft).offset(…).snap_to_window()` + `deferred(entity)` paints a floating popup. `on_mouse_down_out` dismisses. **Click-through:** the same click's mouse-up would re-open the chip — `OrbitApp` swallows toggles for ~200 ms after an outside mouse-down dismiss (`menu_dismissed_at`). Layered `BoxShadow`es (`vec![contact, ambient]`) read as a real modal surface.
+- **Popovers:** `anchored().position_mode(AnchoredPositionMode::Local).anchor(Corner::BottomLeft).offset(…).snap_to_window()` + `deferred(entity)` paints a floating popup (`ui::popover::anchored_popover`). Dismiss with `PopoverExt::dismiss_on_outside` (occlude + `on_mouse_down_out`; never call `on_mouse_down_out` directly). **Click-through:** the same click's mouse-up would re-open the chip — the owner's `DismissGuard` is `arm()`ed on dismiss and the trigger returns early when `swallows()`. Layered `BoxShadow`es (`vec![contact, ambient]`) read as a real modal surface.
+- **Picker widths are definite:** give a picker popover a fixed (rem-token) width such as `picker::compact_width`, never `min_w`/`max_w` alone. A shrink-to-fit popover leaves a row's `flex_1` text column no room to grow, so the trailing check or tag collapses onto the label (`the_status_bar_picker_rows_tile_at_one_two_line_height` guards it). Long titles and details truncate and show in full on hover through `PickerRow`'s own tooltip.
 - **Picker lists:** **do not use `uniform_list` inside a `deferred` + `anchored` popover** — measured layout can collapse to height 0. Use `max_h` + `overflow_y_scroll` + `ScrollHandle` (Zed `ContextMenu` shape). Keyboard nav must `set_offset` to keep the highlighted row in view. `.on_hover` / `.on_click` live on *stateful* elements (`.id(...)` required).
 - **Assets:** implement `gpui::AssetSource` over `include_dir!` so packaged builds don't depend on cwd. SVG icons: `img("icons/….svg")` via helpers in `app.rs`. Provider marks live under `assets/icons/providers/`.
 - **Fonts:** `cx.text_system().add_fonts` for embedded `Symbols Nerd Font` (devicons) and the curated catalog under `assets/fonts/bundled/`. `assets::register_zed_fonts` loads IBM Plex Sans / Lilex; `assets::register_bundled_fonts` recursively loads the bundled faces so `theme::UI_FONTS` / `CODE_FONTS` resolve without an OS dependency. Each family is a statically instanced, subset 400/500/600/700 TTF with a normalized name table (one typographic family, unique PostScript names) so font-kit weight selection works.
@@ -563,19 +658,25 @@ These compiled and ran against the pinned version. When in doubt, check
 | `enter` / `escape` / `up` / `down` | Confirm / cancel / move | `Picker` (registered after Composer) |
 | `enter` / `escape` / `up` / `down` | Run / close / move | `AddMenu` (composer "+" menu; registered after Picker) |
 | `enter` / `escape` / `up` / `down` | Select / close / move | `AccessMenu` (composer access-mode picker) |
+| `enter` / `escape` / `up` / `down` / `home` / `end` / `right` | Open / close / move / first / last / open the Existing worktrees flyout | `WorkInMenu` (worktree "Work in" picker); inside the flyout its search field takes `Composer Picker` keys (↑/↓/Enter, Escape back to the picker) |
+| `enter` / `escape` / `up` / `down` / `home` / `end` | Confirm / cancel / move / first / last | `DialogSelect` (extension select dialog) |
 | `enter` / `escape` / `up` / `down` | Confirm / deny / move | `Approval` (inline access-guard bar) |
+| `enter` / `space` | Fold / unfold the focused transcript activity summary, tool row or thought row | `ActivityToggle` |
+| `alt-up` / `alt-down` | Move the row under the cursor in the sidebar — a project group, or a session inside its project (the pointer twin is dragging a header or a session row) | `Sidebar` |
+| `pageup` / `pagedown` | Scroll the session preview while it is showing — the pointer's, or the one the cursor paints — because the arrows are already moving the row cursor. A no-op with no preview on screen | `Sidebar` |
 
 ## Pi CLI RPC protocol (official spec)
 
 - Start: `pi --mode rpc [--provider …] [--model …] [--name …]` — see `packages/coding-agent/docs/rpc.md` in the pi repo.
 - **Framing is strict JSONL, LF only.** Split on `\n`; strip a trailing `\r`; never use a reader that splits on `U+2028/U+2029`. `PiClient` uses `read_until(b'\n')`.
-- **Typed in `CommandBody` today:** `prompt` (with `images` + `streamingBehavior`), `abort`, `clear_queue`, `steer`/`follow_up` (with `images`), `set_steering_mode`/`set_follow_up_mode`, `compact`, `set_auto_compaction`/`set_auto_retry`/`abort_retry`, `set_session_name`, `new_session`, `switch_session`, `get_state`, `get_messages`, `get_available_models`, `set_model`, `cycle_model`, `get_available_thinking_levels`, `set_thinking_level`, `cycle_thinking_level`, `get_commands`, `get_session_stats`, `get_fork_messages`, `fork`, `clone`, `auth.list`, `auth.status`, `auth.login`, `auth.logout`, `auth.cancel`, plus `Raw(Value)` for anything else.
+- **Typed in `CommandBody` today:** `prompt` (with `images` + `streamingBehavior`), `abort`, `clear_queue`, `steer`/`follow_up` (with `images`), `set_steering_mode`/`set_follow_up_mode`, `compact`, `set_auto_compaction`/`set_auto_retry`/`abort_retry`, `set_session_name`, `new_session`, `switch_session`, `get_state`, `get_messages`, `get_available_models`, `set_model`, `cycle_model`, `get_available_thinking_levels`, `set_thinking_level`, `cycle_thinking_level`, `get_commands`, `get_session_stats`, `get_fork_messages`, `fork`, `clone`, `auth.list`, `auth.status`, `auth.login`, `auth.logout`, `auth.cancel`, `auth.respond`, `auth.set_api_key`, plus `Raw(Value)` for anything else.
 D
-- **Used by the UI today:** `prompt`/`follow_up` (text + images), `abort`, `clear_queue`, `set_follow_up_mode`, `compact`, `set_auto_compaction`/`set_auto_retry`/`abort_retry`, `set_session_name`, `new_session`, `switch_session`, `get_state`, `get_messages`, `get_entries` (bridge quota snapshots, incremental `since` cursor), `get_available_models`, `set_model`, `get_available_thinking_levels`, `set_thinking_level`, `get_session_stats`, and the `auth.*` family when the running pi advertises it (falls back to file/Terminal login otherwise). `SessionState` reads `steeringMode`/`followUpMode`/`autoCompactionEnabled`/`sessionName`/`isCompacting`/`pendingMessageCount` from `get_state`; `PendingQueue` mirrors `queue_update`. `steer` is sent by the composer's steer controls; `clone` by ⌘P, and `get_fork_messages` + `fork` by the rewind picker (`rewind.rs` pairs pi's entry ids with transcript rows). `set_steering_mode`, `cycle_model`, and `cycle_thinking_level` remain typed but unwired.
+- **Used by the UI today:** `prompt`/`follow_up` (text + images), `abort`, `clear_queue`, `set_follow_up_mode`, `compact`, `set_auto_compaction`/`set_auto_retry`/`abort_retry`, `set_session_name`, `new_session`, `switch_session`, `get_state`, `get_messages`, `get_entries` (bridge quota snapshots, incremental `since` cursor), `get_available_models`, `set_model`, `get_available_thinking_levels`, `set_thinking_level`, `get_session_stats`, and the `auth.*` family when the running pi advertises it (falls back to file/Terminal login otherwise; a selected account profile never uses that fallback because Terminal login writes Default). `SessionState` reads `steeringMode`/`followUpMode`/`autoCompactionEnabled`/`sessionName`/`isCompacting`/`pendingMessageCount` from `get_state`; `PendingQueue` mirrors `queue_update`. `steer` is sent by the composer's steer controls; `clone` by ⌘P, and `get_fork_messages` + `fork` by the rewind picker (`rewind.rs` pairs pi's entry ids with transcript rows). `set_steering_mode`, `cycle_model`, and `cycle_thinking_level` remain typed but unwired.
 - **Not typed / not wired yet:** `get_tree`, `bash`/`abort_bash`, `export_html`, `get_last_assistant_text`, and `new_session.parentSession`.
 - **Error handling:** a `response` with `success: false` carries an `error` string. The app never swallows it: `on_command_failure` surfaces it in a dismissible error banner (chat and settings) and re-reads `get_state` to reconcile optimistic UI after `set_model`/thinking/rename failures. A `parse` command, `extension_error` events, failed compaction (`compaction_end.errorMessage`), exhausted `auto_retry_end`, and `send` write failures all route to the same banner. A successful retry of the same command clears its banner (`clear_error_from`): the banner records the source that raised it — the wire command, `parse`, or `agent_error` for a failed assistant message — and a success retires it by comparing that source, never the banner's translated text, so the clear survives a language change and works for send failures whose text carries no command label. A `prompt` is not always a turn: when pi hands it to an extension command it answers `disposition: "handled"` and starts no run, so the composer unwinds the optimistic live row on that answer alone (`started`/`queued` keep it). A *cancel* is never routed to the banner: `request_abort` (Esc) records `abort_requested`, so the `auto_retry_end { success: false, finalError: "Retry cancelled" }` pi answers a stopped retry with is read as the user's own choice, not as a failed retry. **Provider/LLM failures are not responses at all**: pi sets `stopReason: "error"` + `errorMessage` on the final assistant message and emits it via `message_start`/`message_end` (see pi-agent-core `agent-loop.js`). `transcript::message_error` extracts it; the app raises `Agent error: …` and `transcript_view` renders the same text as a red card inline, so a failed turn is never an empty row.
 - Events → stdout JSON lines: `agent_start/end/settled`, `turn_start/end`, `message_start/update/end` (`assistantMessageEvent`: `text_delta`, `thinking_delta`, `toolcall_start/delta/end`), `tool_execution_*`, `bash_execution_update`, `queue_update`, `compaction_*`, `auto_retry_*`, `extension_ui_request`, `extension_error`, typed `auth.*` (`Event::Auth`), plus `Unknown` for forward-compat.
 - **Provider authentication:** `auth.*` is a first-class RPC namespace. The client reducer is `orbit-pi/src/auth.rs`; the wire types are in `orbit-rpc/src/types.rs`; the server contract (which pi must implement by reusing its provider OAuth + `auth.json`) is `crates/orbit-rpc/docs/auth-rpc.md`. Tokens never cross RPC or GPUI state. **Stock pi 0.85.1 has no server side** — without it Orbit falls back to `pi /login` in Terminal. To get browser OAuth on an installed pi now, run `node contrib/pi-auth-rpc/apply.mjs` (idempotent; `--revert` restores the backup) and restart the agent. `auth_fake_pi.rs` covers the round trip against a scripted server.
+- **Provider accounts:** more than one credential per provider, all usable at once. Each extra account is an alias provider (`<provider>~<slug>`) registered by the bundled `contrib/orbit-accounts-extension/` from `~/.orbit-pi/accounts.json`; pi keys credentials by provider id, so each alias signs in through the ordinary `auth.*` flow and is stored in pi's own `auth.json`. Nothing is selected per session; the old per-session routing (`ORBIT_AUTH_PROFILE_ROUTES`, `contrib/pi-auth-profiles/`) always carries an empty selection now. See `crates/orbit-pi/docs/provider-accounts.md` (D21).
 - **Provider quota:** `quota.list` is the account-usage sibling of `auth.*`. The client reducer is `orbit-pi/src/quota.rs`; the wire types (`QuotaReport`/`QuotaWindow`/`QuotaBalance`/`QuotaKind`) are in `orbit-rpc/src/types.rs`; the server contract is `crates/orbit-rpc/docs/quota-rpc.md`. pi resolves the credential, verifies the provider origin, rejects redirects, and returns only normalized percentages/counts/resets/amounts — no token, key, or account id. Coverage follows `@narumitw/pi-usage`'s verified reference: Anthropic, ChatGPT Codex, GitHub Copilot, Kimi, MiniMax, Z.AI, OpenCode Go, OpenRouter, Vercel AI Gateway, DeepSeek, Moonshot, xAI, Fireworks, Baseten. Google/Gemini is registered explicitly as `unsupported` (no account-quota API — AI Studio-only). **Ollama Cloud** has a real adapter for both billing generations: the current monthly-credit model via `GET https://ollama.com/api/usage` plus `GET https://ollama.com/api/balance` (included and purchased balances, the latter additive so a balance outage never blanks the meters) with a user-supplied cloud API key, and the legacy 5-hour/weekly model via the authenticated `ollama.com/settings` page parsed behind an isolated `OllamaCloudParser`; that page needs a session cookie, which Orbit no longer collects in the app (a hand-written `ollama_cloud_session` entry in `auth.json` is still read). Credentials are explicit (`auth.json`, 0600; type `api_key`), entered in Settings → Providers → Ollama; the local `models.json` placeholder is never sent to ollama.com and browser cookies are never auto-extracted. Every other provider reports `unsupported`. Reports are per-provider cached 60 s (these endpoints rate-limit). **The default path needs no patch:** `bundled_extensions.rs` materializes the bundled `contrib/orbit-quota-extension/` under `~/.orbit-pi/quota-extension/` and every session process is spawned with `pi --extension <index.js>`; the extension fetches through pi's `ctx.modelRegistry`, appends one `orbit:quota` custom entry **only when the snapshot changes** (never in LLM context), and the app polls `get_entries` with a per-session `since` cursor (60 s, plus `agent_settled`, throttled by `QUOTA_ENTRY_POLL_INTERVAL`). Entry ids are per-session: the cursor resets on a `sessionId` change, a dead cursor is dropped and re-read, and bridge data never flips `QuotaSupport` (so a patched pi is still probed). `node contrib/pi-quota-rpc/apply.mjs` remains available for the `quota.list` server side; `quota_fake_pi.rs` covers the round trip and `--extension` forwarding, and `contrib/orbit-quota-extension/*.test.mjs` (run `node --test`) covers the bridge end to end offline, and `contrib/pi-quota-rpc/quota-handler.test.mjs` covers the patch adapters.
 - **User interaction:** `extension_ui_request` (`select`/`confirm`/`input`/`editor`; also fire-and-forget `notify`/`setStatus`/`setWidget`/`setTitle`) on stdout; answer with `extension_ui_response` on stdin. `dialog.rs` + `app/dialogs.rs` render the dialog methods as a blocking modal card and reply (`cancelled` on Escape/scrim). `notify` renders as an in-app toast, `setStatus` surfaces on the status bar, and `set_editor_text` seeds the composer; `setWidget`/`setTitle` are terminal chrome and ignored. `ask_user_question`'s multi-select arrives as an `input` of comma-separated option numbers (pi's RPC fallback), so it is selectable too.
 - Envelopes parse **loosely**; unknown shapes flow through as raw JSON so protocol additions don't crash the client.
@@ -647,7 +748,7 @@ tests; a successful run with zero selected tests is not coverage.
 | Docs, guidance, comments only | Review the diff and run `git diff --check -- <changed-files>`. No Cargo, app launch, or release build. |
 | `orbit-pi` Rust code | `cargo check -p orbit-pi`; for changed logic, `cargo test -p orbit-pi --bin orbit-pi <filter>`. For UI behavior, exercise the affected flow through `bacon run`. |
 | `orbit-rpc` Rust code | `cargo check -p orbit-pi` (also checks its RPC dependency); `cargo test -p orbit-rpc --lib` and the relevant fake-server integration target, e.g. `cargo test -p orbit-rpc --test auth_fake_pi`. |
-| UI strings / locale glossaries | After editing English or glossaries, run `python3 scripts/gen_locales.py` once; then `python3 scripts/check_i18n.py` and `cargo test -p orbit-pi --bin orbit-pi i18n`. For call-site-only changes, skip regeneration and use the app-code checks plus the Python guard. |
+| UI strings / locale files | After adding or removing an `en.yml` key, run `python3 scripts/check_i18n.py --sync` once and translate the new lines; then `python3 scripts/check_i18n.py` and `cargo test -p orbit-pi --bin orbit-pi i18n`. For call-site-only changes, skip the sync and use the app-code checks plus the Python guard. |
 | `contrib/` extension or RPC patch | `node --test contrib/<changed-extension>/*.test.mjs`. Add Rust checks when Rust integration changes; build/run the app when validating the embedded extension behavior. |
 | `marketing/` only | Read `marketing/AGENTS.md`; run the applicable npm checks from that directory. No Cargo. |
 | Build, packaging, CI, dependency, or feature configuration | Validate the affected command/configuration; use the escalation rules below for Rust changes. |
@@ -691,7 +792,11 @@ tests; a successful run with zero selected tests is not coverage.
   stable. Do not routinely run `cargo clean`, change `RUSTFLAGS`, or create a
   fresh `CARGO_TARGET_DIR`: these can invalidate cached work.
 - `Cargo.toml` deliberately sets `[profile.dev] incremental = false` after
-  arm64 linker failures. Do not flip it as a speed shortcut. GPUI's
+  arm64 linker failures. Do not flip it as a speed shortcut. The app crate
+  itself builds at `opt-level = 0` with `debug = "line-tables-only"`
+  (`[profile.dev.package.orbit-pi]`); dependencies stay at `opt-level = 1`.
+  That cut an app rebuild from ~113 s to ~17 s — keep it unless a debugger
+  session needs full variable info, and then change it locally only. GPUI's
   `test-support` dev feature also makes test builds differ from normal app
   builds; a filtered test reduces execution, not compilation of the app crate.
 - If a check is slow, report its command and whether it is waiting on a lock,

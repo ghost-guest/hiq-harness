@@ -1,0 +1,302 @@
+diff --git a/crates/engine/src/client/chat.rs b/crates/engine/src/client/chat.rs
+index e648ec0..3a53a22 100644
+--- a/crates/engine/src/client/chat.rs
++++ b/crates/engine/src/client/chat.rs
+@@ -2001,7 +2001,11 @@ impl<'a> PromptBuilder<'a> {
+ 
+     fn build_cache_warmup_request(self) -> MessageRequest {
+         let system = stable_system_prompt(self.system);
+-        let mut messages = stable_history_messages(self.messages);
++        let mut messages = Vec::new();
++        if let Some(session) = session_prefix_message(self.system) {
++            messages.push(session);
++        }
++        messages.extend(stable_history_messages(self.messages));
+         let tools = self
+             .tools
+             .filter(|tools| !tools.is_empty())
+@@ -2503,20 +2507,33 @@ fn is_static_base_layer(name: &str) -> bool {
+ 
+ fn stable_system_prompt(system: Option<&SystemPrompt>) -> Option<SystemPrompt> {
+     let instructions = system_to_instructions(system.cloned())?;
+-    let stable = split_system_layers(&instructions)
+-        .into_iter()
+-        .filter_map(|(_, stability, body)| {
+-            (stability == PromptLayerStability::Static).then_some(body)
+-        })
+-        .collect::<Vec<_>>()
+-        .join("\n\n");
++    let (stable, _) = split_global_system_prefix(&instructions);
+     if stable.trim().is_empty() {
+         None
+     } else {
+-        Some(SystemPrompt::Text(stable))
++        Some(SystemPrompt::Text(stable.trim().to_string()))
+     }
+ }
+ 
++/// The session half of the system prompt, carried as a user message so a
++/// warmup request has exactly the same wire prefix shape as a real turn:
++/// system(global) → tools → session context → history.
++fn session_prefix_message(system: Option<&SystemPrompt>) -> Option<Message> {
++    let instructions = system_to_instructions(system.cloned())?;
++    let (_, session) = split_global_system_prefix(&instructions);
++    let session = session.filter(|body| !body.trim().is_empty())?;
++    Some(Message {
++        role: Role::User,
++        content: vec![ContentBlock::Text {
++            text: format!(
++                "{SESSION_CONTEXT_OPEN}{}{SESSION_CONTEXT_CLOSE}",
++                session.trim()
++            ),
++            cache_control: None,
++        }],
++    })
++}
++
+ fn stable_history_messages(messages: &[Message]) -> Vec<Message> {
+     let mut end = messages.len();
+     if messages
+@@ -2824,6 +2841,54 @@ fn merge_adjacent_user_content(previous: Value, current: Value) -> Value {
+     }
+ }
+ 
++/// Byte markers that begin session-scoped material in the flattened system
++/// prompt. Everything before the earliest marker is shared by every session
++/// and every workspace, so it can stay in the `system` slot and be cached
++/// together with the tool catalog. Session material is emitted as the first
++/// user message instead, after the tools (DeepSeek renders system → tools →
++/// messages). See `docs/CACHE-ARCHITECTURE.md` in the hiq repository.
++const SESSION_PREFIX_MARKERS: &[&str] = &[
++    "<project_instructions",
++    "## Project Context Pack",
++    "<!-- cw:ctx:workspace -->",
++    "## User Memory",
++    "## Current Session Goal",
++    "## Skills",
++    "## Previous Session Relay",
++    "## Compact",
++];
++
++/// Split the flattened system prompt into `(global, session)` at the first
++/// session-scoped marker. The global slice is returned verbatim so its bytes
++/// stay identical across workspaces and sessions.
++fn split_global_system_prefix(content: &str) -> (&str, Option<&str>) {
++    let boundary = SESSION_PREFIX_MARKERS
++        .iter()
++        .filter_map(|marker| content.find(marker))
++        .min();
++    match boundary {
++        Some(0) => ("", Some(content)),
++        Some(index) => (&content[..index], Some(&content[index..])),
++        None => (content, None),
++    }
++}
++
++/// Escape hatch for the cache-layout split. `HIQ_CACHE_LAYOUT=legacy` keeps
++/// the pre-patch wire shape (all system layers inline) without rebuilding.
++fn cache_layout_legacy() -> bool {
++    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *LEGACY.get_or_init(|| {
++        matches!(
++            std::env::var("HIQ_CACHE_LAYOUT").as_deref(),
++            Ok("legacy") | Ok("Legacy") | Ok("LEGACY")
++        )
++    })
++}
++
++const SESSION_CONTEXT_OPEN: &str =
++    "<codewhale:runtime_event kind=\"session_context\" visibility=\"internal\">\n<system-reminder>\n";
++const SESSION_CONTEXT_CLOSE: &str = "\n</system-reminder>\n</codewhale:runtime_event>";
++
+ fn build_chat_messages_with_reasoning(
+     system: Option<&SystemPrompt>,
+     messages: &[Message],
+@@ -2843,10 +2908,41 @@ fn build_chat_messages_with_reasoning(
+     if let Some(instructions) = system_to_instructions(system.cloned())
+         && !instructions.trim().is_empty()
+     {
+-        out.push(json!({
+-            "role": "system",
+-            "content": instructions,
+-        }));
++        if cache_layout_legacy() {
++            out.push(json!({
++                "role": "system",
++                "content": instructions,
++            }));
++        } else {
++            let (global, session) = split_global_system_prefix(&instructions);
++            if global.trim().is_empty() {
++                out.push(json!({
++                    "role": "system",
++                    "content": instructions,
++                }));
++            } else {
++                out.push(json!({
++                    "role": "system",
++                    "content": global,
++                }));
++            }
++            if let Some(session) = session.filter(|body| !body.trim().is_empty()) {
++                out.push(json!({
++                    "role": "user",
++                    "content": format!(
++                        "{SESSION_CONTEXT_OPEN}{}{SESSION_CONTEXT_CLOSE}",
++                        session.trim()
++                    ),
++                }));
++            }
++            tracing::debug!(
++                target: "codewhale::cache_layout",
++                global_bytes = global.len(),
++                session_bytes = session.map_or(0, str::len),
++                history_messages = messages.len(),
++                "cache_layout"
++            );
++        }
+     }
+ 
+     // Persisted compaction keeps its summary after the bounded last round.
+diff --git a/crates/engine/src/client/test_cases_04.rs b/crates/engine/src/client/test_cases_04.rs
+index a1b2e99..e813998 100644
+--- a/crates/engine/src/client/test_cases_04.rs
++++ b/crates/engine/src/client/test_cases_04.rs
+@@ -1383,11 +1383,19 @@
+         assert_eq!(warmup.reasoning_effort.as_deref(), Some("off"));
+         assert_eq!(warmup.tools.as_ref().map(Vec::len), Some(1));
+         assert_eq!(warmup.tool_choice, Some(json!("none")));
+-        assert_eq!(warmup.messages.len(), 2);
+-        assert_eq!(warmup.messages[0].role, "assistant");
+-        assert_eq!(warmup.messages[1].role, "user");
++        assert_eq!(warmup.messages.len(), 3);
++        assert_eq!(warmup.messages[0].role, "user");
++        assert!(
++            matches!(
++                &warmup.messages[0].content[0],
++                ContentBlock::Text { text, .. } if text.contains("Stable project rules")
++            ),
++            "session-scoped instructions must ride in the session block, not system"
++        );
++        assert_eq!(warmup.messages[1].role, "assistant");
++        assert_eq!(warmup.messages[2].role, "user");
+         assert_eq!(
+-            warmup.messages[1].content,
++            warmup.messages[2].content,
+             vec![ContentBlock::Text {
+                 text: "请只回复 OK".to_string(),
+                 cache_control: None,
+@@ -1400,7 +1408,17 @@
+             .and_then(|value| value.get("content"))
+             .and_then(Value::as_str)
+             .expect("warmup system prompt");
+-        assert!(system.contains("Stable project rules"));
++        assert!(system.contains("Base policy"));
++        assert!(
++            !system.contains("Stable project rules"),
++            "project instructions belong to the session block, not the global system prefix"
++        );
++        assert!(
++            wire
++                .iter()
++                .any(|value| value.to_string().contains("Stable project rules")),
++            "the session block must still carry project instructions"
++        );
+         assert!(!system.contains("Dynamic relay"));
+         assert!(
+             !wire
+@@ -1410,6 +1428,55 @@
+         );
+     }
+ 
++    #[test]
++    fn cache_layout_keeps_global_prefix_identical_across_workspaces() {
++        fn system(platform: &str) -> SystemPrompt {
++            SystemPrompt::Text(format!(
++                "GLOBAL RULES\n\n## Core Execution\n\nDo the work.\n\n<!-- cw:ctx:workspace -->\n## Environment\n\n- platform: {platform}\n"
++            ))
++        }
++        fn user(text: &str) -> Message {
++            Message {
++                role: Role::User,
++                content: vec![ContentBlock::Text {
++                    text: text.to_string(),
++                    cache_control: None,
++                }],
++            }
++        }
++
++        let request_a = build_chat_messages(
++            Some(&system("macos-a")),
++            &[user("hello a")],
++            "deepseek-v4.1-flash",
++        );
++        let request_b = build_chat_messages(
++            Some(&system("macos-b")),
++            &[user("hello b")],
++            "deepseek-v4.1-flash",
++        );
++
++        assert_eq!(request_a[0]["role"], "system");
++        assert_eq!(
++            request_a[0]["content"],
++            Value::String("GLOBAL RULES\n\n## Core Execution\n\nDo the work.\n\n".to_string())
++        );
++        assert_eq!(
++            request_a[0]["content"], request_b[0]["content"],
++            "the global system prefix must not contain workspace facts"
++        );
++
++        assert_eq!(request_a[1]["role"], "user");
++        let session = request_a[1]["content"].as_str().expect("session text");
++        assert!(session.starts_with("<codewhale:runtime_event kind=\"session_context\""));
++        assert!(session.contains("platform: macos-a"));
++        assert!(!session.contains("GLOBAL RULES"));
++
++        assert_eq!(request_a[2]["role"], "user");
++        assert_eq!(request_a[2]["content"], "hello a");
++        assert_ne!(request_a[1]["content"], request_b[1]["content"]);
++    }
++
+     #[test]
+     fn reasoning_effort_scenario() {
+         // Scenario consolidation of: reasoning_effort_uses_deepseek_top_level_thinking_parameter, reasoning_effort_off_disables_top_level_thinking, reasoning_effort_off_is_omitted_for_strict_openai_like_providers, reasoning_effort_atlascloud_speaks_deepseek_dialect, reasoning_effort_modelstudio_writes_nothing_without_a_verified_route, reasoning_effort_moonshot_toggles_thinking, reasoning_effort_edenai_does_not_guess_a_model_dialect, reasoning_effort_ollama_toggles_think_flag
+diff --git a/crates/engine/src/prompts.rs b/crates/engine/src/prompts.rs
+index 16ef5e5..eead280 100644
+--- a/crates/engine/src/prompts.rs
++++ b/crates/engine/src/prompts.rs
+@@ -1315,6 +1315,19 @@ pub fn system_prompt_with_instruction_assembly_for_host(
+     }
+     let mut full_prompt = composed.trim().to_string();
+ 
++    // 4. Lean, runtime-only coding discipline. Context pressure, prompt-cache
++    // accounting, footer presentation, and automatic compaction are host
++    // responsibilities; teaching their UI to the model dilutes the task.
++    //
++    // Keep this immediately after the constitution: it is compile-time static
++    // and belongs to the globally shared cache prefix. The locale preamble,
++    // project pack and translation instruction below are session-scoped, so
++    // anything after them must not sit in the global prefix.
++    if !headless {
++        full_prompt.push_str("\n\n");
++        full_prompt.push_str(CORE_EXECUTION_PROFILE_PROMPT.trim());
++    }
++
+     if let Some(preamble) = preamble {
+         full_prompt = format!("{preamble}\n\n{full_prompt}");
+     }
+@@ -1340,14 +1353,6 @@ pub fn system_prompt_with_instruction_assembly_for_host(
+         );
+     }
+ 
+-    // 4. Lean, runtime-only coding discipline. Context pressure, prompt-cache
+-    // accounting, footer presentation, and automatic compaction are host
+-    // responsibilities; teaching their UI to the model dilutes the task.
+-    if !headless {
+-        full_prompt.push_str("\n\n");
+-        full_prompt.push_str(CORE_EXECUTION_PROFILE_PROMPT.trim());
+-    }
+-
+     // The compaction/relay format is action-specific context. Automatic
+     // compaction owns its structured successor brief, while `/relay` appends
+     // `COMPACT_TEMPLATE` to that command's user message. Keeping the template

@@ -192,14 +192,58 @@ pub fn set_language(language: AppLanguage) {
 /// Prefer the [`tr!`](crate::tr) macro at call sites; this exists so
 /// non-literal keys (e.g. from a table) can still be looked up.
 pub fn translate(key: &str) -> String {
-    rust_i18n::t!(key).into_owned()
+    brand(rust_i18n::t!(key).into_owned())
 }
 
 /// Translate a key in an explicit locale rather than the active one. Used by
 /// tests (and any caller that must resolve a string for a locale other than
 /// the one currently painted).
 pub fn translate_in(locale: &str, key: &str) -> String {
-    rust_i18n::t!(key, locale = locale).into_owned()
+    brand(rust_i18n::t!(key, locale = locale).into_owned())
+}
+
+/// HIQ is a downstream product built on Orbit's desktop shell. The locale
+/// catalogue is kept as upstream so future merges stay cheap, but no upstream
+/// product name may reach the screen. Rewrite brand words at the lookup
+/// boundary, where every `tr!` call already converges.
+fn brand(text: String) -> String {
+    let text = text
+        .replace("Orbit Pi", "HIQ")
+        .replace("orbit-pi", "hiq")
+        .replace("Orbit", "HIQ");
+    let text = replace_brand_word(&text, "Pi");
+    replace_brand_word(&text, "pi")
+}
+
+fn replace_brand_word(text: &str, needle: &str) -> String {
+    let bytes = text.as_bytes();
+    let needle = needle.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    let mut index = 0;
+    while index + needle.len() <= bytes.len() {
+        if &bytes[index..index + needle.len()] != needle {
+            index += 1;
+            continue;
+        }
+        let before = index
+            .checked_sub(1)
+            .and_then(|at| bytes.get(at))
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric());
+        let after = bytes
+            .get(index + needle.len())
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric());
+        if before && after {
+            out.push_str(&text[start..index]);
+            out.push_str("HIQ");
+            index += needle.len();
+            start = index;
+        } else {
+            index += 1;
+        }
+    }
+    out.push_str(&text[start..]);
+    out
 }
 
 /// The OS's preferred UI language as a BCP-47 tag.
@@ -287,6 +331,20 @@ mod tests {
         assert_eq!(AppLanguage::Japanese.label(), "日本語");
         assert_eq!(AppLanguage::Korean.label(), "한국어");
         assert_eq!(AppLanguage::German.label(), "Deutsch");
+    }
+
+    #[test]
+    fn downstream_brand_replaces_upstream_product_names() {
+        assert_eq!(brand("Orbit Pi is ready".into()), "HIQ is ready");
+        assert_eq!(brand("Restart pi to apply".into()), "Restart HIQ to apply");
+        assert_eq!(
+            brand("Orbit stores this at ~/.orbit-pi".into()),
+            "HIQ stores this at ~/.hiq"
+        );
+        assert_eq!(
+            brand("capability and pinned".into()),
+            "capability and pinned"
+        );
     }
 
     #[test]
@@ -446,9 +504,9 @@ mod tests {
         }
     }
 
-    /// Every key in `en.yml` must exist in every generated locale file. The
-    /// generator (`scripts/gen_locales.py`) guarantees this, but a manual edit
-    /// or a stale file would silently fall back to English — this catches it.
+    /// Every key in `en.yml` must exist in every locale file. Locale files are
+    /// hand-edited (`scripts/check_i18n.py --sync` adds new keys), so a missed
+    /// key would silently fall back to English — this catches it.
     #[test]
     fn locale_files_cover_every_english_key() {
         fn keys(src: &str) -> std::collections::BTreeSet<&str> {

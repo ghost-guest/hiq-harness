@@ -20,6 +20,14 @@ pub struct Frame {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+    /// Envelope metadata from the engine's SSE journal.
+    ///
+    /// Deliberately not serialized: this is routing information for the
+    /// supervisor, not part of the stdio/JSON-RPC contract. The SSE envelope
+    /// carries `turn_id`; dropping it here is what let a replayed
+    /// `turn.completed` from the previous turn close the current one.
+    #[serde(skip)]
+    pub turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,19 +45,39 @@ pub enum Kind {
 
 impl Frame {
     pub fn request(id: u64, method: &str, params: Value) -> Self {
-        Self { id: Some(id), method: Some(method.into()), params: Some(params), ..Default::default() }
+        Self {
+            id: Some(id),
+            method: Some(method.into()),
+            params: Some(params),
+            ..Default::default()
+        }
     }
 
     pub fn notification(method: &str, params: Value) -> Self {
-        Self { method: Some(method.into()), params: Some(params), ..Default::default() }
+        Self {
+            method: Some(method.into()),
+            params: Some(params),
+            ..Default::default()
+        }
     }
 
     pub fn response(id: u64, result: Value) -> Self {
-        Self { id: Some(id), result: Some(result), ..Default::default() }
+        Self {
+            id: Some(id),
+            result: Some(result),
+            ..Default::default()
+        }
     }
 
     pub fn error_response(id: u64, code: i64, message: impl Into<String>) -> Self {
-        Self { id: Some(id), error: Some(RpcError { code, message: message.into() }), ..Default::default() }
+        Self {
+            id: Some(id),
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+            }),
+            ..Default::default()
+        }
     }
 
     pub fn kind(&self) -> Kind {
@@ -85,11 +113,19 @@ pub fn decode(line: &str) -> Result<Frame> {
 pub struct UiEvent {
     pub kind: String,
     pub data: Value,
+    /// Which engine turn produced this event, when the transport knows.
+    /// `None` is normal for stdio engines and for thread-level notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 impl UiEvent {
     pub fn new(kind: impl Into<String>, data: Value) -> Self {
-        Self { kind: kind.into(), data }
+        Self {
+            kind: kind.into(),
+            data,
+            turn_id: None,
+        }
     }
 }
 
@@ -124,8 +160,15 @@ mod tests {
 
     #[test]
     fn round_trip_without_jsonrpc_field() {
-        let line = encode(&Frame::request(7, "turn/start", serde_json::json!({"input": []})));
-        assert!(!line.contains("jsonrpc"), "codex convention: no jsonrpc field");
+        let line = encode(&Frame::request(
+            7,
+            "turn/start",
+            serde_json::json!({"input": []}),
+        ));
+        assert!(
+            !line.contains("jsonrpc"),
+            "codex convention: no jsonrpc field"
+        );
         let back = decode(&line).unwrap();
         assert_eq!(back.kind(), Kind::Request);
         assert_eq!(back.id, Some(7));
@@ -133,7 +176,10 @@ mod tests {
 
     #[test]
     fn unknown_notification_is_forwarded_not_dropped() {
-        assert_eq!(ui_kind_for("thread/goal/updated"), "engine/thread/goal/updated");
+        assert_eq!(
+            ui_kind_for("thread/goal/updated"),
+            "engine/thread/goal/updated"
+        );
         assert_eq!(ui_kind_for("item/agentMessage/delta"), "text_delta");
     }
 }

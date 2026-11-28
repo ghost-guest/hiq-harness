@@ -779,6 +779,16 @@ impl MacWindow {
                 WindowKind::Normal | WindowKind::Floating => {
                     native_window.setLevel_(NSNormalWindowLevel);
                     native_window.setAcceptsMouseMovedEvents_(YES);
+                    // A process launched from a background shell/agent can be
+                    // assigned to a different Space than the user's active
+                    // one. Without this, the window is visible but
+                    // `isOnActiveSpace` stays false and `makeKeyAndOrderFront`
+                    // cannot bring it to the user. MoveToActiveSpace follows
+                    // Apple's documented behavior for windows that should
+                    // appear where the user is currently working.
+                    native_window.setCollectionBehavior_(
+                        NSWindowCollectionBehavior::NSWindowCollectionBehaviorMoveToActiveSpace,
+                    );
 
                     if let Some(tabbing_identifier) = tabbing_identifier {
                         let tabbing_id = NSString::alloc(nil).init_str(tabbing_identifier.as_str());
@@ -850,6 +860,15 @@ impl MacWindow {
                 native_window.makeKeyAndOrderFront_(nil);
             } else if show {
                 native_window.orderFront_(nil);
+            }
+            if std::env::var_os("HIQ_WINDOW_DEBUG").is_some() {
+                let visible: bool = msg_send![native_window, isVisible];
+                let miniaturized: bool = msg_send![native_window, isMiniaturized];
+                let on_active_space: bool = msg_send![native_window, isOnActiveSpace];
+                eprintln!(
+                    "gpui mac window: focus={focus} show={show} visible={} miniaturized={} on_active_space={}",
+                    visible, miniaturized, on_active_space,
+                );
             }
 
             // Set the initial position of the window to the specified origin.

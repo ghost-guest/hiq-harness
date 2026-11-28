@@ -651,7 +651,10 @@ mod tests {
         let mut g = GuardSet::default();
         let mut saw_replace = false;
         for _ in 0..12 {
-            if matches!(g.after_call(&s, true), PostCallVerdict::ReplaceResult { .. }) {
+            if matches!(
+                g.after_call(&s, true),
+                PostCallVerdict::ReplaceResult { .. }
+            ) {
                 saw_replace = true;
                 break;
             }
@@ -781,7 +784,8 @@ mod tests {
     }
 
     #[test]
-    fn spiral_default_has_valid_window() {        // 回归：曾经用 derive(Default) 导致 window=0，守卫永远不触发
+    fn spiral_default_has_valid_window() {
+        // 回归：曾经用 derive(Default) 导致 window=0，守卫永远不触发
         let mut s = ReadOnlySpiral::default();
         let mut saw_advisory = false;
         for _ in 0..ADVISORY_THRESHOLD {

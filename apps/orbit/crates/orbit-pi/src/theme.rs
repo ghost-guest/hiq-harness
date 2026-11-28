@@ -2,11 +2,11 @@
 //!
 //! Colors are semantic roles (backgrounds, text, borders, transcript
 //! surfaces) rather than raw steps, so every paint site reads from one
-//! place. A [`ThemeId`] names a palette; [`DesignSystem`] names a visual
-//! language; [`AppearancePrefs`] chooses the system, which light or dark
-//! palette to use, and optionally follows the system appearance. Classic is
-//! the existing catalog; Operational is the opt-in Restrained Operational
-//! Minimalism layer. The UI face is Zed's bundled IBM Plex Sans
+//! place. A [`ThemeId`] names a palette; [`AppearancePrefs`] chooses which
+//! light and which dark palette to use, and optionally follows the system
+//! appearance. Every palette — the Orbit family, Flexoki and the near-black
+//! Operational pair — belongs to one design system: they differ in colour,
+//! never in geometry. The UI face is Zed's bundled IBM Plex Sans
 //! (`.ZedSans`); code surfaces use Zed's Lilex (`.ZedMono`).
 
 use std::path::PathBuf;
@@ -29,52 +29,6 @@ pub mod tokens;
 pub enum ThemeMode {
     Dark,
     Light,
-}
-
-/// A palette family, independent of light/dark appearance. Existing palettes
-/// are [`DesignSystem::Classic`]; [`DesignSystem::Operational`] is the
-/// Restrained Operational Minimalism colorway. The family selects which
-/// `ThemeId`s the appearance picker offers and which accent/surface colors they
-/// carry — **not** their geometry: every palette resolves the same radii,
-/// control heights, caption size and elevation (see [`crate::theme::tokens`]).
-/// The choice is persisted with the appearance preferences, so switching
-/// families restores the previous palette choice within each.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum DesignSystem {
-    /// Orbit's existing palette family: ember, blue, graphite and paper.
-    #[default]
-    Classic,
-    /// Near-black neutral surfaces with a lime interaction accent.
-    Operational,
-}
-
-impl DesignSystem {
-    pub const ALL: [Self; 2] = [Self::Classic, Self::Operational];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Classic => "classic",
-            Self::Operational => "operational",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "classic" | "legacy" | "orbit" => Some(Self::Classic),
-            "operational" | "restrained" | "operational-minimalism" => Some(Self::Operational),
-            _ => None,
-        }
-    }
-
-    /// The palette this system uses for `mode`.
-    pub fn theme_id(self, mode: ThemeMode) -> ThemeId {
-        match (self, mode) {
-            (Self::Classic, ThemeMode::Dark) => ThemeId::OrbitAzure,
-            (Self::Classic, ThemeMode::Light) => ThemeId::OrbitAzureLight,
-            (Self::Operational, ThemeMode::Dark) => ThemeId::Operational,
-            (Self::Operational, ThemeMode::Light) => ThemeId::OperationalLight,
-        }
-    }
 }
 
 /// One of the selectable Orbit palettes.
@@ -109,9 +63,8 @@ pub enum ThemeId {
 
 impl ThemeId {
     /// Every palette the app ships, dark first, in the order the settings
-    /// dropdown paints them. The settings dropdown filters this list to the
-    /// active [`DesignSystem`]; this catalog stays complete so palette
-    /// invariants cover every shipped color set.
+    /// gallery paints them. There is one catalog for the one design system,
+    /// so palette invariants cover every shipped color set.
     pub const ALL: [ThemeId; 13] = [
         Self::Orbit,
         Self::OrbitDarker,
@@ -144,14 +97,6 @@ impl ThemeId {
             Self::Operational => "operational",
             Self::OperationalLight => "operational-light",
             Self::OrbitOnyx => "orbit-onyx",
-        }
-    }
-
-    /// The design system this palette belongs to.
-    pub fn design_system(self) -> DesignSystem {
-        match self {
-            Self::Operational | Self::OperationalLight => DesignSystem::Operational,
-            _ => DesignSystem::Classic,
         }
     }
 
@@ -253,7 +198,7 @@ impl ThemeId {
     /// Human label for the settings dropdown.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Orbit => "Orbit",
+            Self::Orbit => "HIQ",
             Self::OrbitLight => "Orbit Light",
             Self::OrbitPaper => "Orbit Paper",
             Self::OrbitContrast => "Orbit Contrast",
@@ -300,6 +245,26 @@ impl ThemeId {
 /// arm's length without turning the wallpaper into a flat wash.
 pub const GLASS_BLUR: f32 = 12.;
 
+/// How far a floating layer (menu, popover, tooltip, toast, modal) frosts the
+/// workbench behind it when no wallpaper is set, in logical points. The
+/// backdrop is the app's own text, not a photograph, and twelve points still
+/// leaves letterforms legible through the glass; twenty-four turns them into
+/// colour.
+pub const FLOATING_GLASS_BLUR: f32 = 24.;
+
+/// The floor for a floating layer's own fill alpha over that frost. Each
+/// palette's actual tint is the lowest alpha at or above this at which its
+/// text keeps the card targets over both a black and a white backdrop
+/// ([`Theme::floating_glass_alpha`]), so a palette whose ink allows it shows
+/// more of the blurred workbench and one whose ink does not stays readable.
+pub const FLOATING_GLASS_MIN_ALPHA: f32 = 0.55;
+
+/// WCAG targets a frosted floating layer keeps for its text, whatever is
+/// behind it: the same body / secondary targets wallpaper cards use.
+const FLOATING_GLASS_PRIMARY_CONTRAST: f32 = 4.5;
+const FLOATING_GLASS_SECONDARY_CONTRAST: f32 = 4.5;
+const FLOATING_GLASS_MUTED_CONTRAST: f32 = 4.5;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceTreatment {
     /// A processed wallpaper is behind the UI.
@@ -308,7 +273,7 @@ pub struct SurfaceTreatment {
     pub full_window: bool,
     /// Requested image-layer opacity, 0..=1.
     pub image_opacity: f32,
-    /// Effective alpha of the black overlay between the image and the UI, 0..=1.
+    /// Legacy overlay alpha; always zero for wallpaper treatments.
     pub dim: f32,
     /// Effective alpha for cards, menus, and dialogs.
     pub card_alpha: f32,
@@ -323,6 +288,14 @@ pub struct SurfaceTreatment {
     /// land on the page instead of on the bare palette canvas behind it.
     /// `None` means the palette canvas is the page (no wallpaper).
     pub page: Option<Hsla>,
+    /// Scoped by [`Theme::for_floating`]: the content of a floating layer
+    /// that frosts the workbench with no wallpaper behind it (dark palettes).
+    /// Only the control washes read it; every fill and edge keeps its rule.
+    pub floating: bool,
+    /// The "picture" is the desktop: the window is see-through and the OS
+    /// compositor frosts what is behind it (macOS vibrancy, Windows
+    /// Acrylic). The root paints no opaque canvas, so panes sit on that frost.
+    pub desktop: bool,
 }
 
 impl SurfaceTreatment {
@@ -337,6 +310,8 @@ impl SurfaceTreatment {
         panel_alpha: 1.0,
         glass: false,
         page: None,
+        floating: false,
+        desktop: false,
     };
 }
 
@@ -535,14 +510,16 @@ pub struct UiPrefs {
     pub editor_font_size: f32,
     /// Global spacing multiplier, percent ("Spacing Density").
     pub spacing_density: u32,
-    /// Extra rounding in pixels for shared rectangular component shapes.
-    pub corner_rounding: u32,
     /// How motion is decided. `Reduced` and `Full` are the user's own answer;
     /// `System` follows the OS. Every surface reads the resolved value through
     /// [`Theme::reduce_motion`], never this field.
     pub motion: MotionPreference,
     /// Enter's delivery mode while the agent is working (Orbit-only).
     pub composer_send_mode: crate::composer_send::SendMode,
+    /// Underline misspelled words in the composer while typing (macOS; the
+    /// checker is AppKit's `NSSpellChecker`). Off-platform builds ignore it —
+    /// `spellcheck::enabled` is the single gate.
+    pub spell_check: bool,
     /// What the window's close button does (#131).
     pub close_behavior: crate::tray::CloseBehavior,
 }
@@ -554,8 +531,6 @@ pub const DEFAULT_UI_FONT_SIZE: f32 = 14.;
 pub const FONT_SIZES: [f32; 8] = [11., 12., 13., 14., 15., 16., 18., 20.];
 /// Selectable spacing densities, percent.
 pub const SPACING_DENSITIES: [u32; 9] = [80, 85, 90, 95, 100, 105, 110, 115, 120];
-/// Maximum additional rounding for shared component corners, in pixels.
-pub const MAX_CORNER_ROUNDING: u32 = 4;
 
 impl Default for UiPrefs {
     fn default() -> Self {
@@ -565,9 +540,12 @@ impl Default for UiPrefs {
             terminal_font_size: 13.,
             editor_font_size: 13.,
             spacing_density: 100,
-            corner_rounding: 0,
             motion: MotionPreference::System,
             composer_send_mode: crate::composer_send::SendMode::default(),
+            // On by default, like a native text view: the exclusion rules keep
+            // code and paths out, so a prompt is only marked where it reads as
+            // English.
+            spell_check: true,
             close_behavior: crate::tray::CloseBehavior::platform_default(),
         }
     }
@@ -644,11 +622,6 @@ impl UiPrefs {
                 prefs.spacing_density = density;
             }
         }
-        if let Some(rounding) = value.get("corner_rounding").and_then(Value::as_u64) {
-            if rounding <= MAX_CORNER_ROUNDING as u64 {
-                prefs.corner_rounding = rounding as u32;
-            }
-        }
         if let Some(motion) = value
             .get("motion")
             .and_then(Value::as_str)
@@ -678,6 +651,9 @@ impl UiPrefs {
         {
             prefs.close_behavior = behavior;
         }
+        if let Some(on) = value.get("spell_check").and_then(Value::as_bool) {
+            prefs.spell_check = on;
+        }
         prefs
     }
 
@@ -696,12 +672,12 @@ impl UiPrefs {
             "terminal_font_size": self.terminal_font_size,
             "editor_font_size": self.editor_font_size,
             "spacing_density": self.spacing_density,
-            "corner_rounding": self.corner_rounding,
             "motion": self.motion.as_str(),
             // Kept for one release so a downgrade keeps the choice: the older
             // build reads this bool and ORs the OS read exactly as it used to.
             "reduce_motion": self.motion == MotionPreference::Reduced,
             "composer_send_mode": self.composer_send_mode.as_str(),
+            "spell_check": self.spell_check,
             "close_behavior": self.close_behavior.as_str(),
         })
     }
@@ -1533,8 +1509,8 @@ impl Theme {
     /// The fill of a card-like surface (settings board, transcript card, menu,
     /// dialog). With no active wallpaper this is exactly `base`.
     ///
-    /// The reader's own message bubble remains opaque. The composer uses this
-    /// treatment only when the wallpaper backdrop can actually be frosted.
+    /// The reader's own message bubble uses it only while wallpaper glass
+    /// frosts behind it, and stays opaque otherwise.
     pub fn card_fill(self, base: Hsla) -> Hsla {
         if self.wallpaper.active {
             base.opacity(self.wallpaper.card_alpha)
@@ -1550,28 +1526,275 @@ impl Theme {
         self
     }
 
-    /// The chat composer uses the contrast-adjusted card treatment only with
-    /// a supported, enabled wallpaper frost; otherwise retain its opaque fill.
-    pub fn composer_fill(self) -> Hsla {
-        if self.glass_sigma().is_some() {
-            self.card_fill(self.surface_secondary)
+    /// Scope the wallpaper material to a full page (Git, Usage, Files,
+    /// Worktrees, Review, Settings) and the docks beside the chat: hero
+    /// wallpaper sits only behind the new-task page, so a page has the picture
+    /// behind it in full-window mode alone. Elsewhere every surface resolves
+    /// to the palette's own opaque fill, exactly as it did before.
+    pub fn for_page(mut self) -> Self {
+        self.wallpaper.active &= self.wallpaper.full_window;
+        self
+    }
+
+    /// Whether a page is laid over the wallpaper as a glass card.
+    pub fn page_glass(self) -> bool {
+        self.wallpaper.active && self.wallpaper.full_window
+    }
+
+    /// The canvas of a page's own root (and of the flat rows on it). Over the
+    /// wallpaper the page's glass card already paints the tint and the frost,
+    /// so the page is clear; painting `background` here was what hid the
+    /// glass behind every page. Without a wallpaper it is `background`.
+    pub fn page_canvas(self) -> Hsla {
+        if self.page_glass() {
+            gpui::transparent_black()
         } else {
-            self.surface_secondary
+            self.background
         }
+    }
+
+    /// A raised surface inside a page (a file header, a board, the commit
+    /// box): `base` at the contrast-floored card alpha over the page's glass,
+    /// and exactly `base` everywhere else.
+    pub fn page_fill(self, base: Hsla) -> Hsla {
+        self.for_page().card_fill(base)
+    }
+
+    /// A lifted top-bar chip's gradient stops (top, bottom) — hovered, or its
+    /// surface open; chips rest ghost: `overlay_strong`, denser at the top
+    /// edge and eased off at the bottom, so it catches light like a meter.
+    pub fn header_chip_lift(self) -> (Hsla, Hsla) {
+        (
+            self.overlay_strong.opacity(self.overlay_strong.a * 1.15),
+            self.overlay_strong.opacity(self.overlay_strong.a * 0.85),
+        )
+    }
+
+    /// The composer uses the floating material, with an opaque fallback when
+    /// backdrop blur is unavailable or reduced transparency is requested.
+    ///
+    /// On the page glass (full-window wallpaper) the composer sits on the chat
+    /// column, which has already tinted the picture, so it takes the
+    /// transcript cards' rule ([`Self::on_page_glass_fill`]): the frost, a top-up
+    /// to the card's contrast floor and the ink lift, not a second full tint
+    /// that left it a dark slab beside the sidebar's single layer of glass.
+    pub fn composer_fill(self) -> Hsla {
+        self.on_page_glass_fill(self.surface_secondary)
+            .unwrap_or_else(|| self.inspector_fill(self.surface_secondary))
+    }
+
+    /// `base` as the card tint only while wallpaper glass actually frosts
+    /// behind it, and exactly `base` otherwise — for a surface whose text must
+    /// never sit over a sharp picture (the composer, the reader's bubble, a
+    /// code plane inside a frosted card).
+    pub fn glass_fill(self, base: Hsla) -> Hsla {
+        if self.glass_sigma().is_some() {
+            self.card_fill(base)
+        } else {
+            base
+        }
+    }
+
+    // ── Inspector glass ────────────────────────────────────────────────
+    // The material of the surfaces a developer reads a run through: the
+    // transcript's cards (tool calls, thoughts, delegations, history) and the
+    // right-dock cards (session details, Review, Explorer). It frosts under
+    // the *floating* rule (`floating_glass_sigma`): over a wallpaper the
+    // wallpaper contract decides; with none, dark palettes on a renderer with
+    // a backdrop pass frost, unless the OS asks for reduced transparency or
+    // increased contrast. Light palettes without a wallpaper stay opaque.
+
+    /// An inspector surface's tint: the wallpaper's card tint over a picture,
+    /// `base` at the contrast floor ([`Self::floating_glass_alpha`]) over the
+    /// bare workbench, and exactly `base` wherever it does not frost.
+    pub fn inspector_fill(self, base: Hsla) -> Hsla {
+        self.inspector_fill_with(base, os_reduce_transparency())
+    }
+
+    /// [`Self::inspector_fill`] with the OS preference passed in.
+    pub fn inspector_fill_with(self, base: Hsla, reduce_transparency: bool) -> Hsla {
+        match self.floating_glass_sigma_with(reduce_transparency) {
+            None => base,
+            Some(_) if self.wallpaper.active => self.card_fill(base),
+            Some(_) => base.opacity(self.floating_glass_alpha(base)),
+        }
+    }
+
+    /// A text well inside an inspector card (a tool call's command and
+    /// output): never a second faint layer of glass. It sits at the contrast
+    /// floor for `base`, and over a wallpaper at least at the user's card
+    /// opacity, so code stays legible over any picture.
+    pub fn inspector_well(self, base: Hsla) -> Hsla {
+        self.inspector_well_with(base, os_reduce_transparency())
+    }
+
+    /// [`Self::inspector_well`] with the OS preference passed in.
+    pub fn inspector_well_with(self, base: Hsla, reduce_transparency: bool) -> Hsla {
+        match self.floating_glass_sigma_with(reduce_transparency) {
+            None => base,
+            Some(_) => base.opacity(self.well_alpha(base)),
+        }
+    }
+
+    /// The tint of an inspector card laid on the chat column while that
+    /// column is itself page glass (full-window wallpaper with Glass panes on).
+    /// `None` everywhere else, where [`Self::inspector_fill`] already holds.
+    ///
+    /// The column has painted `background` at `panel_alpha` over the picture,
+    /// and the card frosts that composite. A full [`Self::inspector_fill`] on
+    /// top stacked a second card-strength tint, so almost none of the frost
+    /// showed and the card read as an opaque slab beside the sidebar, which is
+    /// one layer of the same glass. Here the card adds only what the column
+    /// has not: `base` up to the card's contrast-floored coverage
+    /// (`card_alpha`, so text keeps its floor), then the `overlay` ink lift a
+    /// raised thing on glass takes, so the frost carries the shape.
+    pub fn on_page_glass_fill(self, base: Hsla) -> Option<Hsla> {
+        self.page_glass_layer(base, self.wallpaper.card_alpha, 0.0, self.overlay.a)
+    }
+
+    /// [`Self::on_page_glass_fill`] for a card whose face is a code well (a
+    /// markdown code block): the same frost and lift, topped up to the well's
+    /// contrast floor ([`Self::inspector_well`]) only where the column falls
+    /// short of it.
+    pub fn on_page_glass_code_card(self, base: Hsla) -> Option<Hsla> {
+        self.page_glass_layer(base, self.well_alpha(base), 0.0, self.overlay.a)
+    }
+
+    /// A code well inside a page-glass card (a tool call's arguments and
+    /// output). The column and the card beneath already cover most of the
+    /// picture, so the well adds only what its contrast floor still asks for
+    /// and no lift of its own; painting the full [`Self::inspector_well`]
+    /// there was a third tint that turned the open card back into a slab.
+    pub fn on_page_glass_well(self, base: Hsla) -> Option<Hsla> {
+        let card = self.on_page_glass_fill(self.surface_secondary)?;
+        self.page_glass_layer(base, self.well_alpha(base), card.a, 0.0)
+    }
+
+    /// The coverage a code well holds over a picture: its own contrast floor,
+    /// and over a wallpaper at least the user's card opacity.
+    fn well_alpha(self, base: Hsla) -> f32 {
+        let floor = self.floating_glass_alpha(base);
+        if self.wallpaper.active {
+            floor.max(self.wallpaper.card_alpha)
+        } else {
+            floor
+        }
+    }
+
+    /// One translucent layer on the page glass: `base` at whatever alpha
+    /// brings the coverage of everything under it — the column's
+    /// `panel_alpha`, then `beneath` — up to `target`, with `overlay` at
+    /// `lift` on top, flattened into the one fill a quad can paint. `None` off
+    /// the page glass.
+    fn page_glass_layer(self, base: Hsla, target: f32, beneath: f32, lift: f32) -> Option<Hsla> {
+        if !self.page_glass() {
+            return None;
+        }
+        self.glass_sigma()?;
+        let under = 1.0 - (1.0 - self.wallpaper.panel_alpha) * (1.0 - beneath);
+        let residual = if under < 1.0 {
+            (1.0 - (1.0 - target) / (1.0 - under)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let alpha = lift + residual * (1.0 - lift);
+        if alpha <= 0.0 {
+            return Some(gpui::transparent_black());
+        }
+        let (base, ink) = (gpui::Rgba::from(base), gpui::Rgba::from(self.overlay));
+        let mix = |b: f32, i: f32| (i * lift + b * residual * (1.0 - lift)) / alpha;
+        Some(
+            gpui::Rgba {
+                r: mix(base.r, ink.r),
+                g: mix(base.g, ink.g),
+                b: mix(base.b, ink.b),
+                a: alpha,
+            }
+            .into(),
+        )
+    }
+
+    /// Whether a right-dock card is glass: over a full-window wallpaper (the
+    /// page rule), or as inspector glass with no wallpaper at all. A hero
+    /// wallpaper is not behind the dock, so it stays opaque there.
+    pub fn dock_glass(self) -> bool {
+        self.page_glass() || (!self.wallpaper.active && self.floating_glass_sigma().is_some())
+    }
+
+    /// The canvas a dock's own root paints: clear while the dock card is glass
+    /// (the card already paints tint and frost), `background` otherwise.
+    pub fn dock_canvas(self) -> Hsla {
+        if self.dock_glass() {
+            gpui::transparent_black()
+        } else {
+            self.page_canvas()
+        }
+    }
+
+    /// Scope a theme to the content of a floating layer (a menu, popover,
+    /// picker, modal, tooltip or toast). Where that layer frosts the workbench
+    /// with no wallpaper behind it — dark palettes, see
+    /// [`Self::floating_glass_sigma`] — its controls take the ink washes, so a
+    /// hovered or selected row is a state of the glass instead of an opaque
+    /// slab on it. Fills, edges and the frost itself are unchanged; over a
+    /// wallpaper, or where the layer stays opaque, this changes nothing.
+    pub fn for_floating(self) -> Self {
+        self.for_floating_with(os_reduce_transparency())
+    }
+
+    /// [`Self::for_floating`] with the OS preference passed in.
+    pub fn for_floating_with(mut self, reduce_transparency: bool) -> Self {
+        self.wallpaper.floating = self
+            .floating_glass_sigma_with(reduce_transparency)
+            .is_some();
+        self
+    }
+
+    /// Whether a control here sits on something that shows through: the
+    /// wallpaper, or a frosted floating layer ([`Self::for_floating`]).
+    fn controls_on_glass(self) -> bool {
+        self.wallpaper.active || self.wallpaper.floating
     }
 
     /// The hover wash for a control.
     ///
     /// On an opaque surface this is the palette's own `surface_hover` step.
-    /// Once that surface shows the wallpaper through it the step has to be ink
-    /// at alpha instead: an opaque wash on a frosted card or pane reads as a
-    /// slab cut into the glass rather than a state of it. With no wallpaper
-    /// this resolves to exactly the same colour as before.
+    /// Once that surface shows the wallpaper (or a frosted floating layer)
+    /// through it the step has to be ink at alpha instead: an opaque wash on a
+    /// frosted card or pane reads as a slab cut into the glass rather than a
+    /// state of it. On an opaque surface this resolves to exactly the same
+    /// colour as before.
     pub fn hover_wash(self) -> Hsla {
-        if self.wallpaper.active {
+        if self.controls_on_glass() {
             self.overlay_strong
         } else {
             self.surface_hover
+        }
+    }
+
+    /// The region seam (`border`) for an edge that may sit over the wallpaper.
+    ///
+    /// [`Self::hover_wash`]'s rule, for edges: `border` is an opaque palette
+    /// step, so on a translucent chip, pane or frosted popover it prints as a
+    /// near-black outline over a light picture. Over the wallpaper the seam is
+    /// ink at alpha instead — `overlay_strong`, which on the dark canvas reads
+    /// as the same weight `border` does — so it takes the colour of whatever
+    /// is behind it. With no wallpaper this is exactly `border`.
+    pub fn hairline(self) -> Hsla {
+        if self.wallpaper.active {
+            self.overlay_strong
+        } else {
+            self.border
+        }
+    }
+
+    /// [`Self::hairline`] for the quiet internal rule (`border_subtle`):
+    /// `overlay` over the wallpaper, `border_subtle` without one.
+    pub fn hairline_subtle(self) -> Hsla {
+        if self.wallpaper.active {
+            self.overlay
+        } else {
+            self.border_subtle
         }
     }
 
@@ -1580,10 +1803,13 @@ impl Theme {
     /// Deepened from `overlay_strong`'s own alpha rather than from a new
     /// palette value, so each palette still decides how strong its ink states
     /// are. The clamp keeps a heavy wash from burying the surface it sits on.
+    ///
+    /// It is also the *open / active* fill — an open chip or icon button, the
+    /// active tab — which on an opaque surface is the same `surface_active`
+    /// step.
     pub fn pressed_wash(self) -> Hsla {
-        if self.wallpaper.active {
-            self.text_primary
-                .opacity((self.overlay_strong.a * 1.5).min(0.30))
+        if self.controls_on_glass() {
+            self.glass_held_wash()
         } else {
             self.surface_active
         }
@@ -1593,12 +1819,149 @@ impl Theme {
     /// backdrop with. `None` when there is no wallpaper, the Glass panes setting
     /// is off, or this renderer has no backdrop pass — the pane then keeps its
     /// plain translucent fill, which is the whole difference between the two.
+    /// The selected fill: the open row, the chosen option, a selected chip or
+    /// segment. On an opaque surface it is the palette's `surface_selected`
+    /// step; on glass it is ink between the hover and pressed washes, so a
+    /// selected row reads one clear step above a hovered one, stays distinct
+    /// from a pressed one, and stays translucent.
+    pub fn selected_wash(self) -> Hsla {
+        if self.controls_on_glass() {
+            self.text_primary
+                .opacity((self.overlay_strong.a * 1.25).min(0.25))
+        } else {
+            self.surface_selected
+        }
+    }
+
+    /// The face of a control that carries one (a Secondary, Outline or Danger
+    /// button, an outlined chip, a file chip, a segmented group, a raised
+    /// tile). On an opaque surface it is exactly `face`. On glass the face is
+    /// glass too: `overlay` ink at low alpha under the control's hairline, so
+    /// the frost behind it shows through instead of an opaque slab sitting on
+    /// the pane — the same material as a hovered row or the sidebar's
+    /// selected task.
+    pub fn control_face(self, face: Hsla) -> Hsla {
+        if self.controls_on_glass() {
+            self.overlay
+        } else {
+            face
+        }
+    }
+
+    /// [`Self::control_face`] for a recessed face (a text field, an inset
+    /// chip or segmented track): on glass `face` at the palette's own
+    /// `overlay_strong` alpha, a faint well that keeps the frost visible,
+    /// instead of an opaque hole cut into the glass. Exactly `face` elsewhere.
+    pub fn control_inset(self, face: Hsla) -> Hsla {
+        if self.controls_on_glass() {
+            face.opacity(self.overlay_strong.a)
+        } else {
+            face
+        }
+    }
+
+    /// Hover on a control with its own face ([`Self::control_face`]). On an
+    /// opaque surface it is the palette's `surface_hover` step. On glass the
+    /// face is already an ink wash, so hover is the next wash up
+    /// ([`Self::hover_wash`]): translucent, one visible step above rest.
+    pub fn face_hover(self, _face: Hsla) -> Hsla {
+        self.hover_wash()
+    }
+
+    /// The held (pressed, open) wash on glass: `overlay_strong`'s
+    /// own alpha deepened, clamped so it never buries the surface.
+    fn glass_held_wash(self) -> Hsla {
+        self.text_primary
+            .opacity((self.overlay_strong.a * 1.5).min(0.30))
+    }
+
     pub fn glass_sigma(self) -> Option<f32> {
         (self.wallpaper.active && self.wallpaper.glass).then_some(GLASS_BLUR)
     }
 
+    /// The blur a *floating* layer (menu, popover, tooltip, toast, modal)
+    /// frosts its backdrop with. Structural panes keep
+    /// [`Self::glass_sigma`]'s wallpaper-only rule; the composer and grouped
+    /// page boards also use this floating treatment.
+    ///
+    /// Over a wallpaper the wallpaper contract decides, so the Glass panes
+    /// setting still turns every frost off. With no wallpaper, floating layers
+    /// frost the workbench beneath them in dark palettes on a renderer with a
+    /// backdrop pass, unless the OS asks for reduced transparency or increased
+    /// contrast. Light palettes keep their opaque card: a pale tint over a
+    /// blurred workbench cannot hold contrast the way a dark one does.
+    pub fn floating_glass_sigma(self) -> Option<f32> {
+        self.floating_glass_sigma_with(os_reduce_transparency())
+    }
+
+    /// [`Self::floating_glass_sigma`] with the OS preference passed in, so the
+    /// rule is testable without the process-wide cache.
+    pub fn floating_glass_sigma_with(self, reduce_transparency: bool) -> Option<f32> {
+        if self.wallpaper.active {
+            return self.glass_sigma();
+        }
+        (self.mode == ThemeMode::Dark && gpui::backdrop_blur_supported() && !reduce_transparency)
+            .then_some(FLOATING_GLASS_BLUR)
+    }
+
+    /// The alpha a frosted floating layer paints `base` at over the workbench:
+    /// the lowest value from [`FLOATING_GLASS_MIN_ALPHA`] up at which
+    /// primary, secondary, and muted text keep their targets over both a
+    /// black and a white backdrop, so no blurred content behind the glass can
+    /// make its text unreadable. Computed from the live colours rather than
+    /// stored, so an accent or palette override can never leave it stale.
+    pub fn floating_glass_alpha(self, base: Hsla) -> f32 {
+        use crate::wallpaper::contrast_ratio;
+        let rgb = |color: Hsla| {
+            let color = gpui::Rgba::from(color);
+            [color.r, color.g, color.b]
+        };
+        let (surface, primary, secondary, muted) = (
+            rgb(base),
+            rgb(self.text_primary),
+            rgb(self.text_secondary),
+            rgb(self.text_muted),
+        );
+        let holds = |alpha: f32| {
+            [[0.0_f32; 3], [1.0_f32; 3]].iter().all(|backdrop| {
+                let composite: [f32; 3] =
+                    std::array::from_fn(|i| backdrop[i] + (surface[i] - backdrop[i]) * alpha);
+                contrast_ratio(primary, composite) >= FLOATING_GLASS_PRIMARY_CONTRAST
+                    && contrast_ratio(secondary, composite) >= FLOATING_GLASS_SECONDARY_CONTRAST
+                    && contrast_ratio(muted, composite) >= FLOATING_GLASS_MUTED_CONTRAST
+            })
+        };
+        // Whole hundredths: the result is stable and cheap (at most 45 steps).
+        let floor = (FLOATING_GLASS_MIN_ALPHA * 100.).round() as u32;
+        (floor..=100)
+            .map(|step| step as f32 / 100.)
+            .find(|alpha| holds(*alpha))
+            .unwrap_or(1.)
+    }
+
+    /// The fill of a floating layer. Over a wallpaper this is the
+    /// contrast-adjusted [`Self::card_fill`]; frosting the workbench it is
+    /// `base` at [`Self::floating_glass_alpha`]; otherwise exactly `base`.
+    pub fn floating_fill(self, base: Hsla) -> Hsla {
+        self.floating_fill_with(base, os_reduce_transparency())
+    }
+
+    /// [`Self::floating_fill`] with the OS preference passed in.
+    pub fn floating_fill_with(self, base: Hsla, reduce_transparency: bool) -> Hsla {
+        if self.wallpaper.active {
+            self.card_fill(base)
+        } else if self
+            .floating_glass_sigma_with(reduce_transparency)
+            .is_some()
+        {
+            base.opacity(self.floating_glass_alpha(base))
+        } else {
+            base
+        }
+    }
+
     /// What the page behind the transcript reads as: the palette canvas, or —
-    /// over a wallpaper — that canvas composited with the dimmed picture.
+    /// over a wallpaper — that canvas composited with the picture.
     ///
     /// Edge fades end here. A fade has to hide the content it covers, so it
     /// cannot be translucent; ending it on `background` printed a band of bare
@@ -1815,7 +2178,7 @@ fn persist_path() -> PathBuf {
 
 /// Install the persisted appearance (System by default) and font preferences.
 pub fn init(cx: &mut App) {
-    refresh_os_reduce_motion();
+    refresh_os_display_prefs();
     crate::wallpaper::init();
     let prefs = AppearancePrefs::load();
     cx.set_global(prefs);
@@ -1848,7 +2211,31 @@ fn rebuild_theme_for(cx: &mut App, ui: UiPrefs, system: gpui::WindowAppearance) 
     let prefs = appearance_prefs(cx);
     let id = prefs.resolve(system);
     let theme = prefs.apply(Theme::for_id(id).with_ui(ui));
-    cx.set_global(crate::wallpaper::decorate(theme));
+    let theme = crate::wallpaper::decorate(theme);
+    cx.set_global(theme);
+    // The window follows the theme: see-through for the Desktop background,
+    // opaque otherwise. Deferred, because a rebuild can run inside a window's
+    // own update, where that window cannot be updated again.
+    let appearance = window_background(theme);
+    cx.defer(move |cx| {
+        for window in cx.windows() {
+            window
+                .update(cx, |_, window, _| {
+                    window.set_background_appearance(appearance)
+                })
+                .ok();
+        }
+    });
+}
+
+/// What the compositor puts behind the window for `theme`: the frosted
+/// desktop while the Desktop background is in effect, opaque otherwise.
+pub fn window_background(theme: Theme) -> gpui::WindowBackgroundAppearance {
+    if theme.wallpaper.desktop {
+        gpui::WindowBackgroundAppearance::Blurred
+    } else {
+        gpui::WindowBackgroundAppearance::Opaque
+    }
 }
 
 /// Current theme. Panics if [`init`] has not run.
@@ -1879,6 +2266,25 @@ pub fn refresh_os_reduce_motion() {
 
 pub fn os_reduce_motion() -> bool {
     OS_REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The OS Reduce Transparency / Increase Contrast preference, cached like
+/// [`OS_REDUCE_MOTION`] and refreshed with it.
+static OS_REDUCE_TRANSPARENCY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Re-read both OS display preferences that change how surfaces paint.
+/// Called at launch and whenever a window becomes active.
+pub fn refresh_os_display_prefs() {
+    refresh_os_reduce_motion();
+    OS_REDUCE_TRANSPARENCY.store(
+        crate::platform::os_reduce_transparency(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn os_reduce_transparency() -> bool {
+    OS_REDUCE_TRANSPARENCY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Set the cached OS preference directly. Tests only: the real value comes
@@ -2007,15 +2413,6 @@ mod tests {
     }
 
     #[test]
-    fn design_system_keys_round_trip() {
-        for system in DesignSystem::ALL {
-            assert_eq!(DesignSystem::parse(system.as_str()), Some(system));
-            assert_eq!(system.theme_id(ThemeMode::Dark).design_system(), system);
-            assert_eq!(system.theme_id(ThemeMode::Light).design_system(), system);
-        }
-    }
-
-    #[test]
     fn parse_theme_id() {
         assert_eq!(ThemeId::parse("orbit"), Some(ThemeId::Orbit));
         assert_eq!(ThemeId::parse("orbit-light"), Some(ThemeId::OrbitLight));
@@ -2114,7 +2511,7 @@ mod tests {
         assert_eq!(
             labels,
             vec![
-                "Orbit",
+                "HIQ",
                 "Orbit Darker",
                 "Orbit Cobalt",
                 "Orbit Azure",
@@ -2593,7 +2990,7 @@ mod tests {
                         "{id:?}: active must sit above hover"
                     );
                 }
-                ThemeMode::Light if id.design_system() == DesignSystem::Operational => {
+                ThemeMode::Light if id == ThemeId::OperationalLight => {
                     // Operational light is paper-canvas + white panels: the
                     // raised step is the brightest plane, so it lifts off the
                     // warm canvas instead of recessing into it. The interaction
@@ -2733,7 +3130,7 @@ mod tests {
         assert_eq!(ThemeId::OrbitAzureLight.appearance(), ThemeMode::Light);
         assert_eq!(ThemeId::Operational.appearance(), ThemeMode::Dark);
         assert_eq!(ThemeId::OperationalLight.appearance(), ThemeMode::Light);
-        assert_eq!(ThemeId::Orbit.label(), "Orbit");
+        assert_eq!(ThemeId::Orbit.label(), "HIQ");
         assert_eq!(ThemeId::OrbitLight.label(), "Orbit Light");
         assert_eq!(ThemeId::OrbitPaper.label(), "Orbit Paper");
         assert_eq!(ThemeId::OrbitContrast.label(), "Orbit Contrast");
@@ -2745,11 +3142,6 @@ mod tests {
         assert_eq!(ThemeId::OrbitAzureLight.label(), "Orbit Azure Light");
         assert_eq!(ThemeId::Operational.label(), "Operational");
         assert_eq!(ThemeId::OperationalLight.label(), "Operational Light");
-        assert_eq!(
-            ThemeId::Operational.design_system(),
-            DesignSystem::Operational
-        );
-        assert_eq!(ThemeId::Orbit.design_system(), DesignSystem::Classic);
         // The reverted default is the ember identity; Azure is the blue design.
         assert_eq!(
             Theme::for_id(ThemeId::Orbit).accent,
@@ -2820,24 +3212,18 @@ mod tests {
     }
 
     #[test]
-    fn corner_rounding_round_trips_and_rejects_invalid_values() {
-        for rounding in 0..=MAX_CORNER_ROUNDING {
-            let prefs = UiPrefs {
-                corner_rounding: rounding,
-                ..UiPrefs::default()
-            };
-            assert_eq!(
-                UiPrefs::from_value(&prefs.to_value()).corner_rounding,
-                rounding
-            );
-        }
-        for value in [
-            serde_json::json!({}),
-            serde_json::json!({"corner_rounding": 5}),
-            serde_json::json!({"corner_rounding": -1}),
-        ] {
-            assert_eq!(UiPrefs::from_value(&value).corner_rounding, 0);
-        }
+    fn a_saved_corner_rounding_is_ignored_and_dropped() {
+        // The setting was removed; a prefs file written by an older build
+        // still loads, and the next save no longer carries the key.
+        let prefs = UiPrefs::from_value(&serde_json::json!({
+            "corner_rounding": 4,
+            "spacing_density": 110,
+        }));
+        assert_eq!(
+            prefs.spacing_density, 110,
+            "the rest of the file still loads"
+        );
+        assert!(prefs.to_value().get("corner_rounding").is_none());
     }
 
     #[test]
@@ -2950,7 +3336,260 @@ mod tests {
     }
 
     #[test]
-    fn composer_glass_requires_supported_enabled_wallpaper() {
+    fn pages_are_glass_only_over_a_full_window_wallpaper() {
+        let theme = Theme::dark();
+        let base = theme.surface_elevated;
+        // No wallpaper: every page surface is the palette's own opaque fill.
+        assert!(!theme.page_glass());
+        assert_eq!(theme.page_canvas(), theme.background);
+        assert_eq!(theme.page_fill(base), base);
+        assert_eq!(theme.for_page().glass_sigma(), None);
+
+        let full = theme.with_wallpaper(SurfaceTreatment {
+            active: true,
+            full_window: true,
+            glass: true,
+            card_alpha: 0.7,
+            ..SurfaceTreatment::OPAQUE
+        });
+        assert!(full.page_glass());
+        assert_eq!(full.page_canvas(), gpui::transparent_black());
+        assert_eq!(full.page_fill(base), base.opacity(0.7));
+        assert_eq!(full.for_page().glass_sigma(), Some(GLASS_BLUR));
+
+        // Hero wallpaper is only behind the new-task page: a page stays opaque
+        // and never asks for a blur over a flat canvas.
+        let hero = theme.with_wallpaper(SurfaceTreatment {
+            full_window: false,
+            ..full.wallpaper
+        });
+        assert!(!hero.page_glass());
+        assert_eq!(hero.page_canvas(), hero.background);
+        assert_eq!(hero.page_fill(base), base);
+        assert_eq!(hero.for_page().glass_sigma(), None);
+    }
+
+    #[test]
+    fn floating_glass_frosts_dark_palettes_without_a_wallpaper() {
+        let supported = gpui::backdrop_blur_supported();
+        for id in ThemeId::ALL {
+            let theme = Theme::for_id(id);
+            let base = theme.surface_elevated;
+            let expect =
+                (theme.mode == ThemeMode::Dark && supported).then_some(FLOATING_GLASS_BLUR);
+            assert_eq!(theme.floating_glass_sigma_with(false), expect, "{id:?}");
+            assert_eq!(
+                theme.glass_sigma(),
+                None,
+                "{id:?}: panes stay wallpaper-only"
+            );
+            let fill = theme.floating_fill_with(base, false);
+            if expect.is_some() {
+                assert_eq!(
+                    fill,
+                    base.opacity(theme.floating_glass_alpha(base)),
+                    "{id:?}"
+                );
+            } else {
+                assert_eq!(fill, base, "{id:?}: light palettes keep the opaque card");
+            }
+
+            // Reduce Transparency / Increase Contrast restores the solid card.
+            assert_eq!(theme.floating_glass_sigma_with(true), None, "{id:?}");
+            assert_eq!(theme.floating_fill_with(base, true), base, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn hairlines_are_the_palette_edge_until_a_wallpaper_shows_through() {
+        for id in ThemeId::ALL {
+            let theme = Theme::for_id(id);
+            // No wallpaper: exactly the palette's own opaque steps.
+            assert_eq!(theme.hairline(), theme.border, "{id:?}");
+            assert_eq!(theme.hairline_subtle(), theme.border_subtle, "{id:?}");
+            // Over the wallpaper: ink at alpha, so the edge takes the colour of
+            // the picture behind it instead of printing an opaque outline.
+            let glass = theme.with_wallpaper(SurfaceTreatment {
+                active: true,
+                ..SurfaceTreatment::OPAQUE
+            });
+            assert_eq!(glass.hairline(), theme.overlay_strong, "{id:?}");
+            assert_eq!(glass.hairline_subtle(), theme.overlay, "{id:?}");
+            assert!(
+                glass.hairline().a < 1. && glass.hairline_subtle().a < 1.,
+                "{id:?}"
+            );
+            // The quiet rule stays quieter than the seam.
+            assert!(glass.hairline_subtle().a < glass.hairline().a, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn floating_glass_over_a_wallpaper_follows_the_wallpaper_contract() {
+        let theme = Theme::dark();
+        let base = theme.surface_elevated;
+        let glass = SurfaceTreatment {
+            active: true,
+            glass: true,
+            card_alpha: 0.6,
+            ..SurfaceTreatment::OPAQUE
+        };
+        let frosted = theme.with_wallpaper(glass);
+        assert_eq!(frosted.floating_glass_sigma_with(false), Some(GLASS_BLUR));
+        assert_eq!(frosted.floating_fill_with(base, false), base.opacity(0.6));
+
+        // The Glass panes setting still turns floating frost off.
+        let off = theme.with_wallpaper(SurfaceTreatment {
+            glass: false,
+            ..glass
+        });
+        assert_eq!(off.floating_glass_sigma_with(false), None);
+        assert_eq!(off.floating_fill_with(base, false), base.opacity(0.6));
+    }
+
+    #[test]
+    fn inspector_glass_frosts_where_floating_glass_does() {
+        let supported = gpui::backdrop_blur_supported();
+        for id in ThemeId::ALL {
+            let theme = Theme::for_id(id);
+            let card = theme.surface_secondary;
+            let code = theme.code_bg;
+            if theme.mode == ThemeMode::Dark && supported {
+                assert_eq!(
+                    theme.inspector_fill_with(card, false),
+                    card.opacity(theme.floating_glass_alpha(card)),
+                    "{id:?}"
+                );
+                assert_eq!(
+                    theme.inspector_well_with(code, false),
+                    code.opacity(theme.floating_glass_alpha(code)),
+                    "{id:?}: the code well sits at its own contrast floor"
+                );
+            } else {
+                assert_eq!(theme.inspector_fill_with(card, false), card, "{id:?}");
+                assert_eq!(theme.inspector_well_with(code, false), code, "{id:?}");
+            }
+            // Reduce Transparency / Increase Contrast: the opaque card.
+            assert_eq!(theme.inspector_fill_with(card, true), card, "{id:?}");
+            assert_eq!(theme.inspector_well_with(code, true), code, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn inspector_glass_over_a_wallpaper_follows_the_wallpaper_contract() {
+        let theme = Theme::dark();
+        let card = theme.surface_secondary;
+        let code = theme.code_bg;
+        let glass = SurfaceTreatment {
+            active: true,
+            glass: true,
+            card_alpha: 0.3,
+            ..SurfaceTreatment::OPAQUE
+        };
+        let frosted = theme.with_wallpaper(glass);
+        assert_eq!(frosted.inspector_fill_with(card, false), card.opacity(0.3));
+        // The well never drops below its contrast floor, however clear the
+        // user sets the cards.
+        let floor = frosted.floating_glass_alpha(code);
+        assert_eq!(
+            frosted.inspector_well_with(code, false),
+            code.opacity(floor.max(0.3))
+        );
+
+        // Glass panes off: an opaque card over the picture, never an
+        // unblurred translucent one.
+        let off = theme.with_wallpaper(SurfaceTreatment {
+            glass: false,
+            ..glass
+        });
+        assert_eq!(off.inspector_fill_with(card, false), card);
+        assert_eq!(off.inspector_well_with(code, false), code);
+    }
+
+    #[test]
+    fn docks_are_glass_only_where_something_frosts_behind_them() {
+        let theme = Theme::dark();
+        let wallpaper = |full_window: bool| SurfaceTreatment {
+            active: true,
+            full_window,
+            glass: true,
+            card_alpha: 0.6,
+            ..SurfaceTreatment::OPAQUE
+        };
+        // A full-window wallpaper: the page glass.
+        let full = theme.with_wallpaper(wallpaper(true));
+        assert!(full.dock_glass());
+        assert_eq!(full.dock_canvas(), gpui::transparent_black());
+        // A hero wallpaper is not behind the dock: it stays opaque.
+        let hero = theme.with_wallpaper(wallpaper(false));
+        assert!(!hero.dock_glass());
+        assert_eq!(hero.dock_canvas(), hero.page_canvas());
+        // No wallpaper: inspector glass exactly where floating glass frosts.
+        for id in ThemeId::ALL {
+            let bare = Theme::for_id(id);
+            assert_eq!(
+                bare.dock_glass(),
+                bare.floating_glass_sigma().is_some(),
+                "{id:?}"
+            );
+            if !bare.dock_glass() {
+                assert_eq!(bare.dock_canvas(), bare.background, "{id:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn floating_glass_keeps_text_contrast_over_any_backdrop() {
+        use crate::wallpaper::contrast_ratio;
+        let rgb = |c: Hsla| {
+            let c = gpui::Rgba::from(c);
+            [c.r, c.g, c.b]
+        };
+        // The blurred workbench can be anything from black to a white image;
+        // the tint alone has to hold the card's text targets over both, and it
+        // must be the lowest such tint (one step lower fails, unless floored).
+        let passes = |theme: Theme, surface: [f32; 3], a: f32| {
+            [[0., 0., 0.], [1., 1., 1.]]
+                .iter()
+                .all(|backdrop: &[f32; 3]| {
+                    let composite: [f32; 3] =
+                        std::array::from_fn(|i| backdrop[i] + (surface[i] - backdrop[i]) * a);
+                    contrast_ratio(rgb(theme.text_primary), composite) >= 4.5
+                        && contrast_ratio(rgb(theme.text_secondary), composite) >= 4.5
+                        && contrast_ratio(rgb(theme.text_muted), composite) >= 4.5
+                })
+        };
+        for id in ThemeId::ALL {
+            let theme = Theme::for_id(id);
+            if theme.mode != ThemeMode::Dark {
+                continue;
+            }
+            for base in [theme.surface_elevated, theme.surface_secondary] {
+                let surface = rgb(base);
+                let alpha = theme.floating_glass_alpha(base);
+                assert!(
+                    (FLOATING_GLASS_MIN_ALPHA..=1.).contains(&alpha),
+                    "{id:?}: {alpha}"
+                );
+                assert!(
+                    passes(theme, surface, alpha),
+                    "{id:?}: {alpha} loses contrast"
+                );
+                if alpha > FLOATING_GLASS_MIN_ALPHA + 0.005 {
+                    assert!(
+                        !passes(theme, surface, alpha - 0.01),
+                        "{id:?}: {alpha} is not the lowest passing tint"
+                    );
+                }
+            }
+        }
+        // Onyx's ink still allows some translucency with readable secondary text.
+        let onyx = Theme::for_id(ThemeId::OrbitOnyx);
+        assert!(onyx.floating_glass_alpha(onyx.surface_elevated) < 1.0);
+    }
+
+    #[test]
+    fn composer_glass_uses_the_floating_material() {
         let base = Theme::dark();
         let glass = SurfaceTreatment {
             active: true,
@@ -2958,7 +3597,10 @@ mod tests {
             card_alpha: 0.88,
             ..SurfaceTreatment::OPAQUE
         };
-        assert_eq!(base.composer_fill(), base.surface_secondary);
+        assert_eq!(
+            base.composer_fill(),
+            base.inspector_fill(base.surface_secondary)
+        );
         assert_eq!(
             base.with_wallpaper(glass).composer_fill(),
             base.surface_secondary.opacity(0.88)
@@ -2977,8 +3619,110 @@ mod tests {
                 ..glass
             })
             .composer_fill(),
-            base.surface_secondary
+            base.inspector_fill(base.surface_secondary)
         );
+    }
+
+    /// A card on the page glass is one layer of the sidebar's material, not a
+    /// second slab: with the column already at the card's coverage it adds only
+    /// the ink lift, and when the card's contrast floor asks for more it tops
+    /// the coverage up to exactly that floor. Off the page glass it defers.
+    #[test]
+    fn cards_on_page_glass_add_only_what_the_column_lacks() {
+        for base in [Theme::dark(), Theme::light()] {
+            let full = |card_alpha: f32, panel_alpha: f32, glass: bool| {
+                base.with_wallpaper(SurfaceTreatment {
+                    active: true,
+                    full_window: true,
+                    glass,
+                    card_alpha,
+                    panel_alpha,
+                    ..SurfaceTreatment::OPAQUE
+                })
+            };
+            let even = full(0.82, 0.82, true);
+            let fill = even
+                .on_page_glass_fill(even.surface_secondary)
+                .expect("page glass");
+            assert!((fill.a - even.overlay.a).abs() < 1e-4, "only the lift");
+            assert!(fill.a < 0.5, "the frost shows through");
+
+            let floored = full(0.9, 0.8, true);
+            let fill = floored
+                .on_page_glass_fill(floored.surface_secondary)
+                .expect("page glass");
+            let coverage = 1.0 - (1.0 - 0.8) * (1.0 - fill.a);
+            assert!(coverage >= 0.9 - 1e-4, "keeps the card's floor: {coverage}");
+            assert!(fill.a < floored.card_fill(floored.surface_secondary).a);
+
+            // A code well, inside a card or as the card, tops the coverage up
+            // to its own floor and no further, never the full stacked well.
+            for theme in [even, floored] {
+                let code = theme.code_bg;
+                let panel = theme.wallpaper.panel_alpha;
+                let floor = theme.well_alpha(code);
+                let card = theme.on_page_glass_fill(theme.surface_secondary).unwrap();
+                let well = theme.on_page_glass_well(code).unwrap();
+                let covered = 1.0 - (1.0 - panel) * (1.0 - card.a) * (1.0 - well.a);
+                assert!(covered >= floor - 1e-4, "well keeps its floor: {covered}");
+                assert!(well.a < theme.inspector_well_with(code, false).a);
+                let block = theme.on_page_glass_code_card(code).unwrap();
+                let covered = 1.0 - (1.0 - panel) * (1.0 - block.a);
+                assert!(
+                    covered >= floor - 1e-4,
+                    "code card keeps its floor: {covered}"
+                );
+                assert!(block.a >= theme.overlay.a - 1e-4, "and the card lift");
+            }
+
+            for off in [
+                full(0.82, 0.82, false),
+                base.with_wallpaper(SurfaceTreatment {
+                    full_window: false,
+                    ..even.wallpaper
+                }),
+                base,
+            ] {
+                assert_eq!(off.on_page_glass_fill(off.surface_secondary), None);
+                assert_eq!(off.on_page_glass_well(off.code_bg), None);
+                assert_eq!(off.on_page_glass_code_card(off.code_bg), None);
+            }
+        }
+    }
+
+    /// Over a full-window wallpaper the composer is the sidebar's material:
+    /// it adds only the ink lift to a column already at the card's coverage
+    /// (and tops up to the card floor when that is higher), instead of a
+    /// second card-strength tint.
+    #[test]
+    fn the_composer_on_page_glass_is_one_layer_of_glass() {
+        for base in [Theme::dark(), Theme::light()] {
+            let full = base.with_wallpaper(SurfaceTreatment {
+                active: true,
+                full_window: true,
+                glass: true,
+                card_alpha: 0.82,
+                panel_alpha: 0.82,
+                ..SurfaceTreatment::OPAQUE
+            });
+            for empty in [true, false] {
+                let composer = full.for_composer(empty);
+                let fill = composer.composer_fill();
+                assert!((fill.a - composer.overlay.a).abs() < 1e-4, "only the lift");
+                assert!(fill.a < composer.inspector_fill(composer.surface_secondary).a);
+            }
+            // Hero wallpaper sits straight under the composer: one layer of
+            // card glass, unchanged.
+            let hero = base.with_wallpaper(SurfaceTreatment {
+                full_window: false,
+                ..full.wallpaper
+            });
+            let composer = hero.for_composer(true);
+            assert_eq!(
+                composer.composer_fill(),
+                composer.inspector_fill(composer.surface_secondary)
+            );
+        }
     }
 
     #[test]
@@ -3012,15 +3756,109 @@ mod tests {
         ] {
             let composer = theme.for_composer(empty);
             assert_eq!(composer.glass_sigma().is_some(), frosted);
-            assert_eq!(
-                composer.composer_fill(),
-                if frosted {
-                    base.surface_secondary.opacity(0.88)
-                } else {
-                    base.surface_secondary
-                }
-            );
+            // On the page glass the composer is one layer of the column's
+            // glass; everywhere else it is the floating material.
+            let expected = composer
+                .on_page_glass_fill(base.surface_secondary)
+                .unwrap_or_else(|| composer.inspector_fill(base.surface_secondary));
+            assert_eq!(composer.composer_fill(), expected);
         }
+    }
+
+    /// A control with its own face is glass on glass: an `overlay` ink face
+    /// (a recessed one: the face at `overlay_strong` alpha) that lets the
+    /// frost through, hovering to the next wash up. On an opaque surface the
+    /// face and its hover are exactly the palette's steps.
+    #[test]
+    fn a_faced_control_is_glass_on_glass_and_opaque_elsewhere() {
+        for base in [Theme::dark(), Theme::light()] {
+            let face = base.surface_elevated;
+            assert_eq!(base.control_face(face), face);
+            assert_eq!(base.control_inset(base.background), base.background);
+            assert_eq!(base.face_hover(face), base.surface_hover);
+            for floating in [false, true] {
+                let glass = if floating {
+                    base.for_floating_with(false)
+                } else {
+                    base.with_wallpaper(SurfaceTreatment {
+                        active: true,
+                        ..SurfaceTreatment::OPAQUE
+                    })
+                };
+                if !floating || glass.floating_glass_sigma_with(false).is_some() {
+                    let rest = glass.control_face(face);
+                    let hover = glass.face_hover(face);
+                    assert_eq!(rest, glass.overlay, "an ink face");
+                    assert!(rest.a < 0.5, "the frost shows through");
+                    assert!(hover.a > rest.a, "hover is a visible step up");
+                    assert!(hover.a < 0.5, "and stays glass");
+                    let well = glass.control_inset(glass.background);
+                    assert!(well.a < 0.5, "a recessed face is glass too");
+                }
+            }
+        }
+    }
+
+    /// Selected rows, chips and segments follow the same rule as hover and
+    /// pressed: the palette's own step on an opaque surface, a translucent
+    /// ink wash one clear step above hover on glass.
+    #[test]
+    fn the_selected_wash_follows_the_surface_under_it() {
+        for base in [Theme::dark(), Theme::light()] {
+            assert_eq!(base.selected_wash(), base.surface_selected);
+            let glass = base.with_wallpaper(SurfaceTreatment {
+                active: true,
+                ..SurfaceTreatment::OPAQUE
+            });
+            let selected = glass.selected_wash();
+            assert_eq!(selected.h, glass.text_primary.h, "an ink wash");
+            assert!(
+                selected.a > glass.hover_wash().a,
+                "selected reads above hover"
+            );
+            assert!(selected.a < 0.31, "and stays translucent");
+        }
+    }
+
+    /// Inside a floating layer that frosts the workbench (dark palettes, no
+    /// wallpaper) the washes go translucent; where that layer stays opaque —
+    /// light palettes, reduced transparency, no backdrop pass — nothing moves.
+    #[test]
+    fn floating_scope_switches_washes_only_where_the_layer_frosts() {
+        for base in [Theme::dark(), Theme::light()] {
+            let frosts = base.floating_glass_sigma_with(false).is_some();
+            let floating = base.for_floating_with(false);
+            if frosts {
+                assert_eq!(floating.hover_wash(), base.overlay_strong);
+                assert!(floating.pressed_wash().a < 0.31);
+                assert!(floating.selected_wash().a < 0.31);
+            } else {
+                assert_eq!(floating.hover_wash(), base.surface_hover);
+                assert_eq!(floating.pressed_wash(), base.surface_active);
+                assert_eq!(floating.selected_wash(), base.surface_selected);
+            }
+            // Fills, edges and the frost keep their own rules.
+            assert_eq!(
+                floating.card_fill(base.surface_elevated),
+                base.card_fill(base.surface_elevated)
+            );
+            assert_eq!(floating.hairline(), base.hairline());
+            assert_eq!(floating.glass_sigma(), base.glass_sigma());
+
+            let reduced = base.for_floating_with(true);
+            assert_eq!(
+                reduced.hover_wash(),
+                base.surface_hover,
+                "reduce transparency keeps it opaque"
+            );
+            assert_eq!(reduced.selected_wash(), base.surface_selected);
+        }
+        let light = Theme::light().for_floating_with(false);
+        assert_eq!(
+            light.hover_wash(),
+            Theme::light().surface_hover,
+            "light layers never frost"
+        );
     }
 
     /// A control's wash follows the surface under it: the palette's own step

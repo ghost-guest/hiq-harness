@@ -1,0 +1,10 @@
+{
+  "name": "hiq-echo-go",
+  "version": "0.1.0",
+  "runtime": "go",
+  "entry": "bin/hiq-echo-go",
+  "protocol": "mcp-stdio",
+  "tools": ["echo", "hiq_plugin_info"],
+  "permissions": []
+}
+

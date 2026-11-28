@@ -1,0 +1,7 @@
+{
+  "name": "hiq-echo-rust",
+  "description": "HIQ official Rust MCP echo plugin",
+  "version": "0.1.0",
+  "mcp": "mcp.json"
+}
+

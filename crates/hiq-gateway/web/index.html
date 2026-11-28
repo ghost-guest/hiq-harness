@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101114">
+  <meta name="description" content="HIQ mobile session bridge">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="HIQ">
+  <title>HIQ</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon-192.png" sizes="192x192" type="image/png">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/vendor/pico.min.css">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main id="app" class="hiq-shell">
+    <header class="hiq-header">
+      <div class="hiq-brand">
+        <span class="hiq-mark" aria-hidden="true">H</span>
+        <div>
+          <strong>HIQ</strong>
+          <small id="connection-label">未连接</small>
+        </div>
+      </div>
+      <span id="connection-dot" class="hiq-dot" aria-label="连接状态"></span>
+    </header>
+
+    <section id="setup-view" class="hiq-setup" hidden>
+      <article>
+        <header>
+          <h2>连接桌面端</h2>
+          <p>扫码或输入桌面终端显示的配对码。配对码只能使用一次。</p>
+        </header>
+        <form id="pair-form">
+          <label>
+            配对码
+            <input id="pair-secret" name="secret" autocomplete="one-time-code"
+                   placeholder="终端 Pairing URL 里的 secret" required>
+          </label>
+          <label>
+            设备名称
+            <input id="device-name" name="device" maxlength="60"
+                   placeholder="我的手机">
+          </label>
+          <button type="submit" id="pair-button">配对并连接</button>
+        </form>
+        <details>
+          <summary>已经有设备 token</summary>
+          <form id="token-form">
+            <label>
+              Device token
+              <input id="manual-token" name="token" autocomplete="off" required>
+            </label>
+            <button type="submit" class="secondary">使用 token</button>
+          </form>
+        </details>
+      </article>
+      <p class="hiq-hint">手机与 Mac 需要在同一个局域网。网关默认只监听本机局域网地址。</p>
+    </section>
+
+    <section id="chat-view" class="hiq-chat" hidden>
+      <div class="hiq-sessionbar">
+        <button id="sessions-button" class="outline">会话</button>
+        <div class="hiq-session-title">
+          <strong id="session-title">未选择会话</strong>
+          <small id="session-meta"></small>
+        </div>
+        <button id="new-session-button" class="outline" title="新建会话">＋</button>
+      </div>
+
+      <div id="transcript" class="hiq-transcript" role="log" aria-live="polite"></div>
+      <div id="approvals" class="hiq-approvals"></div>
+
+      <form id="composer" class="hiq-composer">
+        <textarea id="composer-input" rows="1" placeholder="给 HIQ 发消息…"
+                  enterkeyhint="send" aria-label="消息"></textarea>
+        <button id="send-button" type="submit" aria-label="发送">发送</button>
+        <button id="stop-button" type="button" class="secondary" hidden>停止</button>
+      </form>
+    </section>
+  </main>
+
+  <dialog id="sessions-dialog">
+    <article>
+      <header>
+        <button id="sessions-close" rel="prev" aria-label="关闭"></button>
+        <h3>会话</h3>
+      </header>
+      <div id="session-list" class="hiq-session-list"></div>
+    </article>
+  </dialog>
+
+  <div id="toast" class="hiq-toast" role="status" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

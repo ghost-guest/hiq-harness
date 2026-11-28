@@ -36,15 +36,13 @@
 use gpui::{
     div, linear_color_stop, linear_gradient, point, prelude::*, px, AnyElement, App, Context,
     ElementId, Entity, FocusHandle, Focusable, FontWeight, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, Render, ScrollHandle, SharedString, Styled, Window,
+    MouseDownEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Window,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::app::{
-    button_frame, icon, icon_button_frame, icon_dyn, picker_entry, picker_search_frame,
-    picker_surface, provider_mark_color, ControlExt, ModelEntry, PressedRamp, StatefulControlExt,
-    TipExt,
-};
+use crate::app::ModelEntry;
 use crate::composer::ComposerInput;
 use crate::context_meter::format_tokens;
 use crate::favorites::Favorites;
@@ -52,10 +50,18 @@ use crate::model_selector_match::is_model_selected;
 use crate::providers::provider_display_name;
 use crate::recent_models::Recents;
 use crate::theme::tokens::{
-    context_menu, input, list, picker, BufferLineHeight, ButtonSize, DynamicSpacing, IconSize,
-    Radius, TextSize,
+    context_menu, list, picker, popover, ButtonSize, DynamicSpacing, IconSize, TextSize,
 };
 use crate::theme::{self, Theme};
+use crate::ui::button::IconButton;
+use crate::ui::chip::{ChipButton, ChipStyle};
+use crate::ui::field::search_field;
+use crate::ui::glyph::{icon_tile, TileLook};
+use crate::ui::popover::PopoverExt;
+use crate::ui::prelude::{
+    button_frame, icon, icon_dyn, picker_entry, picker_surface, provider_mark_color, ControlExt,
+    PressedRamp, StatefulControlExt, TipExt,
+};
 
 /// Model popover width — room for the search field, mode tabs, a provider
 /// header, and one-line rows with their metadata.
@@ -65,6 +71,9 @@ const MODEL_POPOVER_W: f32 = 400.;
 const THINKING_POPOVER_W: f32 = 300.;
 /// Option rows visible before the list scrolls.
 const VISIBLE_ROWS: f32 = 6.;
+/// The shortest the popup gets when the room above its chip is cramped, in
+/// option rows: enough for the search, the footer and a couple of rows.
+const MIN_POPUP_ROWS: f32 = 4.;
 /// How far the scope rail travels before its edge shadow is at full strength.
 const RAIL_SHADOW_FADE: f32 = 28.;
 
@@ -209,6 +218,10 @@ pub struct ModelSelector {
     /// owner can suppress the trigger chip's click-through.
     on_dismiss: SelectorDismiss,
     on_manage_models: ManageModels,
+    /// The trigger chip's top edge in window coordinates, recorded by the
+    /// composer as it lays out. It caps the popup's height so the popup opens
+    /// wholly above the chip (see [`popup_max_h`]).
+    trigger_top: Rc<Cell<Option<Pixels>>>,
 }
 
 impl ModelSelector {
@@ -290,7 +303,14 @@ impl ModelSelector {
             on_select_level,
             on_dismiss,
             on_manage_models,
+            trigger_top: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Share the trigger's recorded top edge, so the popup fits above it.
+    pub(crate) fn with_trigger_top(mut self, top: Rc<Cell<Option<Pixels>>>) -> Self {
+        self.trigger_top = top;
+        self
     }
 
     fn resolve_selected_catalog_ix(
@@ -630,11 +650,6 @@ impl ModelSelector {
         for (ix, (label, scope)) in entries.into_iter().enumerate() {
             let count = Self::scope_count(&scope, &self.models, &favorites, &recents);
             let active = self.scope == scope;
-            let ink = if active {
-                theme.text_primary
-            } else {
-                theme.text_secondary
-            };
             // One iconography for every scope: the provider's mark when it has
             // one, and the shared mode glyphs for All/Recents/Favorites. The
             // mark stays brand-faithful; only the mono fallback follows the
@@ -687,30 +702,21 @@ impl ModelSelector {
             };
             let this = this.clone();
             row = row.child(
-                button_frame(
-                    div().id(ElementId::NamedInteger("scope-chip".into(), ix as u64)),
-                    &theme,
-                    ButtonSize::Medium,
+                ChipButton::new(
+                    format!("scope-chip-{ix}"),
+                    ChipStyle::Outlined { inset: false },
                 )
-                .px(DynamicSpacing::Base08.px(&theme))
-                .rounded(Radius::Large.px(&theme))
-                .border_1()
-                .border_color(theme.border)
-                .text_size(TextSize::Small.px(&theme))
-                .text_color(ink)
-                .when(active, |tab| tab.bg(theme.surface_selected))
-                .when(!active, |tab| tab.hover_quiet(&theme))
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
+                .leading(lead)
+                .label(label)
+                .trailing(div().text_color(theme.text_muted).child(count.to_string()))
+                .selected(active)
+                .on_click(&theme, move |_, _, cx| {
                     this.update(cx, |selector, cx| {
                         selector.set_scope(scope.clone(), cx);
                         selector.center_scope_chip(ix, cx);
                     })
                     .ok();
-                })
-                .child(lead)
-                .child(label)
-                .child(div().text_color(theme.text_muted).child(count.to_string())),
+                }),
             );
         }
 
@@ -810,7 +816,15 @@ impl ModelSelector {
             return;
         }
         let content_h = Self::content_height(rows, metrics);
-        let viewport_h = content_h.min(metrics.list_max_h());
+        // The list paints shorter than its six-row cap when the popup is
+        // capped to the room above its chip, so prefer the height it painted
+        // at; before its first paint the handle has no bounds yet.
+        let painted_h = f32::from(list_scroll.bounds().size.height);
+        let viewport_h = if painted_h > 0. {
+            content_h.min(metrics.list_max_h()).min(painted_h)
+        } else {
+            content_h.min(metrics.list_max_h())
+        };
         let row_top = Self::row_top(rows, ix, metrics);
         let row_h = rows[ix].height(metrics);
         let max_offset = (content_h - viewport_h).max(0.);
@@ -1069,7 +1083,7 @@ impl Render for ModelSelector {
         }
 
         let this = cx.entity();
-        let theme = *theme::get(cx);
+        let theme = theme::get(cx).for_floating();
         let metrics = ListMetrics::new(self.kind, &theme);
         let width = match self.kind {
             PickerKind::Model => MODEL_POPOVER_W,
@@ -1092,6 +1106,9 @@ impl Render for ModelSelector {
             .debug_selector(|| "picker-list".to_string())
             .w_full()
             .max_h(px(metrics.list_max_h()))
+            // The one part that gives way when the popup is capped to the
+            // room above its chip: it scrolls, the chrome around it does not.
+            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll)
             .py(picker::list_padding_y(&theme))
@@ -1122,20 +1139,21 @@ impl Render for ModelSelector {
             .detach();
         }
 
+        let max_h = popup_max_h(self.trigger_top.get(), px(metrics.row_h * MIN_POPUP_ROWS));
         picker_surface(div(), &theme)
             .debug_selector(|| "picker-surface".to_string())
             .w(px(width))
+            .when_some(max_h, |surface, max_h| surface.max_h(max_h))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .occlude()
             // A click inside the popup (a row, the search field, the scope
             // chips) is the popup's own business: stop it here so it never
             // bubbles out to the composer box, whose mouse-up refocuses the
             // composer input and would kill the popup's keyboard ownership.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // any mouse-down outside the popup dismisses it
-            .on_mouse_down_out(cx.listener(Self::on_outside_down))
+            .dismiss_on_outside(cx.listener(Self::on_outside_down))
             .on_action(cx.listener(Self::on_cancel))
             .on_action(cx.listener(Self::on_confirm))
             .on_action(cx.listener(Self::on_next))
@@ -1145,14 +1163,9 @@ impl Render for ModelSelector {
             })
             // search field — grouped above the list with a divider
             .child(
-                picker_search_frame(div(), &theme)
+                search_field(self.filter.clone(), &theme)
                     .debug_selector(|| "picker-search".to_string())
-                    .child(icon(
-                        "icons/search.svg",
-                        input::ICON.px(&theme),
-                        theme.text_muted,
-                    ))
-                    .child(div().flex_1().min_w_0().child(self.filter.clone())),
+                    .flex_none(),
             )
             // The model picker's modes — quiet tabs, not a provider rail; a
             // fresh install with no recents or favorites has nothing to switch
@@ -1160,10 +1173,11 @@ impl Render for ModelSelector {
             .children(
                 (self.kind == PickerKind::Model)
                     .then(|| self.scope_row(theme, cx))
-                    .flatten(),
+                    .flatten()
+                    .map(|row| div().flex_none().child(row)),
             )
             .child(if rows.is_empty() {
-                empty_state(self.kind, theme).into_any_element()
+                picker_empty_state(self.kind, theme).into_any_element()
             } else {
                 list.into_any_element()
             })
@@ -1173,8 +1187,9 @@ impl Render for ModelSelector {
             // settings — visible under an empty result too, where the user is
             // most likely stuck.
             .child(match self.kind {
-                PickerKind::Thinking => footer(count_label, theme).into_any_element(),
+                PickerKind::Thinking => footer(count_label, theme).flex_none().into_any_element(),
                 PickerKind::Model => footer_shell(count_label, theme)
+                    .flex_none()
                     .child(manage_models_button(
                         cx.listener(|selector, _, window, cx| selector.manage_models(window, cx)),
                         theme,
@@ -1188,6 +1203,18 @@ impl Render for ModelSelector {
 /// `assets/icons/`). Mapping: idea-01 (off/none), idea (low/minimal), brain
 /// (medium), brain-02 (high), ai-brain-02 (xhigh/ultra), ai-brain-03 (max),
 /// sparkles (auto). Unknown levels fall back to the plain spark.
+/// The tallest the popup may be: the room between its trigger's top edge and
+/// the window's, less the menu's gap and the window margin.
+///
+/// gpui's `anchored` snaps a menu that does not fit back *into* the window, so
+/// an uncapped popup taller than that room slid down over its own chip, and the
+/// click meant to close it landed on the popup instead. `None` until the chip
+/// has laid out once. Never below `floor`: a cramped window still shows a
+/// couple of rows, and the snap covers that extreme.
+fn popup_max_h(trigger_top: Option<Pixels>, floor: Pixels) -> Option<Pixels> {
+    trigger_top.map(|top| (top - popover::MENU_OFFSET - popover::WINDOW_MARGIN).max(floor))
+}
+
 pub(crate) fn thinking_icon(level: &str, theme: &Theme) -> (&'static str, gpui::Hsla) {
     match level.to_ascii_lowercase().as_str() {
         "off" | "none" => ("icons/thinking-none.svg", theme.text_muted),
@@ -1208,6 +1235,10 @@ pub(crate) fn thinking_icon(level: &str, theme: &Theme) -> (&'static str, gpui::
 /// user-defined providers (custom `models.json` entries) fall back to a
 /// neutral cloud glyph.
 pub(crate) fn provider_icon(provider: &str) -> SharedString {
+    // An extra account wears its provider's mark.
+    let provider = crate::provider_accounts::split_alias(provider)
+        .map(|(base, _)| base)
+        .unwrap_or(provider);
     // Provider id → the id whose mark it shares. The leading dot on
     // `.manifest` is pi's catalog-index filename, not a real provider id.
     const ALIASES: &[(&str, &str)] = &[("ollama-cloud", "ollama"), (".manifest", "manifest")];
@@ -1291,12 +1322,6 @@ fn thinking_hint(level: &str) -> String {
     }
 }
 
-/// Leading tile shared by the model and thinking rows — sized like sidebar
-/// session chips so HugeIcons glyphs read clearly (some levels use small
-/// artwork in the 24×24 viewBox, e.g. minimal's dot). The glyph inside is a
-/// picker-row icon (`context_menu::ICON`).
-const LEADING_TILE: f32 = 28.;
-
 fn trailing_check(selected: bool, theme: Theme) -> impl IntoElement + use<> {
     div()
         .w(context_menu::ICON.px(&theme))
@@ -1316,29 +1341,12 @@ fn trailing_check(selected: bool, theme: Theme) -> impl IntoElement + use<> {
         })
 }
 
-/// The neutral leading tile for the two-line pickers: a 28px raised square with
-/// an 8px corner. It stays neutral in every state — selection is carried by the
-/// row's own fill and the trailing accent check, so the tile never adds a second
-/// accent mark to the same row (the One Accent Rule).
-pub(crate) fn leading_tile(theme: Theme, glyph: AnyElement) -> impl IntoElement + use<> {
-    div()
-        .size(px(LEADING_TILE))
-        .flex_none()
-        .rounded(Radius::Large.px(&theme))
-        .bg(theme.surface_elevated)
-        .border_1()
-        .border_color(theme.border)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(glyph)
-}
-
 fn thinking_chip(level: &str, theme: Theme) -> impl IntoElement + use<> {
     let (path, color) = thinking_icon(level, &theme);
-    leading_tile(
-        theme,
-        icon(path, context_menu::ICON.px(&theme), color).into_any_element(),
+    icon_tile(
+        icon(path, context_menu::ICON.px(&theme), color),
+        TileLook::Raised,
+        &theme,
     )
 }
 
@@ -1346,7 +1354,7 @@ fn thinking_chip(level: &str, theme: Theme) -> impl IntoElement + use<> {
 /// Recents/Favorites sections. Coloured brands keep their hue; monochrome
 /// wordmarks fall back to the muted ink. It uses the same mark scale as the
 /// rail's chips, so the provider is recognisable in both places.
-fn provider_mark(provider: &str, theme: Theme) -> AnyElement {
+pub(crate) fn provider_mark(provider: &str, theme: Theme) -> AnyElement {
     div()
         .flex_none()
         .child(icon_dyn(
@@ -1365,30 +1373,24 @@ fn favorite_button(
     theme: Theme,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui::AnyElement {
-    icon_button_frame(div(), &theme, ButtonSize::Default)
+    IconButton::new("model-favorite", "icons/star.svg")
+        .ink(if favorited {
+            theme.accent_text
+        } else {
+            theme.text_muted
+        })
         .tip(if favorited {
             tr!("model_selector.unfavorite")
         } else {
             tr!("model_selector.favorite")
         })
-        .cursor_pointer()
-        .group_hover("picker-row", |s| s.opacity(1.))
-        .when(!favorited, |button| button.opacity(0.))
-        .hover_state(&theme)
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_mouse_down(&theme, move |_, window, cx| {
             // Keep the row's own click (model selection) from also firing.
             cx.stop_propagation();
             on_click(window, cx);
         })
-        .child(icon(
-            "icons/star.svg",
-            ButtonSize::Default.icon_size().px(&theme),
-            if favorited {
-                theme.accent_text
-            } else {
-                theme.text_muted
-            },
-        ))
+        .group_hover("picker-row", |s| s.opacity(1.))
+        .when(!favorited, |button| button.opacity(0.))
         .into_any_element()
 }
 
@@ -1397,7 +1399,7 @@ fn favorite_button(
 /// Favorites section, so the two read as the same register.
 ///
 /// Laid out on Zed's inset `ListSubHeader` metrics like
-/// [`crate::app::menu_header`], which has no glyph or trailing-count slot;
+/// [`crate::ui::prelude::menu_header`], which has no glyph or trailing-count slot;
 /// its height is [`ListMetrics::header_h`].
 fn group_header(label: &str, lead: Option<AnyElement>, theme: Theme) -> impl IntoElement + use<> {
     div()
@@ -1423,7 +1425,7 @@ fn group_header(label: &str, lead: Option<AnyElement>, theme: Theme) -> impl Int
         )
 }
 
-fn empty_state(kind: PickerKind, theme: Theme) -> impl IntoElement + use<> {
+fn picker_empty_state(kind: PickerKind, theme: Theme) -> impl IntoElement + use<> {
     let (title, hint) = match kind {
         PickerKind::Model => (
             tr!("model_selector.no_matching_models"),
@@ -1493,7 +1495,7 @@ fn footer_shell(count_label: String, theme: Theme) -> gpui::Div {
         .px(picker::search_padding_x(&theme))
         .py(DynamicSpacing::Base08.px(&theme))
         .border_t_1()
-        .border_color(theme.border)
+        .border_color(theme.hairline())
         .text_size(TextSize::XSmall.px(&theme))
         .text_color(theme.text_muted)
         .flex()
@@ -1510,7 +1512,9 @@ fn manage_models_button(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     theme: Theme,
 ) -> AnyElement {
-    let button = crate::app::press(
+    // Bespoke: the label carries its keyboard chord (e.g. ⌘,) after it in
+    // muted ink; `Button`'s label slot is a single run.
+    let button = crate::ui::prelude::press(
         button_frame(
             div()
                 .id("picker-manage-models")
@@ -1543,9 +1547,9 @@ fn label_column<P: IntoElement, S: IntoElement>(
     secondary_mono: bool,
     theme: Theme,
 ) -> impl IntoElement + use<P, S> {
-    // Fixed Comfortable line boxes: the two lines are exactly what
+    // Fixed stacked line boxes: the two lines are exactly what
     // `picker::two_line_entry_height` (the row height) measures.
-    let line_box = |size: TextSize| BufferLineHeight::Comfortable.resolve(size.px(&theme));
+    let line_box = |size: TextSize| picker::stack_line_height(size, &theme);
     let secondary_text = div()
         .w_full()
         .truncate()
@@ -1702,9 +1706,9 @@ fn render_row(
         })
         // Keyboard/hover cursor and the chosen option are separate
         // states: the cursor is a wash, the choice keeps the fill.
-        .when(highlighted, |row| row.bg(theme.surface_selected))
+        .when(highlighted, |row| row.bg(theme.selected_wash()))
         .when(!highlighted && selected, |row| {
-            row.bg(theme.surface_selected)
+            row.bg(theme.selected_wash())
         })
         .when(!highlighted && !selected, |row| row.hover_state(&theme))
     };
@@ -1748,14 +1752,14 @@ fn render_row(
             let model_ix = *model_ix;
             let this_fav = this.clone();
             row_shell(div())
-                .child(leading_tile(
-                    theme,
+                .child(icon_tile(
                     icon_dyn(
                         provider_icon(&model.provider),
                         context_menu::ICON.px(&theme),
                         provider_mark_color(&model.provider, &theme, theme.text_muted),
-                    )
-                    .into_any_element(),
+                    ),
+                    TileLook::Raised,
+                    &theme,
                 ))
                 .child(div().flex_1().min_w_0().tip(details).child(label_column(
                     name,
@@ -2800,6 +2804,20 @@ mod tests {
             window.focus(&selector.read(cx).focus_handle(cx));
             selector
         })
+    }
+
+    /// The popup fits the room above its chip, less the menu gap and the
+    /// window margin; it never shrinks below its floor, and an unmeasured chip
+    /// leaves it uncapped.
+    #[test]
+    fn the_popup_is_capped_to_the_room_above_its_chip() {
+        let floor = px(200.);
+        assert_eq!(popup_max_h(None, floor), None);
+        assert_eq!(
+            popup_max_h(Some(px(400.)), floor),
+            Some(px(400.) - popover::MENU_OFFSET - popover::WINDOW_MARGIN)
+        );
+        assert_eq!(popup_max_h(Some(px(120.)), floor), Some(floor));
     }
 
     /// The popover's authored size and rhythm: each picker keeps its fixed

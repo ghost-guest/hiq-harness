@@ -1,0 +1,18 @@
+[package]
+name = "hiq-memory-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hiq-memory-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+hiq-capabilities = { path = "../hiq-capabilities" }
+rmcp = { version = "3.12.0", features = ["server", "transport-io"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

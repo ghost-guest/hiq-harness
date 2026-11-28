@@ -1,5 +1,5 @@
 //! The status row's "Work in" chip: the one control that answers "where does
-//! this task run?".
+//! this task run?" — this device, or a configured remote host.
 //!
 //! It replaced a pair of controls that each knew half the answer — a folder
 //! chip that restarted the session, and a location chip that only appeared
@@ -23,7 +23,13 @@ use std::fs;
 fn test_app(cx: &mut gpui::TestAppContext) -> Entity<OrbitApp> {
     cx.update(|cx| {
         cx.set_global(Theme::for_id(ThemeId::Orbit));
-        let app = cx.new(OrbitApp::new);
+        let app = cx.new(|cx| {
+            let mut app = OrbitApp::new(cx);
+            for dependency in &mut app.deps {
+                dependency.installed = true;
+            }
+            app
+        });
         app.update(cx, |app, cx| {
             app.transcript
                 .append_user_message("where does this run?", Vec::new());
@@ -58,6 +64,32 @@ fn recent_session(path: PathBuf, id: usize) -> SessionInfo {
         title: String::new(),
         first_message: String::new(),
         modified: SystemTime::now(),
+    }
+}
+
+/// A configured SSH host, as `remote-hosts.json` would parse it.
+/// The new-task page around the Work in chip: no conversation yet, and
+/// nothing (setup, sidebar) in front of the page. The full menu — New
+/// worktree, Existing worktrees, hosts — is offered here.
+fn new_task_page(app: &mut OrbitApp) {
+    app.transcript.clear();
+    for dependency in &mut app.deps {
+        dependency.installed = true;
+    }
+    app.setup_open = false;
+    app.sidebar_visible = false;
+    app.sidebar_width = px(0.);
+}
+
+fn remote_host(name: &str, dir: &str) -> crate::remote_hosts::RemoteHost {
+    crate::remote_hosts::RemoteHost {
+        name: name.into(),
+        ssh: format!("{name}.example.com"),
+        user: None,
+        port: None,
+        dir: dir.into(),
+        enabled: true,
+        local_dir: None,
     }
 }
 
@@ -173,150 +205,84 @@ fn the_chip_names_the_active_linked_worktree(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-fn the_picker_lists_locations_then_the_ways_to_a_new_one(cx: &mut gpui::TestAppContext) {
+fn the_picker_lists_this_device_then_the_remote_hosts_then_add_to_server(
+    cx: &mut gpui::TestAppContext,
+) {
     let fixture = Fixture::new("rows");
-    let first = fixture.worktree_dir("113");
     let second = fixture.worktree_dir("fix");
     let app = test_app(cx);
-    let cx = cx.add_empty_window();
-    cx.update(|_window, cx| {
+    cx.update(|cx| {
         app.update(cx, |app, _cx| {
             app.worktrees = vec![
                 worktree(&fixture.repo(), "repo", true, false),
-                worktree(&first, "113", false, false),
+                worktree(&fixture.worktree_dir("113"), "113", false, false),
                 worktree(&second, "fix", false, true),
             ];
             app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(first.clone());
+            app.current_workspace = Some(fixture.repo());
+            // The new-task page: the full menu is offered before there is
+            // a session to leave.
+            app.transcript.clear();
+            app.work_in_hosts = vec![remote_host("prod-vps", "/srv/app")];
 
             let rows = app.work_in_rows().expect("a repository has rows");
-            let labels: Vec<String> = rows
-                .iter()
-                .filter_map(|row| match row {
-                    WorkInRow::Folder(folder) => Some(folder.label.clone()),
-                    _ => None,
-                })
-                .collect();
             assert_eq!(
-                labels,
-                vec![tr!("working_folder.local"), "113".into(), "fix".into()]
+                rows.len(),
+                6,
+                "current checkout, new worktree, existing worktrees, the host, add to server, \
+                 add remote host"
+            );
+            let WorkInRow::Folder(local) = &rows[0] else {
+                panic!("the first row is this device");
+            };
+            assert_eq!(local.label, tr!("working_folder.local"));
+            assert!(local.selected, "the active folder is the selected row");
+            assert_eq!(rows[1], WorkInRow::NewWorktree);
+            assert_eq!(
+                rows[2],
+                WorkInRow::ExistingWorktrees { count: 2 },
+                "both linked worktrees wait behind the submenu row"
+            );
+            let WorkInRow::Remote(host) = &rows[3] else {
+                panic!("the last row is the host");
+            };
+            assert_eq!(host.name, "prod-vps");
+            assert_eq!(
+                rows[4],
+                WorkInRow::AddToServer,
+                "putting the project on a server sits under the hosts"
+            );
+            assert_eq!(
+                rows[5],
+                WorkInRow::AddRemoteHost,
+                "configuring another host closes the Remote section"
+            );
+            // Two sections: This device over the local places, Remote from
+            // the first host on.
+            use crate::app::worktrees::{work_in_section_start, WorkInSection};
+            assert_eq!(work_in_section_start(&rows, 0), Some(WorkInSection::Device));
+            assert_eq!(work_in_section_start(&rows, 1), None);
+            assert_eq!(work_in_section_start(&rows, 3), Some(WorkInSection::Remote));
+            assert_eq!(work_in_section_start(&rows, 4), None);
+            assert_eq!(work_in_section_start(&rows, 5), None);
+
+            // With no host configured the Remote section still offers the way
+            // to add one, and Add to a server (which needs a host) is absent.
+            app.work_in_hosts.clear();
+            let rows = app.work_in_rows().expect("rows");
+            assert_eq!(rows.last(), Some(&WorkInRow::AddRemoteHost));
+            assert!(!rows.contains(&WorkInRow::AddToServer));
+            let remote_ix = rows.len() - 1;
+            assert_eq!(
+                work_in_section_start(&rows, remote_ix),
+                Some(WorkInSection::Remote)
             );
             assert_eq!(
                 app.work_in_selected_ix(&rows),
-                1,
-                "the highlight starts on the active worktree"
-            );
-            assert!(
-                matches!(rows[3], WorkInRow::NewWorktree),
-                "the ways to a new folder follow the locations"
-            );
-            assert!(rows
-                .iter()
-                .any(|row| matches!(row, WorkInRow::ChooseFolder)));
-            assert!(
-                rows.iter().any(|row| matches!(row, WorkInRow::RemoteRef)),
-                "a remote branch is one of the ways in"
+                0,
+                "the highlight starts on this device"
             );
         });
-    });
-}
-
-#[gpui::test]
-fn recent_folders_are_deduplicated_from_worktrees_and_limited(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("recents");
-    let linked = fixture.worktree_dir("linked");
-    let app = test_app(cx);
-    cx.update(|cx| {
-        app.update(cx, |app, _| {
-            app.worktrees = vec![
-                worktree(&fixture.repo(), "repo", true, false),
-                worktree(&linked, "linked", false, false),
-            ];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            app.sessions = vec![
-                recent_session(sessions::canonical_workspace_path(&fixture.repo()), 0),
-                recent_session(sessions::canonical_workspace_path(&linked), 1),
-            ];
-            for i in 0..10 {
-                app.sessions.push(recent_session(
-                    fixture.root.join(format!("recent-{i}")),
-                    i + 2,
-                ));
-            }
-            app.sessions
-                .insert(3, recent_session(fixture.root.join("recent-0"), 99));
-            let rows = app.work_in_rows().unwrap();
-            let recent: Vec<_> = rows
-                .iter()
-                .filter_map(|row| match row {
-                    WorkInRow::Recent(path) => Some(path.clone()),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(recent.len(), crate::workspace_picker::MAX_RECENTS);
-            assert_eq!(recent[0], fixture.root.join("recent-0"));
-            assert_eq!(recent[1], fixture.root.join("recent-1"));
-            assert_eq!(recent[7], fixture.root.join("recent-7"));
-        })
-    });
-}
-
-#[gpui::test]
-fn a_missing_recent_folder_does_not_change_the_workspace(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("missing-recent");
-    let app = test_app(cx);
-    let cx = cx.add_empty_window();
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            app.sessions = vec![recent_session(fixture.root.join("gone"), 1)];
-            let rows = app.work_in_rows().unwrap();
-            let ix = rows
-                .iter()
-                .position(|row| matches!(row, WorkInRow::Recent(_)))
-                .unwrap();
-            app.run_work_in_item(ix, window, cx);
-            assert_eq!(
-                app.current_workspace.as_deref(),
-                Some(fixture.repo().as_path())
-            );
-        })
-    });
-}
-
-#[gpui::test]
-fn a_broken_recent_worktree_does_not_change_the_workspace(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("broken-recent");
-    let broken = fixture.root.join("broken");
-    fs::create_dir_all(&broken).unwrap();
-    fs::write(
-        broken.join(".git"),
-        format!("gitdir: {}\n", fixture.root.join("missing-admin").display()),
-    )
-    .unwrap();
-    let app = test_app(cx);
-    let cx = cx.add_empty_window();
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            app.sessions = vec![recent_session(broken, 1)];
-            let ix = app
-                .work_in_rows()
-                .unwrap()
-                .iter()
-                .position(|row| matches!(row, WorkInRow::Recent(_)))
-                .unwrap();
-            app.run_work_in_item(ix, window, cx);
-            assert_eq!(
-                app.current_workspace.as_deref(),
-                Some(fixture.repo().as_path())
-            );
-        })
     });
 }
 
@@ -444,32 +410,6 @@ fn ambiguous_missing_worktree_owner_has_no_local_fallback() {
         repos.push(repo);
     }
     assert!(super::worktrees::missing_worktree_local(&missing, &repos).is_none());
-}
-
-#[gpui::test]
-fn clone_action_opens_a_dialog_without_starting_a_task(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("clone-action");
-    let app = test_app(cx);
-    let cx = cx.add_empty_window();
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            let rows = app.work_in_rows().unwrap();
-            let index = rows
-                .iter()
-                .position(|row| matches!(row, WorkInRow::Clone))
-                .unwrap();
-            app.run_work_in_item(index, window, cx);
-            assert!(matches!(app.worktree_dialog, Some(WorktreeDialog::Clone)));
-            assert!(app.clone_operation.is_none());
-            assert_eq!(
-                app.current_workspace.as_deref(),
-                Some(fixture.repo().as_path())
-            );
-        });
-    });
 }
 
 #[gpui::test]
@@ -728,196 +668,6 @@ fn clone_dialog_cancellation_signals_the_operation(cx: &mut gpui::TestAppContext
     });
 }
 
-/// Choosing a remote ref has to end in a **local branch that tracks it**:
-/// `git worktree add <path> origin/feat` would leave a detached HEAD.
-#[gpui::test]
-fn a_remote_row_opens_the_dialog_on_a_tracking_branch(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("remote");
-    let app = test_app(cx);
-    let cx = cx.add_empty_window();
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            app.worktree_local_branches = vec!["feat".into()];
-            app.worktree_remote_names = vec!["origin".into()];
-            app.worktree_remotes = vec![crate::git_ops::RefEntry {
-                name: "origin/feat".into(),
-                kind: crate::git::RefKind::Remote,
-                commit_date: None,
-            }];
-
-            let row = app
-                .work_in_remote_rows()
-                .into_iter()
-                .next()
-                .expect("one remote row");
-            assert_eq!(
-                row.local_branch, "feat-2",
-                "the local name is free because feat is taken"
-            );
-            app.open_worktree_from_remote(row, window, cx);
-
-            assert!(matches!(app.worktree_dialog, Some(WorktreeDialog::Create)));
-            assert_eq!(app.worktree_branch_mode, WorktreeBranchMode::Existing);
-            assert_eq!(
-                app.worktree_branch_choice.as_deref(),
-                Some("origin/feat"),
-                "the dialog's existing-branch choice is the remote ref"
-            );
-            assert_eq!(
-                app.worktree_name_input.read(cx).text().trim(),
-                "feat",
-                "the suggested worktree name follows the branch"
-            );
-        });
-    });
-}
-
-#[gpui::test]
-fn remote_rows_fit_without_overlap_and_keyboard_reveals_the_last(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("remote-layout");
-    let app = test_app(cx);
-    // The menu's entrance starts it 8 px toward its anchor; this test asserts
-    // the settled rows, so it asks for the settled frame.
-    cx.update(|cx| {
-        let mut theme = *crate::theme::get(cx);
-        theme.ui.motion = crate::theme::MotionPreference::Reduced;
-        cx.set_global(theme);
-    });
-    let window_cx = cx.add_empty_window();
-    let viewport = window_cx.update(|window, _| window.viewport_size());
-    window_cx.update(|_, cx| app.update(cx, |app, _| {
-        app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-        app.worktree_repo_root = Some(fixture.repo());
-        app.current_workspace = Some(fixture.repo());
-        app.worktree_remote_names = vec!["origin".into()];
-        app.worktree_remotes = (0..12).map(|ix| crate::git_ops::RefEntry {
-            name: format!("origin/feature/a-very-long-branch-name-that-must-stay-within-the-dropdown-{ix}"),
-            kind: crate::git::RefKind::Remote,
-            commit_date: None,
-        }).collect();
-        app.worktree_remotes_busy = false;
-        app.work_in_menu_open = true;
-        app.work_in_remote_open = true;
-        app.work_in_remote_highlight = 0;
-    }));
-    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    let first = window_cx
-        .debug_bounds("work-in-remote-0")
-        .expect("first remote row");
-    let second = window_cx
-        .debug_bounds("work-in-remote-1")
-        .expect("second remote row");
-    let list = window_cx.debug_bounds("work-in-list").expect("remote list");
-    let theme = window_cx.update(|_, cx| *theme::get(cx));
-    let expected = picker::two_line_entry_height(&theme);
-    assert!(
-        first.size.height >= expected - px(1.),
-        "remote row must fit both lines: {first:?}"
-    );
-    assert!(
-        second.top() >= first.bottom() - px(1.),
-        "rows must not overlap: {first:?} {second:?}"
-    );
-    assert!(
-        first.right() <= list.right() + px(1.),
-        "long labels must fit the list: {first:?} {list:?}"
-    );
-    window_cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.on_work_in_prev(&crate::WorkInMenuPrev, window, cx)
-        })
-    });
-    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    let list = window_cx.debug_bounds("work-in-list").expect("remote list");
-    let last = window_cx
-        .debug_bounds("work-in-remote-11")
-        .expect("last remote row");
-    assert!(
-        last.top() >= list.top() - px(1.) && last.bottom() <= list.bottom() + px(1.),
-        "keyboard selection must be visible: {last:?} in {list:?}"
-    );
-}
-
-#[gpui::test]
-fn long_remote_details_are_keyboard_accessible_and_bounded(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("remote-details");
-    let app = test_app(cx);
-    cx.update(|cx| {
-        crate::bind_keys(cx);
-        let mut theme = Theme::for_id(ThemeId::Orbit);
-        theme.ui.ui_font_size = 20.;
-        theme.ui.spacing_density = 120;
-        cx.set_global(theme);
-    });
-    let window_cx = cx.add_empty_window();
-    let viewport = gpui::size(px(960.), px(640.));
-    let remote = format!("origin/{}end", "longbranch/".repeat(100));
-    window_cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            app.worktree_remote_names = vec!["origin".into()];
-            app.worktree_remotes = vec![crate::git_ops::RefEntry {
-                name: remote.clone(),
-                kind: crate::git::RefKind::Remote,
-                commit_date: None,
-            }];
-            app.work_in_menu_open = true;
-            app.work_in_remote_open = true;
-            app.work_in_details_open = false;
-            window.focus(&app.work_in_menu_focus);
-            cx.notify();
-        })
-    });
-    let draw = |cx: &mut gpui::VisualTestContext| {
-        let _ = cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    };
-    draw(window_cx);
-    window_cx.simulate_keystrokes("space");
-    draw(window_cx);
-    window_cx.update(|_, cx| assert!(app.read(cx).work_in_details_open));
-    let popup = window_cx.debug_bounds("work-in-popup").expect("popup");
-    assert!(
-        popup.top() >= px(0.)
-            && popup.bottom() <= viewport.height
-            && popup.right() <= viewport.width,
-        "details popup outside window: {popup:?}"
-    );
-    let list = window_cx.debug_bounds("work-in-list").expect("list");
-    let detail = window_cx
-        .debug_bounds("work-in-remote-details")
-        .expect("details");
-    assert!(
-        list.top() >= px(0.) && list.bottom() <= viewport.height && list.right() <= viewport.width,
-        "details viewport outside window: {list:?}"
-    );
-    assert!(
-        detail.size.height > list.size.height,
-        "long content should scroll"
-    );
-    for _ in 0..80 {
-        window_cx.simulate_keystrokes("down");
-    }
-    draw(window_cx);
-    let local = window_cx
-        .debug_bounds("work-in-remote-full-local")
-        .expect("local branch");
-    assert!(
-        local.bottom() <= list.bottom() + px(1.) && local.bottom() > list.top(),
-        "the end of the local branch must be reachable: {local:?} in {list:?}"
-    );
-    window_cx.simulate_keystrokes("escape");
-    window_cx.update(|_, cx| {
-        assert!(!app.read(cx).work_in_details_open);
-        assert!(app.read(cx).work_in_remote_open);
-    });
-}
-
 #[gpui::test]
 fn working_folder_hints_match_the_registered_keys(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
@@ -999,45 +749,6 @@ fn work_in_keyboard_hints_fit_at_maximum_ui_scale(cx: &mut gpui::TestAppContext)
             "{id} overflows: {group:?} in {footer:?}"
         );
     }
-    window_cx.update(|_, cx| {
-        app.update(cx, |app, cx| {
-            app.work_in_remote_open = true;
-            cx.notify();
-        })
-    });
-    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    assert!(window_cx.debug_bounds("working-folder-hint-back").is_some());
-    assert!(window_cx
-        .debug_bounds("working-folder-hint-close")
-        .is_none());
-}
-
-/// The remote level is a second screen: Escape steps back to the locations
-/// instead of closing the picker.
-#[gpui::test]
-fn escape_leaves_the_remote_level_before_closing_the_picker(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("back");
-    let app = test_app(cx);
-    let cx = cx.add_empty_window();
-    cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            app.work_in_menu_open = true;
-            app.work_in_remote_open = true;
-
-            app.on_work_in_close(&crate::WorkInMenuClose, window, cx);
-            assert!(!app.work_in_remote_open, "the remote level closes first");
-            assert!(app.work_in_menu_open, "the picker is still open");
-
-            app.on_work_in_close(&crate::WorkInMenuClose, window, cx);
-            assert!(
-                !app.work_in_menu_open,
-                "the second Escape closes the picker"
-            );
-        });
-    });
 }
 
 /// A worktree Git lists but cannot find (`prunable`) is repaired on choose, not
@@ -1049,15 +760,11 @@ fn a_prunable_row_goes_through_the_repair_path(cx: &mut gpui::TestAppContext) {
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            let gone = fixture.root.join(".worktrees/gone");
-            app.worktrees = vec![
-                worktree(&fixture.repo(), "repo", true, false),
-                worktree(&gone, "gone", false, true),
-            ];
+            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, true)];
             app.worktree_repo_root = Some(fixture.repo());
             app.current_workspace = Some(fixture.repo());
 
-            app.run_work_in_item(1, window, cx);
+            app.run_work_in_item(0, window, cx);
 
             assert!(
                 app.worktree_operation.is_some(),
@@ -1098,53 +805,9 @@ fn choosing_the_active_folder_is_not_a_change(cx: &mut gpui::TestAppContext) {
     });
 }
 
-#[gpui::test]
-fn keyboard_navigation_reveals_the_last_recent_folder(cx: &mut gpui::TestAppContext) {
-    let fixture = Fixture::new("recent-scroll");
-    let app = test_app(cx);
-    let window_cx = cx.add_empty_window();
-    let viewport = window_cx.update(|window, _| window.viewport_size());
-    window_cx.update(|_, cx| {
-        app.update(cx, |app, _| {
-            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
-            app.worktree_repo_root = Some(fixture.repo());
-            app.current_workspace = Some(fixture.repo());
-            app.sessions = (0..8)
-                .map(|i| recent_session(fixture.root.join(format!("recent-{i}")), i))
-                .collect();
-            app.work_in_menu_open = true;
-            app.work_in_menu_highlight = 0;
-        })
-    });
-    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    window_cx.update(|window, cx| {
-        app.update(cx, |app, cx| {
-            app.on_work_in_prev(&crate::WorkInMenuPrev, window, cx);
-            assert!(matches!(
-                app.work_in_rows().unwrap().last(),
-                Some(WorkInRow::Recent(_))
-            ));
-            assert!(
-                app.work_in_scroll.offset().y < px(0.),
-                "the last recent is scrolled into view"
-            );
-        })
-    });
-    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
-    let list = window_cx.debug_bounds("work-in-list").expect("list bounds");
-    let last = window_cx
-        .debug_bounds("work-in-recent-13")
-        .expect("last recent bounds");
-    assert!(
-        last.top() >= list.top() - px(1.) && last.bottom() <= list.bottom() + px(1.),
-        "last recent {last:?} must be visible in {list:?}"
-    );
-}
-
 /// The status bar's picker is built from the same two-line row body as the
-/// new-task page's, so its rows tile at `picker::two_line_entry_height` and the
-/// verbs never paint over the folder above them.
+/// new-task page's, so a device row and a host row tile at
+/// `picker::two_line_entry_height` and never paint over each other.
 #[gpui::test]
 fn the_status_bar_picker_rows_tile_at_one_two_line_height(cx: &mut gpui::TestAppContext) {
     let fixture = Fixture::new("popover-layout");
@@ -1153,12 +816,11 @@ fn the_status_bar_picker_rows_tile_at_one_two_line_height(cx: &mut gpui::TestApp
     let viewport = window_cx.update(|window, _| window.viewport_size());
     window_cx.update(|_window, cx| {
         app.update(cx, |app, _cx| {
-            app.worktrees = vec![
-                worktree(&fixture.repo(), "repo", true, false),
-                worktree(&fixture.worktree_dir("113"), "113", false, false),
-            ];
+            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
             app.worktree_repo_root = Some(fixture.repo());
             app.current_workspace = Some(fixture.repo());
+            new_task_page(app);
+            app.work_in_hosts = vec![remote_host("prod-vps", "/srv/app")];
             // Open both the picker and the chat's status bar, which is where
             // the chip (and its anchored popover) live.
             app.work_in_menu_open = true;
@@ -1170,32 +832,37 @@ fn the_status_bar_picker_rows_tile_at_one_two_line_height(cx: &mut gpui::TestApp
     let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
     let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
 
-    let locations = window_cx
-        .debug_bounds("work-in-locations")
-        .expect("the location rows laid out");
-    let actions = window_cx
-        .debug_bounds("work-in-actions")
-        .expect("the action rows laid out");
+    let list = window_cx.debug_bounds("work-in-list").expect("the list");
+    let device = window_cx
+        .debug_bounds("work-in-row-0")
+        .expect("the device row laid out");
+    // Row 1 is "New worktree"; with no linked worktree there is no
+    // "Existing worktrees" row, so the host is row 2.
+    let host = window_cx
+        .debug_bounds("work-in-row-2")
+        .expect("the host row laid out");
 
     let theme = window_cx.update(|_window, cx| *theme::get(cx));
-    let location_h = f32::from(picker::two_line_entry_height(&theme));
-    // A verb is one line: its sentence-length hint lives in the tooltip, not in
-    // a 300px menu row that would ellipsize it mid-word.
-    let verb_h = f32::from(picker::entry_height(&theme));
-    // Local + the linked worktree, and the five verbs.
+    let row_h = f32::from(picker::two_line_entry_height(&theme));
+    for (name, bounds) in [("device", device), ("host", host)] {
+        assert!(
+            (f32::from(bounds.size.height) - row_h).abs() <= 1.,
+            "the {name} row is one two-line entry ({row_h}px): was {}",
+            f32::from(bounds.size.height)
+        );
+    }
     assert!(
-        (f32::from(locations.size.height) - 2. * location_h).abs() <= 1.,
-        "two location rows at {location_h}px each: was {}",
-        f32::from(locations.size.height)
+        host.top() >= device.bottom(),
+        "the host row follows the device row: {device:?} then {host:?}"
     );
     assert!(
-        (f32::from(actions.size.height) - 5. * verb_h).abs() <= 1.,
-        "five one-line verb rows at {verb_h}px each: was {}",
-        f32::from(actions.size.height)
+        (host.left() - device.left()).abs() < px(0.5)
+            && (host.right() - device.right()).abs() < px(0.5),
+        "both rows share the list's width: {device:?} {host:?}"
     );
     assert!(
-        f32::from(actions.top()) >= f32::from(locations.bottom()) - 1.,
-        "the verbs follow the folders: {locations:?} then {actions:?}"
+        device.left() >= list.left() - px(1.) && host.right() <= list.right() + px(1.),
+        "rows stay inside the list: {device:?} {host:?} in {list:?}"
     );
 
     // The row body is the flexible child, so the trailing slot is pushed to
@@ -1204,9 +871,319 @@ fn the_status_bar_picker_rows_tile_at_one_two_line_height(cx: &mut gpui::TestApp
     // guards.
     let check = window_cx
         .debug_bounds("work-in-check")
-        .expect("the selected location's check laid out");
+        .expect("the selected row's check laid out");
     assert!(
-        check.center().x > locations.center().x,
-        "the check sits in the trailing slot, not next to the label: check {check:?}, rows {locations:?}"
+        check.center().x > device.center().x,
+        "the check sits in the trailing slot, not next to the label: check {check:?}, rows {device:?}"
     );
+}
+
+/// In a session the picker only says where the task runs: the current
+/// checkout, even with worktrees and a host configured — and, when the
+/// session runs in a worktree, that worktree. No New worktree, Existing
+/// worktrees or host rows.
+#[gpui::test]
+fn in_a_session_the_picker_lists_only_the_current_checkout(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("in-session");
+    let feature = fixture.worktree_dir("feature");
+    let app = test_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            assert!(!app.transcript.is_empty(), "a conversation is on screen");
+            app.worktrees = vec![
+                worktree(&fixture.repo(), "repo", true, false),
+                worktree(&feature, "feature", false, false),
+            ];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.work_in_hosts = vec![remote_host("prod-vps", "/srv/app")];
+
+            app.current_workspace = Some(fixture.repo());
+            let rows = app.work_in_rows().expect("rows");
+            assert_eq!(rows.len(), 1, "only the current checkout");
+            let WorkInRow::Folder(current) = &rows[0] else {
+                panic!("the row is a folder");
+            };
+            assert_eq!(current.label, tr!("working_folder.local"));
+            assert!(current.selected);
+
+            app.current_workspace = Some(feature.clone());
+            let rows = app.work_in_rows().expect("rows");
+            assert_eq!(rows.len(), 1, "only the worktree the task runs in");
+            let WorkInRow::Folder(current) = &rows[0] else {
+                panic!("the row is a folder");
+            };
+            assert_eq!(current.folder.path, feature);
+            assert!(current.selected);
+        });
+    });
+}
+
+/// In a linked worktree the picker keeps that worktree on screen with its
+/// check (right under the current checkout), and the highlight starts there.
+#[gpui::test]
+fn the_active_worktree_has_its_own_checked_row(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("active-worktree");
+    let feature = fixture.worktree_dir("feature");
+    let app = test_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.worktrees = vec![
+                worktree(&fixture.repo(), "repo", true, false),
+                worktree(&feature, "feature", false, false),
+            ];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.current_workspace = Some(feature.clone());
+            // The new-task page: the full menu is offered before there is
+            // a session to leave.
+            app.transcript.clear();
+            let rows = app.work_in_rows().expect("rows");
+            let WorkInRow::Folder(local) = &rows[0] else {
+                panic!("current checkout first");
+            };
+            assert!(!local.selected);
+            let WorkInRow::Folder(active) = &rows[1] else {
+                panic!("the active worktree follows it");
+            };
+            assert!(active.selected, "the active worktree carries the check");
+            assert_eq!(app.work_in_selected_ix(&rows), 1);
+            assert_eq!(rows[2], WorkInRow::NewWorktree);
+            assert_eq!(rows[3], WorkInRow::ExistingWorktrees { count: 1 });
+        });
+    });
+}
+
+/// "Existing worktrees" opens the flyout with its search field focused; the
+/// query narrows the list by name, branch or path; Escape puts the flyout
+/// away and leaves the picker open.
+#[gpui::test]
+fn existing_worktrees_flyout_searches_and_steps_back(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("flyout");
+    let alpha = fixture.worktree_dir("alpha");
+    let beta = fixture.worktree_dir("beta");
+    let app = test_app(cx);
+    let cx = cx.add_empty_window();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.worktrees = vec![
+                worktree(&fixture.repo(), "repo", true, false),
+                worktree(&alpha, "alpha", false, false),
+                worktree(&beta, "beta", false, false),
+            ];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.current_workspace = Some(fixture.repo());
+            // The new-task page: the full menu is offered before there is
+            // a session to leave.
+            app.transcript.clear();
+            app.toggle_work_in_menu(window, cx);
+            let rows = app.work_in_rows().expect("rows");
+            let existing = rows
+                .iter()
+                .position(|row| matches!(row, WorkInRow::ExistingWorktrees { .. }))
+                .expect("the submenu row");
+            app.run_work_in_item(existing, window, cx);
+            assert!(app.work_in_menu_open && app.work_in_flyout_open);
+            assert!(
+                app.work_in_worktree_filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "the search field takes the keyboard"
+            );
+            assert_eq!(
+                app.work_in_worktree_rows().len(),
+                2,
+                "both worktrees listed"
+            );
+        });
+    });
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.work_in_worktree_filter
+                .update(cx, |input, cx| input.set_text("bet".to_string(), cx));
+        })
+    });
+    // No `run_until_parked`: opening the picker starts a background
+    // `git worktree list`, which would replace this fixture's list.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            let rows = app.work_in_worktree_rows();
+            assert_eq!(rows.len(), 1, "the query narrows the list");
+            assert_eq!(rows[0].label, "beta");
+            app.on_work_in_flyout_cancel(&crate::PickerCancel, window, cx);
+            assert!(!app.work_in_flyout_open, "Escape puts the flyout away");
+            assert!(app.work_in_menu_open, "and leaves the picker open");
+        });
+    });
+}
+
+/// "New worktree" opens the Worktrees page's quick-create dialog and closes
+/// the picker.
+#[gpui::test]
+fn new_worktree_opens_the_create_dialog(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("new-worktree");
+    let app = test_app(cx);
+    let cx = cx.add_empty_window();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.current_workspace = Some(fixture.repo());
+            // The new-task page: the full menu is offered before there is
+            // a session to leave.
+            app.transcript.clear();
+            app.toggle_work_in_menu(window, cx);
+            let rows = app.work_in_rows().expect("rows");
+            let new = rows
+                .iter()
+                .position(|row| *row == WorkInRow::NewWorktree)
+                .expect("the New worktree row");
+            app.run_work_in_item(new, window, cx);
+            assert!(!app.work_in_menu_open, "the picker closes");
+            assert!(
+                matches!(app.worktree_dialog, Some(WorktreeDialog::Create)),
+                "the create dialog opens"
+            );
+        });
+    });
+}
+
+/// Drawn for real: the flyout sits beside the picker (not over it), level
+/// with the row that opened it, with its search field and one row per
+/// worktree.
+#[gpui::test]
+fn the_flyout_draws_beside_the_picker(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("flyout-draw");
+    let alpha = fixture.worktree_dir("alpha");
+    let app = test_app(cx);
+    let window_cx = cx.add_empty_window();
+    let viewport = gpui::size(px(1200.), px(800.));
+    window_cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.worktrees = vec![
+                worktree(&fixture.repo(), "repo", true, false),
+                worktree(&alpha, "alpha", false, false),
+            ];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.current_workspace = Some(fixture.repo());
+            new_task_page(app);
+            app.toggle_work_in_menu(window, cx);
+        })
+    });
+    // The first frame paints the submenu row, whose bounds anchor the flyout.
+    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
+    window_cx.update(|window, cx| app.update(cx, |app, cx| app.open_work_in_flyout(window, cx)));
+    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
+    let popup = window_cx.debug_bounds("work-in-popup").expect("picker");
+    let flyout = window_cx.debug_bounds("work-in-worktrees").expect("flyout");
+    assert!(
+        flyout.left() >= popup.right(),
+        "the flyout opens beside the picker: {flyout:?} vs {popup:?}"
+    );
+    assert!(window_cx.debug_bounds("work-in-worktree-search").is_some());
+    assert!(window_cx.debug_bounds("work-in-worktree-0").is_some());
+}
+
+/// The new-task folder picker lists folders only: the current one, then the
+/// recent session folders. A linked worktree is the Work in picker's row, so
+/// a session that ran in one does not bring it into this list.
+#[gpui::test]
+fn the_folder_picker_lists_recent_folders_but_not_worktrees(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("project-picker");
+    let feature = fixture.worktree_dir("feature");
+    let other = fixture.root.join("other-project");
+    fs::create_dir_all(&other).unwrap();
+    let gone = fixture.root.join("deleted-project");
+    let app = test_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.worktrees = vec![
+                worktree(&fixture.repo(), "repo", true, false),
+                worktree(&feature, "feature", false, false),
+            ];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.current_workspace = Some(fixture.repo());
+            app.sessions = vec![
+                recent_session(feature.clone(), 1),
+                recent_session(other.clone(), 2),
+                recent_session(gone.clone(), 3),
+                recent_session(other.clone(), 4),
+            ];
+            app.workspaces = vec![];
+            let entries = app.workspace_entries();
+            let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+            assert_eq!(
+                paths,
+                vec![fixture.repo(), other.clone()],
+                "current folder first, then each existing session folder once"
+            );
+            assert!(entries[1].note.is_some(), "a recent folder says when");
+        });
+    });
+}
+
+/// Drawn: the folder picker has no machine or worktree rows — only the
+/// folders and the browse row.
+#[gpui::test]
+fn the_folder_picker_draws_no_worktree_or_host_rows(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("project-picker-drawn");
+    let alpha = fixture.worktree_dir("alpha");
+    cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
+    let app = cx.update(|cx| cx.new(OrbitApp::new));
+    let window_cx = cx.add_empty_window();
+    let viewport = gpui::size(px(1200.), px(800.));
+    window_cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            new_task_page(app);
+            app.worktrees = vec![
+                worktree(&fixture.repo(), "repo", true, false),
+                worktree(&alpha, "alpha", false, false),
+            ];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.current_workspace = Some(fixture.repo());
+            app.sessions = vec![recent_session(alpha.clone(), 1)];
+            app.workspaces = vec![];
+            app.toggle_workspace_picker(window, cx);
+        })
+    });
+    let _ = window_cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
+    assert!(
+        window_cx.debug_bounds("workspace-entry-0").is_some(),
+        "the current folder"
+    );
+    assert!(
+        window_cx.debug_bounds("workspace-entry-1").is_none(),
+        "the worktree is not a folder row"
+    );
+    assert!(window_cx.debug_bounds("workspace-actions").is_none());
+}
+
+/// "Add remote host…" closes the picker and opens Settings → Remote hosts
+/// with the add-host form up, since that form is painted by Settings (#166).
+#[gpui::test]
+fn add_remote_host_opens_the_host_form_in_settings(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new("add-remote-host");
+    let app = test_app(cx);
+    let cx = cx.add_empty_window();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.worktrees = vec![worktree(&fixture.repo(), "repo", true, false)];
+            app.worktree_repo_root = Some(fixture.repo());
+            app.current_workspace = Some(fixture.repo());
+            app.transcript.clear();
+            app.toggle_work_in_menu(window, cx);
+            let rows = app.work_in_rows().expect("rows");
+            let add = rows
+                .iter()
+                .position(|row| *row == WorkInRow::AddRemoteHost)
+                .expect("the Add remote host row");
+            app.run_work_in_item(add, window, cx);
+            assert!(!app.work_in_menu_open, "the picker closes");
+            assert!(app.settings_open, "Settings opens");
+            assert_eq!(app.settings_section, SettingsSection::RemoteHosts);
+            assert!(
+                app.remote_host_editor.is_some(),
+                "with the add-host form up"
+            );
+        });
+    });
 }

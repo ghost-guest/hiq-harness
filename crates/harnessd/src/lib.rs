@@ -10,12 +10,17 @@
 
 pub mod cacheguard;
 pub mod engine;
+pub mod goal;
 pub mod guards;
 pub mod http_engine;
 pub mod mapping;
+pub mod memory;
 pub mod orbit_compat;
+pub mod permission;
 pub mod plugins;
 pub mod protocol;
 pub mod server;
+pub mod session;
+pub mod sop;
 pub mod steer;
 pub mod timebus;

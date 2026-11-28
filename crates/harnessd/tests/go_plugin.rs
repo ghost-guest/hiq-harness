@@ -8,7 +8,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn go_available() -> bool {
-    Command::new("go").arg("version").output().map(|o| o.status.success()).unwrap_or(false)
+    Command::new("go")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// 缺 Go 时**默认是失败**，不是跳过。
@@ -28,7 +32,12 @@ fn require_go(test: &str) {
 }
 
 fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
 }
 
 #[test]
@@ -54,12 +63,19 @@ fn go_plugin_handshakes_and_serves_tools() {
     );
 
     let mut host = PluginHost::new();
-    host.load(&PluginSpec::new("example-echo", bin.to_string_lossy(), vec![]))
-        .expect("plugin must load");
+    host.load(&PluginSpec::new(
+        "example-echo",
+        bin.to_string_lossy(),
+        vec![],
+    ))
+    .expect("plugin must load");
 
     assert_eq!(host.names(), ["example-echo"]);
     let tools = host.tools();
-    assert!(tools.iter().any(|(t, _)| t == "echo.run"), "tools: {tools:?}");
+    assert!(
+        tools.iter().any(|(t, _)| t == "echo.run"),
+        "tools: {tools:?}"
+    );
 
     let echoed = host
         .call_tool("echo.run", json!({"hello":"world"}))
@@ -93,9 +109,9 @@ fn go_plugin_can_deny_a_command_and_the_kernel_records_it() {
     require_go("go_plugin");
     use harnessd::engine::MockEngine;
     use harnessd::plugins::PluginSpec;
+    use harnessd::protocol::Frame;
     use harnessd::server::Supervisor;
     use harnessd::timebus::Log;
-    use harnessd::protocol::Frame;
 
     let root = repo_root();
     let plugin_dir = root.join("plugins/example-echo");
@@ -108,7 +124,11 @@ fn go_plugin_can_deny_a_command_and_the_kernel_records_it() {
         .arg(".")
         .output()
         .expect("run go build");
-    assert!(build.status.success(), "go build: {}", String::from_utf8_lossy(&build.stderr));
+    assert!(
+        build.status.success(),
+        "go build: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
 
     let engine = MockEngine::new(|method, _| match method {
         "thread/start" => json!({"thread": {"id": "thr_mock"}}),
@@ -119,7 +139,11 @@ fn go_plugin_can_deny_a_command_and_the_kernel_records_it() {
     let log = Log::open(&log_path).expect("open log");
     let mut sup = Supervisor::new(engine, log, 128_000);
     sup.plugins
-        .load(&PluginSpec::new("example-echo", bin.to_str().unwrap(), Vec::new()))
+        .load(&PluginSpec::new(
+            "example-echo",
+            bin.to_str().unwrap(),
+            Vec::new(),
+        ))
         .expect("load plugin");
 
     // 引擎在命令执行前问我们；插件的声音必须能改变答案。
@@ -131,20 +155,36 @@ fn go_plugin_can_deny_a_command_and_the_kernel_records_it() {
     let _ = sup.pump().expect("pump");
 
     let answers = sup.engine.responses();
-    let declined = answers.iter().any(|(_, v)| v.get("decision").and_then(|d| d.as_str()) == Some("decline"));
-    assert!(declined, "plugin deny did not turn into a wire-level decline: {answers:?}");
+    let declined = answers
+        .iter()
+        .any(|(_, v)| v.get("decision").and_then(|d| d.as_str()) == Some("decline"));
+    assert!(
+        declined,
+        "plugin deny did not turn into a wire-level decline: {answers:?}"
+    );
 
     let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(logged.contains("guard.deny"), "kernel did not record the denial: {logged}");
-    assert!(logged.contains("plugin"), "denial did not name its source: {logged}");
+    assert!(
+        logged.contains("guard.deny"),
+        "kernel did not record the denial: {logged}"
+    );
+    assert!(
+        logged.contains("plugin"),
+        "denial did not name its source: {logged}"
+    );
 
     // 「并继续」：同一进程里下一条命令仍然照常讨论。
-    sup.engine
-        .emit_request(8, "item/commandExecution/requestApproval", json!({ "command": "ls -la", "commandActions": [{"type": "listFiles"}] }));
+    sup.engine.emit_request(
+        8,
+        "item/commandExecution/requestApproval",
+        json!({ "command": "ls -la", "commandActions": [{"type": "listFiles"}] }),
+    );
     let _ = sup.pump().expect("pump again");
     let answers = sup.engine.responses();
     assert!(
-        answers.iter().any(|(_, v)| v.get("decision").and_then(|d| d.as_str()) == Some("accept")),
+        answers
+            .iter()
+            .any(|(_, v)| v.get("decision").and_then(|d| d.as_str()) == Some("accept")),
         "kernel stopped answering after a denial: {answers:?}"
     );
 

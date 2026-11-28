@@ -1,14 +1,14 @@
 [package]
 name = "orbit-pi"
-version = "0.2.19"
-description = "Native GPUI workbench for the pi coding agent"
+version = "0.2.21"
+description = "HIQ desktop workbench with the Dima coding agent"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [package.metadata.bundle]
-name = "hiq"
-identifier = "dev.orbit.pi"
+name = "HIQ"
+identifier = "dev.hiq.desktop"
 # One icon per platform variant: .icns (macOS), .ico (Windows), .png (Linux).
 icon = [
     "../../assets/icons/icon.icns",
@@ -42,8 +42,6 @@ rfd = "0.15"
 markdown2pdf = { version = "1.6.2", default-features = false }
 # Private empty image root for rendering untrusted transcript Markdown.
 tempfile = "3"
-# 本项目改造：部分一次性生成（提交信息、issue 草稿）直接调内核。
-harness-cli = { path = "../../../../crates/cli" }
 orbit-rpc = { path = "../orbit-rpc" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -60,16 +58,19 @@ ignore = "0.4"
 # Orbit window refresh the sidebar live (debounced FSEvents on macOS, the
 # notify backend elsewhere). Scans run off-thread; the UI only drains a list.
 notify-debouncer-mini = { version = "0.7", features = ["macos_fsevent"] }
+# Dima's SQLite store is the authoritative usage source. Read it directly so
+# the Usage page does not depend on the bridge process being alive, and so
+# sessions created by Dima's CLI/other clients are included too. `bundled`
+# keeps the packaged app independent of the host's libsqlite3 build.
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 anyhow = { workspace = true }
-# Signed in-app updates: verify the EdDSA signature every release feed and
-# artifact carries, against the key embedded by `build.rs`. The same key
-# verifies the appcast signature on every platform, so the three update
-# paths cannot drift apart.
-ed25519-dalek = "2"
 # Local-time formatting for response-footer timestamps
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # base64 payloads for prompt image attachments
 base64 = "0.22"
+# Verify the SHA-512 `integrity` npm publishes for every Dima native tarball
+# before a single byte is extracted into the runtime.
+sha2 = "0.10"
 devicons = "0.6"
 # Decode, resize, blur, and apply artwork effects to the wallpaper off the UI
 # thread — the same `image` gpui already decodes through, so no new versions.
@@ -135,6 +136,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSPasteboard",
     "NSPasteboardItem",
     "NSSound",
+    # Spelling marks in the composer (`spellcheck.rs`): the composer paints its
+    # own text, so AppKit never spell-checks it on its own. `NSSpellChecker` is
+    # the only checker macOS exposes and it needs no new crate generation.
+    "NSSpellChecker",
     "NSWorkspace",
     "block2",
     "objc2-core-graphics",

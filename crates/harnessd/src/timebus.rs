@@ -59,7 +59,9 @@ pub struct Projection {
 impl Projection {
     /// True while a side effect is unresolved. Callers must block, not retry.
     pub fn blocked(&self) -> Option<&Receipt> {
-        self.receipts.values().find(|r| r.status == ReceiptStatus::Uncertain)
+        self.receipts
+            .values()
+            .find(|r| r.status == ReceiptStatus::Uncertain)
     }
 }
 
@@ -77,7 +79,11 @@ impl Log {
         }
         let entries = read_entries(&path)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        Ok(Self { path, file, entries })
+        Ok(Self {
+            path,
+            file,
+            entries,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -96,7 +102,12 @@ impl Log {
     /// the line atomic — the same short-write bug documented in orbit-harness.md.
     pub fn append(&mut self, kind: &str, payload: Value) -> Result<u64> {
         let seq = self.next_seq();
-        let entry = Entry { seq, at_ms: now_ms(), kind: kind.to_string(), payload };
+        let entry = Entry {
+            seq,
+            at_ms: now_ms(),
+            kind: kind.to_string(),
+            payload,
+        };
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
         self.file.write_all(line.as_bytes())?;
@@ -130,14 +141,25 @@ pub fn project(entries: &[Entry]) -> Projection {
             "turn.start" => p.turn_open = true,
             "turn.end" => p.turn_open = false,
             "tool.call" => {
-                let call_id = e.payload["call_id"].as_str().unwrap_or_default().to_string();
+                let call_id = e.payload["call_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
                 let tool = e.payload["tool"].as_str().unwrap_or_default().to_string();
                 let status = match e.payload["status"].as_str().unwrap_or("committed") {
                     "uncertain" => ReceiptStatus::Uncertain,
                     "rolled_back" => ReceiptStatus::RolledBack,
                     _ => ReceiptStatus::Committed,
                 };
-                p.receipts.insert(call_id.clone(), Receipt { call_id, tool, status, seq: e.seq });
+                p.receipts.insert(
+                    call_id.clone(),
+                    Receipt {
+                        call_id,
+                        tool,
+                        status,
+                        seq: e.seq,
+                    },
+                );
             }
             "compact" => p.compacted_at = Some(e.seq),
             _ => {}
@@ -173,7 +195,10 @@ pub fn rewrite(path: impl AsRef<Path>, entries: &[Entry]) -> Result<()> {
     {
         let mut f = File::create(&tmp)?;
         for (i, e) in entries.iter().enumerate() {
-            let fixed = Entry { seq: i as u64, ..e.clone() };
+            let fixed = Entry {
+                seq: i as u64,
+                ..e.clone()
+            };
             let mut line = serde_json::to_string(&fixed)?;
             line.push('\n');
             f.write_all(line.as_bytes())?;
@@ -186,7 +211,10 @@ pub fn rewrite(path: impl AsRef<Path>, entries: &[Entry]) -> Result<()> {
 
 fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub fn digest(s: &str) -> String {
@@ -206,18 +234,41 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("harnessd-timebus-{}-{}.ndjson", name, std::process::id()));
+        p.push(format!(
+            "harnessd-timebus-{}-{}.ndjson",
+            name,
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&p);
         p
     }
 
     fn sample() -> Vec<Entry> {
         vec![
-            Entry { seq: 0, at_ms: 1, kind: "turn.start".into(), payload: json!({"thread":"t1"}) },
-            Entry { seq: 1, at_ms: 2, kind: "message".into(), payload: json!({"role":"user","text":"hi"}) },
-            Entry { seq: 2, at_ms: 3, kind: "tool.call".into(),
-                    payload: json!({"call_id":"c1","tool":"shell","status":"committed"}) },
-            Entry { seq: 3, at_ms: 4, kind: "turn.end".into(), payload: json!({}) },
+            Entry {
+                seq: 0,
+                at_ms: 1,
+                kind: "turn.start".into(),
+                payload: json!({"thread":"t1"}),
+            },
+            Entry {
+                seq: 1,
+                at_ms: 2,
+                kind: "message".into(),
+                payload: json!({"role":"user","text":"hi"}),
+            },
+            Entry {
+                seq: 2,
+                at_ms: 3,
+                kind: "tool.call".into(),
+                payload: json!({"call_id":"c1","tool":"shell","status":"committed"}),
+            },
+            Entry {
+                seq: 3,
+                at_ms: 4,
+                kind: "turn.end".into(),
+                payload: json!({}),
+            },
         ]
     }
 
@@ -234,7 +285,12 @@ mod tests {
     fn unrelated_event_does_not_change_projection() {
         let mut e = sample();
         let before = project(&e);
-        e.push(Entry { seq: 4, at_ms: 5, kind: "ui.scroll".into(), payload: json!({"y":10}) });
+        e.push(Entry {
+            seq: 4,
+            at_ms: 5,
+            kind: "ui.scroll".into(),
+            payload: json!({"y":10}),
+        });
         let after = project(&e);
         assert_eq!(before.messages, after.messages);
         assert_eq!(before.receipts, after.receipts);
@@ -244,8 +300,12 @@ mod tests {
     #[test]
     fn uncertain_receipt_blocks() {
         let mut e = sample();
-        e.push(Entry { seq: 4, at_ms: 5, kind: "tool.call".into(),
-                       payload: json!({"call_id":"c2","tool":"shell","status":"uncertain"}) });
+        e.push(Entry {
+            seq: 4,
+            at_ms: 5,
+            kind: "tool.call".into(),
+            payload: json!({"call_id":"c2","tool":"shell","status":"uncertain"}),
+        });
         let p = project(&e);
         assert_eq!(p.blocked().map(|r| r.call_id.as_str()), Some("c2"));
     }
@@ -262,10 +322,18 @@ mod tests {
         entries[1].seq = 9;
         rewrite(&path, &entries).unwrap();
         // rewrite renumbers, so corruption must be injected by hand
-        std::fs::write(&path, "{\"seq\":0,\"at_ms\":1,\"kind\":\"message\",\"payload\":{}}\n\
-                               {\"seq\":5,\"at_ms\":2,\"kind\":\"message\",\"payload\":{}}\n").unwrap();
+        std::fs::write(
+            &path,
+            "{\"seq\":0,\"at_ms\":1,\"kind\":\"message\",\"payload\":{}}\n\
+                               {\"seq\":5,\"at_ms\":2,\"kind\":\"message\",\"payload\":{}}\n",
+        )
+        .unwrap();
         let broken = read_entries(&path).unwrap();
-        let log = Log { path: path.clone(), file: OpenOptions::new().append(true).open(&path).unwrap(), entries: broken };
+        let log = Log {
+            path: path.clone(),
+            file: OpenOptions::new().append(true).open(&path).unwrap(),
+            entries: broken,
+        };
         assert!(log.check_sequence().is_err());
         let _ = std::fs::remove_file(&path);
     }
@@ -277,13 +345,18 @@ mod tests {
         {
             let mut log = Log::open(&path).unwrap();
             log.append("turn.start", json!({})).unwrap();
-            log.append("tool.call", json!({"call_id":"c1","tool":"shell"})).unwrap();
+            log.append("tool.call", json!({"call_id":"c1","tool":"shell"}))
+                .unwrap();
         }
         let before = std::fs::read_to_string(&path).unwrap();
         let log = Log::open(&path).unwrap();
         let p = log.project();
         assert_eq!(p.receipts.len(), 1);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "replay must not write");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "replay must not write"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

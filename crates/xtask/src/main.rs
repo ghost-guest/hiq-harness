@@ -7,34 +7,79 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
-#[cfg(target_os = "macos")]
-mod ocr;
-mod mutate;
 mod approve;
 mod bench;
 mod lint;
+mod mutate;
+#[cfg(target_os = "macos")]
+mod ocr;
 
 /// 本项目的实现语言。方案定的是 Rust 做内核与界面、Go 做插件层。
-const LANGS: &[(&str, &str)] = &[
-    ("rs", "Rust"),
-    ("go", "Go"),
-];
+const LANGS: &[(&str, &str)] = &[("rs", "Rust"), ("go", "Go")];
 
 /// 非源码，不需要管。
 const NOT_SOURCE: &[&str] = &[
-    "md", "json", "toml", "yml", "yaml", "txt", "lock", "gitignore", "svg", "png", "jpg", "jpeg",
-    "ttf", "otf", "woff", "woff2", "ico", "icns", "xml", "plist", "html", "css", "csv", "patch",
-    "diff", "sh", "zsh", "mod", "sum", "license", "rc", "hlsl", "wgsl", "metal", "spv", "bin",
-    "dat", "ndjson", "log", "snap", "bak", "orig", "rej", "envrc", "gitattributes", "editorconfig",
+    "md",
+    "json",
+    "toml",
+    "yml",
+    "yaml",
+    "txt",
+    "lock",
+    "gitignore",
+    "svg",
+    "png",
+    "jpg",
+    "jpeg",
+    "ttf",
+    "otf",
+    "woff",
+    "woff2",
+    "ico",
+    "icns",
+    "xml",
+    "plist",
+    "html",
+    "css",
+    "csv",
+    "patch",
+    "diff",
+    "sh",
+    "zsh",
+    "mod",
+    "sum",
+    "license",
+    "rc",
+    "hlsl",
+    "wgsl",
+    "metal",
+    "spv",
+    "bin",
+    "dat",
+    "ndjson",
+    "log",
+    "snap",
+    "bak",
+    "orig",
+    "rej",
+    "envrc",
+    "gitattributes",
+    "editorconfig",
     // 打包配置与图片，不是源码。
-    "tiff", "iss", "manifest", "h",
+    "tiff",
+    "iss",
+    "manifest",
+    "h",
 ];
 
 /// 允许的例外，必须写清楚为什么。
 const ALLOWED_DIRS: &[(&str, &str)] = &[
     // 这是**被测数据**，不是我们的实现：跑分任务里故意放各种语言的坏代码，
     // 让 harness 去修。删掉等于删掉评测集。
-    ("bench/fixtures/", "评测集的被测样例（故意用别的语言写的坏代码）"),
+    (
+        "bench/fixtures/",
+        "评测集的被测样例（故意用别的语言写的坏代码）",
+    ),
     // vendored gpui 的着色器是 GPU 语言，改不了。
     ("apps/orbit/vendor/", "vendored 上游代码（含 GPU 着色器）"),
     ("vendor/", "vendored 上游代码"),
@@ -53,11 +98,15 @@ fn tracked_files() -> Vec<String> {
 
 fn ext_of(path: &str) -> Option<&str> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).map(|e| Box::leak(e.into_boxed_str()) as &str)
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .map(|e| Box::leak(e.into_boxed_str()) as &str)
 }
 
 fn main() {
-    let cmd = std::env::args().nth(1).unwrap_or_else(|| "lang-audit".into());
+    let cmd = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "lang-audit".into());
     if cmd == "lint" {
         let root = std::env::current_dir().expect("cwd");
         std::process::exit(lint::run(&root));
@@ -96,10 +145,36 @@ fn main() {
     if cmd == "ocr" {
         #[cfg(target_os = "macos")]
         {
-            let path = std::env::args().nth(2).unwrap_or_else(|| {
-                eprintln!("用法：xtask ocr <图片>");
+            let mut args = std::env::args().skip(2);
+            let first = args.next().unwrap_or_else(|| {
+                eprintln!("用法：xtask ocr [--boxes] <图片>");
                 std::process::exit(2);
             });
+            let (boxes, path) = if first == "--boxes" {
+                (
+                    true,
+                    args.next().unwrap_or_else(|| {
+                        eprintln!("用法：xtask ocr [--boxes] <图片>");
+                        std::process::exit(2);
+                    }),
+                )
+            } else {
+                (false, first)
+            };
+            if boxes {
+                match ocr::recognize_boxes(&path) {
+                    Ok(items) => {
+                        for (text, (x, y, w, h)) in items {
+                            println!("{text}\t{x:.4}\t{y:.4}\t{w:.4}\t{h:.4}");
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("ERR {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             match ocr::recognize(&path) {
                 Ok(lines) => {
                     for l in lines {
@@ -150,7 +225,11 @@ fn main() {
             }
         }
         for (d, n) in &skipped {
-            let why = ALLOWED_DIRS.iter().find(|(p, _)| p == d).map(|(_, w)| *w).unwrap_or("");
+            let why = ALLOWED_DIRS
+                .iter()
+                .find(|(p, _)| p == d)
+                .map(|(_, w)| *w)
+                .unwrap_or("");
             println!("允许 {d}（{n} 个文件）：{why}");
         }
         for (ext, list) in &bad {

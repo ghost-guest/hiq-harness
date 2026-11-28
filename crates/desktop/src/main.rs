@@ -125,81 +125,79 @@ impl App2 {
 
         // 每 100ms 拉一次队列（GPUI 的做法：用 timer 驱动重绘）
         let queue2 = queue.clone();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
-                    .await;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
 
-                let drained: Vec<sse_client::SseEvent> = {
-                    let mut g = queue2.lock().unwrap();
-                    std::mem::take(&mut *g)
-                };
+            let drained: Vec<sse_client::SseEvent> = {
+                let mut g = queue2.lock().unwrap();
+                std::mem::take(&mut *g)
+            };
 
-                let mut ended = false;
-                let mut sink: Vec<Entry> = Vec::new();
-                for ev in drained {
-                    match ev.event.as_str() {
-                        "start" => sink.push(Entry::Step("开始了".into())),
-                        "step" => {
-                            if let Some(n) = ev.data_u64("step") {
-                                sink.push(Entry::Step(format!("第 {} 步", n + 1)));
-                            }
+            let mut ended = false;
+            let mut sink: Vec<Entry> = Vec::new();
+            for ev in drained {
+                match ev.event.as_str() {
+                    "start" => sink.push(Entry::Step("开始了".into())),
+                    "step" => {
+                        if let Some(n) = ev.data_u64("step") {
+                            sink.push(Entry::Step(format!("第 {} 步", n + 1)));
                         }
-                        "tool" => {
-                            let name = ev.data_str("name").unwrap_or_default();
-                            sink.push(Entry::Step(format!("→ {name}")));
-                        }
-                        "tool_done" => {
-                            let name = ev.data_str("name").unwrap_or_default();
-                            let ok = ev.data_bool("ok").unwrap_or(false);
-                            sink.push(Entry::Step(format!(
-                                "  {} {name}",
-                                if ok { "✓" } else { "✗" }
-                            )));
-                        }
-                        "guard" => {
-                            if let Some(note) = ev.data_str("note") {
-                                sink.push(Entry::Step(format!("⚠ {note}")));
-                            }
-                        }
-                        "text" => {
-                            if let Some(t) = ev.data_str("text") {
-                                sink.push(Entry::Answer(t));
-                            }
-                        }
-                        "error" => {
-                            if let Some(e) = ev.data_str("error") {
-                                sink.push(Entry::Error(e));
-                            }
-                        }
-                        "done" => {
-                            if let Some(n) = ev.data_u64("steps") {
-                                sink.push(Entry::Step(format!("完成（{n} 步）")));
-                            }
-                        }
-                        "__end__" => ended = true,
-                        _ => {}
                     }
+                    "tool" => {
+                        let name = ev.data_str("name").unwrap_or_default();
+                        sink.push(Entry::Step(format!("→ {name}")));
+                    }
+                    "tool_done" => {
+                        let name = ev.data_str("name").unwrap_or_default();
+                        let ok = ev.data_bool("ok").unwrap_or(false);
+                        sink.push(Entry::Step(format!(
+                            "  {} {name}",
+                            if ok { "✓" } else { "✗" }
+                        )));
+                    }
+                    "guard" => {
+                        if let Some(note) = ev.data_str("note") {
+                            sink.push(Entry::Step(format!("⚠ {note}")));
+                        }
+                    }
+                    "text" => {
+                        if let Some(t) = ev.data_str("text") {
+                            sink.push(Entry::Answer(t));
+                        }
+                    }
+                    "error" => {
+                        if let Some(e) = ev.data_str("error") {
+                            sink.push(Entry::Error(e));
+                        }
+                    }
+                    "done" => {
+                        if let Some(n) = ev.data_u64("steps") {
+                            sink.push(Entry::Step(format!("完成（{n} 步）")));
+                        }
+                    }
+                    "__end__" => ended = true,
+                    _ => {}
                 }
+            }
 
-                let has = !sink.is_empty();
-                let _ = this.update(cx, |this, cx| {
-                    for e in sink {
-                        this.entries.push(e);
-                    }
-                    if ended {
-                        this.running = false;
-                        this.status = "就绪".into();
-                    }
-                    if has || ended {
-                        cx.notify();
-                    }
-                });
-
+            let has = !sink.is_empty();
+            let _ = this.update(cx, |this, cx| {
+                for e in sink {
+                    this.entries.push(e);
+                }
                 if ended {
-                    break;
+                    this.running = false;
+                    this.status = "就绪".into();
                 }
+                if has || ended {
+                    cx.notify();
+                }
+            });
+
+            if ended {
+                break;
             }
         })
         .detach();
@@ -280,11 +278,7 @@ impl App2 {
             .border_b_1()
             .border_color(color::border())
             .bg(color::panel())
-            .child(
-                div()
-                    .text_size(Text::Large.px())
-                    .child("对话"),
-            )
+            .child(div().text_size(Text::Large.px()).child("对话"))
             .child(
                 div()
                     .text_size(Text::Small.px())
@@ -379,7 +373,11 @@ fn nav_item(label: &str, active: bool) -> impl IntoElement {
             color::panel()
         })
         .text_size(Text::Small.px())
-        .text_color(if active { color::text() } else { color::muted() })
+        .text_color(if active {
+            color::text()
+        } else {
+            color::muted()
+        })
         .child(label.to_string())
 }
 

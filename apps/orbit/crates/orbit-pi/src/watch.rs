@@ -6,6 +6,7 @@
 //! scan/refresh off-thread and expose a cheap `take_dirty` the ~90 ms UI
 //! heartbeat can poll, so no I/O ever blocks a frame.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -133,58 +134,86 @@ impl WorkspaceWatcher {
 }
 
 /// Git metadata directories a workspace watch must follow: the worktree's own
-/// Git dir (HEAD, index, in-progress markers) and the common dir (refs`).
-/// Empty for a non-repository or when Git is unavailable.
+/// Git dir (HEAD, index, in-progress markers) and the common dir (refs).
+/// Empty for a non-repository.
+///
+/// This resolves Git's on-disk layout directly instead of running
+/// `git rev-parse` here. `WorkspaceWatcher::start` is called from the UI
+/// heartbeat, and a synchronous git child process can block window startup
+/// indefinitely on a stale workspace (observed on an orphaned project path).
+/// The layout is the one documented for `.git` directories/files and
+/// `commondir`, and mirrors `git rev-parse --absolute-git-dir` /
+/// `--git-common-dir`.
 fn git_metadata_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut dirs = Vec::new();
-    // `--absolute-git-dir` returns the per-worktree dir; `--git-common-dir`
-    // the shared one. `--path-format=absolute` needs Git >= 2.31, so a
-    // relative fallback is joined against the workspace.
-    let candidates = [
-        ("--absolute-git-dir", ""),
-        ("--path-format=absolute", "--git-common-dir"),
-    ];
-    for (first, second) in candidates {
-        let mut args = vec!["rev-parse"];
-        if !first.is_empty() {
-            args.push(first);
-        }
-        if !second.is_empty() {
-            args.push(second);
-        }
-        let Ok(raw) = crate::git::run_git(dir, &args) else {
-            continue;
-        };
-        if raw.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(&raw);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            dir.join(path)
-        };
-        let path = path.canonicalize().unwrap_or(path);
-        if seen.insert(path.clone()) {
-            dirs.push(path);
+    let Some((repo_root, git_entry)) = find_git_entry(dir) else {
+        return dirs;
+    };
+    let git_dir = resolve_git_dir(&repo_root, &git_entry);
+    let Some(git_dir) = git_dir else {
+        return dirs;
+    };
+    let git_dir = git_dir.canonicalize().unwrap_or(git_dir);
+    if git_dir.is_dir() && seen.insert(git_dir.clone()) {
+        dirs.push(git_dir.clone());
+    }
+    // A linked worktree's per-worktree dir contains HEAD and index, while
+    // refs live in the common dir named by its `commondir` file.
+    if let Some(common) = read_common_dir(&git_dir) {
+        let common = common.canonicalize().unwrap_or(common);
+        if common.is_dir() && seen.insert(common.clone()) {
+            dirs.push(common);
         }
     }
-    // Git < 2.31: resolve the common dir the old way.
-    if dirs.is_empty() {
-        if let Ok(raw) = crate::git::run_git(dir, &["rev-parse", "--git-common-dir"]) {
-            if !raw.is_empty() {
-                let path = PathBuf::from(&raw);
-                let path = if path.is_absolute() {
-                    path
-                } else {
-                    dir.join(path)
-                };
-                dirs.push(path.canonicalize().unwrap_or(path));
-            }
-        }
+    dirs
+}
+
+/// Walk up to the first directory containing a `.git` entry. A workspace may
+/// be nested inside a repository, so checking only `dir/.git` would miss the
+/// metadata watch for that case.
+fn find_git_entry(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    dir.ancestors().find_map(|root| {
+        let entry = root.join(".git");
+        let metadata = fs::symlink_metadata(&entry).ok()?;
+        (metadata.is_dir() || metadata.is_file()).then(|| (root.to_path_buf(), entry))
+    })
+}
+
+/// Resolve `.git` as either a directory (main worktree) or a `gitdir:` pointer
+/// file (linked worktree/submodule). Relative pointer targets are relative to
+/// the directory containing the `.git` entry, not the process cwd.
+fn resolve_git_dir(repo_root: &Path, git_entry: &Path) -> Option<PathBuf> {
+    if git_entry.is_dir() {
+        return Some(git_entry.to_path_buf());
     }
-    dirs.into_iter().filter(|path| path.is_dir()).collect()
+    let contents = fs::read_to_string(git_entry).ok()?;
+    let target = contents.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target = PathBuf::from(target);
+    Some(if target.is_absolute() {
+        target
+    } else {
+        repo_root.join(target)
+    })
+}
+
+/// `commondir` is written relative to the per-worktree Git dir; an absolute
+/// value is accepted as-is.
+fn read_common_dir(git_dir: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        git_dir.join(path)
+    })
 }
 
 /// Generated trees and editor cruft churn constantly without changing what

@@ -1,0 +1,7 @@
+{
+  "name": "hiq-echo-go",
+  "description": "HIQ official Go MCP echo plugin",
+  "version": "0.1.0",
+  "mcp": "mcp.json"
+}
+

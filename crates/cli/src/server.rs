@@ -167,9 +167,12 @@ where
         // 已经读过的请求行 + 头部按原字节重放给 tungstenite：
         // 握手、SHA-1、base64、帧编解码都由库负责，我们不再自己实现协议。
         let head = head_bytes.into_bytes();
-        let replay = Replay { head, pos: 0, inner: stream };
-        let ws = tungstenite::accept(replay)
-            .map_err(|e| anyhow::anyhow!("WS 握手失败：{e}"))?;
+        let replay = Replay {
+            head,
+            pos: 0,
+            inner: stream,
+        };
+        let ws = tungstenite::accept(replay).map_err(|e| anyhow::anyhow!("WS 握手失败：{e}"))?;
         ws_loop(ws, on_envelope)?;
     } else {
         let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -236,7 +239,9 @@ where
     loop {
         let msg = match ws.read() {
             Ok(m) => m,
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::Protocol(_)) => return Ok(()),
+            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::Protocol(_)) => {
+                return Ok(())
+            }
             Err(e) => {
                 eprintln!("[ws] 连接结束：{e}");
                 return Ok(());
@@ -245,7 +250,9 @@ where
         let text = match msg {
             Message::Text(t) => t.to_string(),
             Message::Close(_) => return Ok(()),
-            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => continue,
+            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {
+                continue
+            }
         };
 
         let env = match Envelope::decode(&text) {
@@ -290,9 +297,15 @@ where
 /// 前者可以单测（不需要起服务），后者是薄薄一层。
 pub enum Dispatch {
     /// 普通 JSON 响应。
-    Json { status: u16, body: serde_json::Value },
+    Json {
+        status: u16,
+        body: serde_json::Value,
+    },
     /// `/run/stream`：SSE，边跑边写。
-    Sse { task: String, workdir: std::path::PathBuf },
+    Sse {
+        task: String,
+        workdir: std::path::PathBuf,
+    },
 }
 
 fn dispatch(
@@ -319,7 +332,10 @@ fn dispatch(
             }),
         };
         #[allow(unreachable_code)]
-        return Dispatch::Json { status: 200, body: serde_json::json!({}) };
+        return Dispatch::Json {
+            status: 200,
+            body: serde_json::json!({}),
+        };
     }
 
     let devices = state.lock().unwrap().registry.count();
