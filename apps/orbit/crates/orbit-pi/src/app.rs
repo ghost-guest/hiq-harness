@@ -2142,6 +2142,10 @@ impl OrbitApp {
         let workspace = sessions::canonical_workspace_path(&workspace);
         let workspace_logo = crate::workspace_logo::load(&workspace);
         let extensions = BundledExtensions::install();
+        // Materialize HIQ's own skill suites before the first discovery pass.
+        // `~/.agents/skills` is pi's lowest-precedence root, so a project's
+        // copy or an unmarked `100x install` checkout still wins.
+        crate::bundled_skills::install();
         // Teach the installed pi's RPC mode the capabilities Orbit uses
         // (custom UI, quota, auth) before spawning it. Best-effort and cached
         // across launches; see `rpc_patches`.
@@ -4291,8 +4295,8 @@ pub(super) fn project_delete_refusal(
     if target.components().count() < 2 || target.parent().is_none() {
         return Some(ProjectDeleteRefusal::Root);
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home = sessions::canonical_workspace_path(Path::new(&home));
+    if let Some(home) = crate::platform::home_dir_opt() {
+        let home = sessions::canonical_workspace_path(&home);
         if target == home {
             return Some(ProjectDeleteRefusal::Home);
         }
@@ -4825,8 +4829,8 @@ mod ask;
 mod auth_prompt;
 mod bug_report_ui;
 mod capabilities_ui;
-mod computer_hud;
 mod composer_ops;
+mod computer_hud;
 mod dialogs;
 mod events;
 pub(crate) mod format;

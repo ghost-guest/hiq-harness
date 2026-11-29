@@ -80,10 +80,7 @@ impl TrustView {
                     .map(|class| TrustClassView {
                         id: text(class, "id"),
                         label: text(class, "label"),
-                        level: class
-                            .get("ceiling")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u8,
+                        level: class.get("ceiling").and_then(Value::as_u64).unwrap_or(0) as u8,
                         approvals: class
                             .get("approvals")
                             .and_then(Value::as_array)
@@ -168,10 +165,7 @@ impl RoutineScheduleKind {
     }
 
     fn next(self) -> Self {
-        let index = Self::ALL
-            .iter()
-            .position(|kind| *kind == self)
-            .unwrap_or(0);
+        let index = Self::ALL.iter().position(|kind| *kind == self).unwrap_or(0);
         Self::ALL[(index + 1) % Self::ALL.len()]
     }
 
@@ -370,12 +364,7 @@ impl GovernanceUi {
     }
 }
 
-const VERDICTS: [&str; 4] = [
-    "verified-local",
-    "review-required",
-    "blocked",
-    "incomplete",
-];
+const VERDICTS: [&str; 4] = ["verified-local", "review-required", "blocked", "incomplete"];
 
 impl OrbitApp {
     pub(super) fn refresh_trust(&mut self, cx: &mut Context<Self>) {
@@ -414,12 +403,12 @@ impl OrbitApp {
         let cwd = self.workspace_dir();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    capabilities_ui::bridge_call("routine.list", json!({"cwd": cwd}))
-                })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        capabilities_ui::bridge_call("routine.list", json!({"cwd": cwd}))
+                    })
+                    .await;
             let _ = this.update(cx, |app, cx| {
                 app.governance.routines.loading = false;
                 match result {
@@ -518,7 +507,9 @@ impl OrbitApp {
                     .trust
                     .snapshot
                     .as_ref()
-                    .and_then(|snapshot| snapshot.classes.iter().find(|class| class.id == task_class))
+                    .and_then(|snapshot| {
+                        snapshot.classes.iter().find(|class| class.id == task_class)
+                    })
                     .map(|class| class.level)
                     .unwrap_or(0);
                 let next = current.saturating_add(1);
@@ -560,7 +551,9 @@ impl OrbitApp {
                     .trust
                     .snapshot
                     .as_ref()
-                    .and_then(|snapshot| snapshot.classes.iter().find(|class| class.id == task_class))
+                    .and_then(|snapshot| {
+                        snapshot.classes.iter().find(|class| class.id == task_class)
+                    })
                     .map(|class| class.level)
                     .unwrap_or(0);
                 if task_class.is_empty() || reason.is_empty() {
@@ -666,9 +659,12 @@ impl OrbitApp {
                     cx.notify();
                     return;
                 }
-                let schedule = match self.governance.routines.schedule_kind.value(
-                    &self.governance.routines.cron.read(cx).text(),
-                ) {
+                let schedule = match self
+                    .governance
+                    .routines
+                    .schedule_kind
+                    .value(&self.governance.routines.cron.read(cx).text())
+                {
                     Ok(schedule) => schedule,
                     Err(error) => {
                         self.toast_warning(error);
@@ -828,20 +824,22 @@ impl OrbitApp {
         ));
 
         let mut promote_rows = Vec::new();
-        promote_rows.push(self.setting_row(
-            theme,
-            "任务类",
-            Some("填写要晋升或降级的任务类 id"),
-            None,
-            Some(
-                TextField::new(
-                    self.governance.trust.selected_class.clone(),
-                    theme.background,
-                )
-                .render(&theme)
-                .into_any_element(),
+        promote_rows.push(
+            self.setting_row(
+                theme,
+                "任务类",
+                Some("填写要晋升或降级的任务类 id"),
+                None,
+                Some(
+                    TextField::new(
+                        self.governance.trust.selected_class.clone(),
+                        theme.background,
+                    )
+                    .render(&theme)
+                    .into_any_element(),
+                ),
             ),
-        ));
+        );
         for (index, input) in self.governance.trust.answers.iter().enumerate() {
             promote_rows.push(
                 FormRow::new(
@@ -857,9 +855,12 @@ impl OrbitApp {
         promote_rows.push(
             FormRow::new(
                 "晋升理由（可留空）",
-                TextField::new(self.governance.trust.promote_reason.clone(), theme.background)
-                    .multiline(gpui::px(44.))
-                    .render(&theme),
+                TextField::new(
+                    self.governance.trust.promote_reason.clone(),
+                    theme.background,
+                )
+                .multiline(gpui::px(44.))
+                .render(&theme),
             )
             .render(&theme)
             .into_any_element(),
@@ -887,7 +888,9 @@ impl OrbitApp {
                             div()
                                 .text_size(TextSize::Small.px(&theme))
                                 .text_color(theme.text_secondary)
-                                .child("允许 routine / 自动执行前必须明确确认；确认只对本次晋升有效。"),
+                                .child(
+                                    "允许 routine / 自动执行前必须明确确认；确认只对本次晋升有效。",
+                                ),
                         ),
                 )
                 .child(self.governance_button(
@@ -932,9 +935,12 @@ impl OrbitApp {
         promote_rows.push(
             FormRow::new(
                 "降级原因（降级时必填）",
-                TextField::new(self.governance.trust.demote_reason.clone(), theme.background)
-                    .multiline(gpui::px(44.))
-                    .render(&theme),
+                TextField::new(
+                    self.governance.trust.demote_reason.clone(),
+                    theme.background,
+                )
+                .multiline(gpui::px(44.))
+                .render(&theme),
             )
             .render(&theme)
             .into_any_element(),
@@ -949,10 +955,18 @@ impl OrbitApp {
         let mut evidence_rows: Vec<AnyElement> = Vec::new();
         for (label, input, lines) in [
             ("Claim", &self.governance.trust.evidence_claim, 2),
-            ("命令（每行一条）", &self.governance.trust.evidence_commands, 4),
+            (
+                "命令（每行一条）",
+                &self.governance.trust.evidence_commands,
+                4,
+            ),
             ("环境", &self.governance.trust.evidence_environment, 1),
             ("结果", &self.governance.trust.evidence_result, 3),
-            ("跳过的检查（每行一条）", &self.governance.trust.evidence_skipped, 2),
+            (
+                "跳过的检查（每行一条）",
+                &self.governance.trust.evidence_skipped,
+                2,
+            ),
             ("Revision", &self.governance.trust.evidence_revision, 1),
         ] {
             evidence_rows.push(
@@ -1083,7 +1097,13 @@ impl OrbitApp {
     }
 
     fn trust_ledger_section(&self, snapshot: &TrustView, theme: Theme) -> AnyElement {
-        let mut entries = snapshot.ledger.iter().rev().take(20).cloned().collect::<Vec<_>>();
+        let mut entries = snapshot
+            .ledger
+            .iter()
+            .rev()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>();
         if entries.is_empty() {
             entries.push(LedgerView {
                 title: "还没有记录".into(),
@@ -1141,11 +1161,7 @@ impl OrbitApp {
         )
     }
 
-    pub(super) fn routines_rows(
-        &self,
-        theme: Theme,
-        this: Entity<OrbitApp>,
-    ) -> Vec<AnyElement> {
+    pub(super) fn routines_rows(&self, theme: Theme, this: Entity<OrbitApp>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
         if let Some(error) = &self.governance.routines.error {
             rows.push(self.provider_error_card(theme, "Routine 读取失败", error));
@@ -1163,8 +1179,11 @@ impl OrbitApp {
         form_rows.push(
             FormRow::new(
                 "任务类（必须已到 L6）",
-                TextField::new(self.governance.routines.task_class.clone(), theme.background)
-                    .render(&theme),
+                TextField::new(
+                    self.governance.routines.task_class.clone(),
+                    theme.background,
+                )
+                .render(&theme),
             )
             .render(&theme)
             .into_any_element(),
@@ -1297,9 +1316,7 @@ impl OrbitApp {
                     false,
                     theme,
                     this.clone(),
-                    GovernanceAction::RoutineRun {
-                        id: job.id.clone(),
-                    },
+                    GovernanceAction::RoutineRun { id: job.id.clone() },
                 ))
                 .child(self.governance_button(
                     format!("routine-history-{}", job.id),
@@ -1307,9 +1324,7 @@ impl OrbitApp {
                     false,
                     theme,
                     this.clone(),
-                    GovernanceAction::RoutineHistory {
-                        id: job.id.clone(),
-                    },
+                    GovernanceAction::RoutineHistory { id: job.id.clone() },
                 ))
                 .child(self.governance_button(
                     format!("routine-delete-{}", job.id),
@@ -1317,9 +1332,7 @@ impl OrbitApp {
                     false,
                     theme,
                     this.clone(),
-                    GovernanceAction::RoutineDelete {
-                        id: job.id.clone(),
-                    },
+                    GovernanceAction::RoutineDelete { id: job.id.clone() },
                 ))
                 .into_any_element();
             job_rows.push(self.setting_row(
@@ -1397,7 +1410,9 @@ impl OrbitApp {
             .size(ButtonSize::Medium)
             .label(label)
             .on_mouse_up(&theme, move |_, _, cx| {
-                this.update(cx, |app, cx| app.apply_governance_action(action.clone(), cx));
+                this.update(cx, |app, cx| {
+                    app.apply_governance_action(action.clone(), cx)
+                });
             })
             .into_any_element()
     }
@@ -1435,10 +1450,7 @@ fn parse_routines(value: &Value) -> Vec<RoutineView> {
                     RoutineView {
                         id: text(job, "id"),
                         name: text(job, "name"),
-                        enabled: job
-                            .get("enabled")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                        enabled: job.get("enabled").and_then(Value::as_bool).unwrap_or(false),
                         schedule: schedule_label(job.get("schedule")),
                         prompt: text(job, "prompt"),
                         next_window: job
@@ -1494,9 +1506,7 @@ mod tests {
             );
         }
         assert!(RoutineScheduleKind::Custom.value("").is_err());
-        assert!(RoutineScheduleKind::Custom
-            .value("*/15 * * * *")
-            .is_ok());
+        assert!(RoutineScheduleKind::Custom.value("*/15 * * * *").is_ok());
     }
 
     #[test]

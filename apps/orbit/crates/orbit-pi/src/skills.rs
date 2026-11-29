@@ -506,16 +506,16 @@ pub(crate) fn format_size(bytes: u64) -> String {
 }
 
 #[derive(Debug, Default)]
-struct Frontmatter {
-    name: Option<String>,
-    description: Option<String>,
-    disable_model_invocation: bool,
+pub(crate) struct Frontmatter {
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) disable_model_invocation: bool,
 }
 
 /// Parse the leading `---` YAML block for the three keys pi reads. A real
 /// YAML parser is overkill: skill frontmatter is flat scalars, and anything
 /// more exotic is left to pi where it matters.
-fn parse_frontmatter(content: &str) -> Frontmatter {
+pub(crate) fn parse_frontmatter(content: &str) -> Frontmatter {
     let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
     let mut frontmatter = Frontmatter::default();
     if !normalized.starts_with("---") {

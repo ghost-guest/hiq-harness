@@ -12,6 +12,7 @@
 use std::{
     collections::HashMap,
     path::Path,
+    process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -22,10 +23,12 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, oneshot, Mutex},
 };
+
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
 enum Reply {
     Ok(Value),
@@ -44,6 +47,8 @@ pub struct DimClient {
     next_id: Arc<AtomicU64>,
     server_version: Arc<Mutex<Option<String>>>,
     timeout: Duration,
+    #[cfg(windows)]
+    _bridge: Arc<Mutex<tokio::process::Child>>,
 }
 
 impl DimClient {
@@ -52,10 +57,76 @@ impl DimClient {
         client_name: &str,
         timeout: Duration,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Incoming>)> {
-        let stream = UnixStream::connect(socket)
-            .await
-            .with_context(|| format!("connect Dim socket {}", socket.display()))?;
-        let (read_half, mut write_half) = stream.into_split();
+        #[cfg(unix)]
+        let (read_half, mut write_half): (
+            Box<dyn AsyncRead + Unpin + Send>,
+            Box<dyn AsyncWrite + Unpin + Send>,
+        ) = {
+            let stream = UnixStream::connect(socket)
+                .await
+                .with_context(|| format!("connect Dim socket {}", socket.display()))?;
+            let (read, write) = tokio::io::split(stream);
+            (Box::new(read), Box::new(write))
+        };
+
+        #[cfg(windows)]
+        let (read_half, mut write_half, bridge): (
+            Box<dyn AsyncRead + Unpin + Send>,
+            Box<dyn AsyncWrite + Unpin + Send>,
+            tokio::process::Child,
+        ) = {
+            let mut bridge = tokio::process::Command::new(default_dim_bin()?)
+                .arg("app-server")
+                .arg("--connect-pipe")
+                .arg(socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .with_context(|| format!("start Dim pipe bridge {}", socket.display()))?;
+            let mut readiness = BufReader::new(
+                bridge
+                    .stderr
+                    .take()
+                    .ok_or_else(|| anyhow!("Dim pipe bridge has no stderr"))?,
+            );
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), readiness.read_line(&mut line))
+                .await
+                .map_err(|_| anyhow!("Dim pipe authentication timed out"))??;
+            #[derive(serde::Deserialize)]
+            struct Ready {
+                status: String,
+                code: Option<String>,
+            }
+            let ready: Ready = serde_json::from_str(line.trim())
+                .map_err(|_| anyhow!("Dim pipe bridge returned an invalid readiness frame"))?;
+            if ready.status != "ready" {
+                return Err(anyhow!(
+                    "Dim pipe authentication failed{}",
+                    ready
+                        .code
+                        .map(|code| format!(" ({code})"))
+                        .unwrap_or_default()
+                ));
+            }
+            (
+                Box::new(
+                    bridge
+                        .stdout
+                        .take()
+                        .ok_or_else(|| anyhow!("Dim pipe bridge has no stdout"))?,
+                ),
+                Box::new(
+                    bridge
+                        .stdin
+                        .take()
+                        .ok_or_else(|| anyhow!("Dim pipe bridge has no stdin"))?,
+                ),
+                bridge,
+            )
+        };
         let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Value>();
         let (incoming, incoming_rx) = mpsc::unbounded_channel::<Incoming>();
         let writer_incoming = incoming.clone();
@@ -127,6 +198,8 @@ impl DimClient {
             next_id: Arc::new(AtomicU64::new(1)),
             server_version: Arc::new(Mutex::new(None)),
             timeout,
+            #[cfg(windows)]
+            _bridge: Arc::new(Mutex::new(bridge)),
         };
         client.hello(client_name).await?;
         Ok((client, incoming_rx))
@@ -191,6 +264,57 @@ impl DimClient {
                 ))
             }
         }
+    }
+}
+
+/// Locate the `dimcode` executable used by the authenticated Windows pipe
+/// bridge. HIQ's packaged layout puts it beside the bridge under `bin/`.
+#[cfg(windows)]
+pub fn default_dim_bin() -> Result<std::path::PathBuf> {
+    if let Some(bin) = std::env::var_os("HIQ_DIM_BIN").map(std::path::PathBuf::from) {
+        if bin.is_file() {
+            return Ok(bin);
+        }
+    }
+    let executable = std::env::current_exe()?;
+    let dir = executable
+        .parent()
+        .ok_or_else(|| anyhow!("HIQ executable has no parent directory"))?;
+    let name = crate::executable_name("dimcode");
+    for candidate in [
+        dir.join(&name),
+        dir.join("../Resources/bin").join(&name),
+        dir.join("../../Resources/bin").join(&name),
+    ] {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    let found = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|directory| directory.join(&name))
+                .find(|path| path.is_file())
+        })
+        .ok_or_else(|| anyhow!("dimcode.exe not found; set HIQ_DIM_BIN"))?;
+    Ok(found)
+}
+
+/// Probe the endpoint without sending RPC bytes. On Windows each Dima client
+/// is a freshly spawned `--connect-pipe` bridge (the upstream `dim-client`
+/// contract); a failed bridge start means no daemon owns the pipe.
+pub async fn endpoint_ready(endpoint: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        UnixStream::connect(endpoint).await.is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(endpoint)
+            .is_ok()
     }
 }
 

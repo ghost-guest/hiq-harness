@@ -131,8 +131,8 @@ impl ProviderAccounts {
             Self::at(home)
         }
         #[cfg(not(test))]
-        match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            Some(home) => Self::at(PathBuf::from(home)),
+        match crate::platform::home_dir_opt() {
+            Some(home) => Self::at(home),
             None => Self {
                 home: PathBuf::new(),
                 load_error: Some("Cannot locate the account store".into()),

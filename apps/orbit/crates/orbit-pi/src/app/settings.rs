@@ -1251,10 +1251,9 @@ impl OrbitApp {
                 tr!("capabilities.external"),
                 tr!("capabilities.external_desc"),
             ),
-            SettingsSection::Routines => (
-                tr!("governance.routines"),
-                tr!("governance.routines_desc"),
-            ),
+            SettingsSection::Routines => {
+                (tr!("governance.routines"), tr!("governance.routines_desc"))
+            }
             SettingsSection::TrustLadder => (
                 tr!("governance.trust_ladder"),
                 tr!("governance.trust_ladder_desc"),

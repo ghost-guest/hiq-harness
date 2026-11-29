@@ -17,12 +17,14 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _},
     net::{SocketAddr, TcpStream},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
     time::Duration,
 };
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 
 use anyhow::{anyhow, Context, Result};
 use croner::Cron;
@@ -40,9 +42,9 @@ use hiq_capabilities::{
 use jiff::Timestamp;
 use orbit_dim_bridge::{
     access::AccessMode,
-    default_dim_root,
+    default_dim_endpoint, default_dim_root, dim_rpc,
     dim_rpc::{DimClient, Incoming},
-    dim_store, mcp_setup, session_store,
+    dim_store, executable_name, gateway_control_endpoint, mcp_setup, session_store,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -1143,7 +1145,7 @@ async fn main() -> Result<()> {
     // that here is part of the executable contract; without it the probe waits
     // forever on stdin and the window never appears.
     if args.iter().any(|arg| arg == "--version") {
-        println!("hiq-orbit-dim 0.2.21");
+        println!("hiq-orbit-dim {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -1166,9 +1168,7 @@ async fn main() -> Result<()> {
         eprintln!("hiq-orbit-dim: unsupported one-shot pi command: {args:?}");
         std::process::exit(2);
     }
-    let socket = env::var("HIQ_DIM_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_dim_root().join("daemon.sock"));
+    let socket = default_dim_endpoint();
     ensure_dim_daemon(&socket).await?;
     let timeout = env::var("HIQ_DIM_RPC_TIMEOUT_SECS")
         .ok()
@@ -1221,10 +1221,11 @@ fn discover_dim_bin(executable_dir: &Path) -> Option<PathBuf> {
     if let Some(bin) = env::var_os("HIQ_DIM_BIN").map(PathBuf::from) {
         return bin.is_file().then_some(bin);
     }
+    let name = executable_name("dimcode");
     for candidate in [
-        executable_dir.join("dimcode"),
-        executable_dir.join("../Resources/bin/dimcode"),
-        executable_dir.join("../../Resources/bin/dimcode"),
+        executable_dir.join(&name),
+        executable_dir.join("../Resources/bin").join(&name),
+        executable_dir.join("../../Resources/bin").join(&name),
     ] {
         if candidate.is_file() {
             return Some(candidate);
@@ -1246,10 +1247,11 @@ fn discover_sidecar(executable_dir: &Path, binary_name: &str) -> Option<PathBuf>
     {
         return bin.is_file().then_some(bin);
     }
+    let name = executable_name(binary_name);
     for candidate in [
-        executable_dir.join(binary_name),
-        executable_dir.join("../Resources/bin").join(binary_name),
-        executable_dir.join("../../Resources/bin").join(binary_name),
+        executable_dir.join(&name),
+        executable_dir.join("../Resources/bin").join(&name),
+        executable_dir.join("../../Resources/bin").join(&name),
     ] {
         if candidate.is_file() {
             return Some(candidate);
@@ -1630,10 +1632,34 @@ async fn wait_port_closed(port: u16) {
 }
 
 fn kill_pid(pid: u64) {
-    let _ = Command::new("/bin/kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status();
+    terminate_pid(pid as u32, false);
+}
+
+fn terminate_pid(pid: u32, force: bool) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let signal = if force { "-KILL" } else { "-TERM" };
+        let _ = Command::new("/bin/kill")
+            .arg(signal)
+            .arg(pid.to_string())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("taskkill");
+        command.args(["/PID", &pid.to_string(), "/T"]);
+        if force {
+            command.arg("/F");
+        }
+        let _ = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Start Dima's App Server before opening the bridge connection. The packaged
@@ -1692,7 +1718,7 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
         ));
     }
 
-    if tokio::net::UnixStream::connect(socket).await.is_ok() {
+    if dim_rpc::endpoint_ready(socket).await {
         // A staged HIQ update lives at a stable launcher path. If that path now
         // names a different Dima version than the daemon serving the old inode,
         // ask the daemon to leave only when it is idle. This is the contract
@@ -1714,7 +1740,7 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
                 }
             }
         }
-        if tokio::net::UnixStream::connect(socket).await.is_ok() {
+        if dim_rpc::endpoint_ready(socket).await {
             let recorded = fs::read_to_string(&identity_path).unwrap_or_default();
             if recorded.trim() != identity.trim() {
                 match stop_daemon_if_idle(socket).await {
@@ -1735,7 +1761,7 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
                 }
             }
         }
-        if tokio::net::UnixStream::connect(socket).await.is_ok() {
+        if dim_rpc::endpoint_ready(socket).await {
             if let Some(shell) = &rtk_shell {
                 write_exec_shell_config(&home, shell)?;
             }
@@ -1760,11 +1786,11 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
     if let Some(shell) = &rtk_shell {
         write_exec_shell_config(&home, shell)?;
     }
-    if let Some(parent) = socket.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create Dima socket directory {}", parent.display()))?;
-        #[cfg(unix)]
-        {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = socket.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create Dima socket directory {}", parent.display()))?;
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
                 .with_context(|| format!("restrict Dima socket directory {}", parent.display()))?;
@@ -1789,9 +1815,12 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
         .arg("--model-config")
         .arg(&model_config)
         .arg("--home")
-        .arg(&home)
-        .arg("--unix")
-        .arg(socket)
+        .arg(&home);
+    #[cfg(unix)]
+    command.arg("--unix").arg(socket);
+    #[cfg(windows)]
+    command.arg("--pipe").arg(socket);
+    command
         .arg("--no-ws")
         .env("DIM_USER_AGENT", &user_agent)
         .stdin(Stdio::null())
@@ -1807,7 +1836,7 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
     let mut child = child;
     loop {
-        if tokio::net::UnixStream::connect(socket).await.is_ok() {
+        if dim_rpc::endpoint_ready(socket).await {
             let _ = fs::write(&identity_path, format!("{identity}\n"));
             return Ok(());
         }
@@ -1904,7 +1933,7 @@ async fn stop_daemon_if_idle(socket: &Path) -> Result<()> {
         }
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while tokio::net::UnixStream::connect(socket).await.is_ok() {
+    while dim_rpc::endpoint_ready(socket).await {
         if tokio::time::Instant::now() >= deadline {
             return Err(anyhow!(
                 "idle Dima daemon accepted shutdown but did not close {}",
@@ -2824,10 +2853,11 @@ fn discover_agent_desktop() -> Option<PathBuf> {
         }
     }
     let executable_dir = env::current_exe().ok()?.parent()?.to_path_buf();
+    let name = executable_name("agent-desktop");
     for candidate in [
-        executable_dir.join("agent-desktop"),
-        executable_dir.join("../Resources/bin/agent-desktop"),
-        executable_dir.join("../../Resources/bin/agent-desktop"),
+        executable_dir.join(&name),
+        executable_dir.join("../Resources/bin").join(&name),
+        executable_dir.join("../../Resources/bin").join(&name),
     ] {
         if candidate.is_file() {
             return Some(candidate);
@@ -2835,7 +2865,7 @@ fn discover_agent_desktop() -> Option<PathBuf> {
     }
     env::var_os("PATH").and_then(|paths| {
         env::split_paths(&paths)
-            .map(|dir| dir.join("agent-desktop"))
+            .map(|dir| dir.join(&name))
             .find(|path| path.is_file())
     })
 }
@@ -3091,9 +3121,7 @@ fn mobile_stop() -> Result<Value> {
         .and_then(|value| value.get("pid").and_then(Value::as_u64))
         .unwrap_or(0) as u32;
     if pid > 0 && pid_alive(pid) {
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+        terminate_pid(pid, false);
         for _ in 0..20 {
             if !pid_alive(pid) {
                 break;
@@ -3101,14 +3129,13 @@ fn mobile_stop() -> Result<Value> {
             std::thread::sleep(Duration::from_millis(100));
         }
         if pid_alive(pid) {
-            let _ = Command::new("/bin/kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
+            terminate_pid(pid, true);
         }
     }
     let _ = fs::remove_file(gateway_state_path());
     let home = hiq_home().join("gateway");
-    let _ = fs::remove_file(home.join("control.sock"));
+    #[cfg(unix)]
+    let _ = fs::remove_file(gateway_control_endpoint(&home));
     let _ = fs::remove_file(home.join("relay-state.json"));
     Ok(json!({"stopped": pid}))
 }
@@ -3136,6 +3163,7 @@ fn mobile_decide(params: &Value) -> Result<Value> {
 /// The gateway owns the relay socket. The bridge stays a thin synchronous
 /// process, so it asks through the 0600 control socket instead of duplicating
 /// the connector state machine or opening a second owner connection.
+#[cfg(unix)]
 fn relay_control(mut request: Value) -> Result<Value> {
     let path = hiq_home().join("gateway").join("control.sock");
     let stream = UnixStream::connect(&path)
@@ -3148,6 +3176,53 @@ fn relay_control(mut request: Value) -> Result<Value> {
     }
     writeln!(writer, "{request}")?;
     writer.flush()?;
+    let mut reader = StdBufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Err(anyhow!("手机网关没有响应"));
+    }
+    let reply: Value = serde_json::from_str(line.trim())?;
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(anyhow!(
+            "{}",
+            reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("手机网关返回错误")
+        ));
+    }
+    Ok(reply.get("value").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(windows)]
+fn relay_control(request: Value) -> Result<Value> {
+    let path = gateway_control_endpoint(&hiq_home().join("gateway"));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(relay_control_pipe(&path, request));
+    });
+    match receiver.recv_timeout(Duration::from_secs(25)) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow!("手机网关控制通道响应超时")),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(anyhow!("手机网关控制通道已断开"))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn relay_control_pipe(path: &Path, mut request: Value) -> Result<Value> {
+    let mut stream = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("连接手机网关控制通道：{}", path.display()))?;
+    if !request.is_object() {
+        request = json!({"action": request});
+    }
+    writeln!(stream, "{request}")?;
+    stream.flush()?;
     let mut reader = StdBufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -3248,13 +3323,31 @@ fn apply_relay_config(params: &Value) -> Result<bool> {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    pid > 0
-        && Command::new("/bin/kill")
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("/bin/kill")
             .args(["-0", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        Command::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+            })
+    }
 }
 
 /// HIQ's official plugin package is `hiq-plugin.json` + a Rust/Go MCP stdio
@@ -3290,9 +3383,7 @@ fn emit_plugin_once(result: Result<Value>) -> Result<()> {
 }
 
 async fn mcp_client() -> Result<DimClient> {
-    let socket = env::var("HIQ_DIM_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_dim_root().join("daemon.sock"));
+    let socket = default_dim_endpoint();
     ensure_dim_daemon(&socket).await?;
     let (client, _incoming) =
         DimClient::connect(&socket, "hiq-mcp-cli", Duration::from_secs(300)).await?;
@@ -3300,9 +3391,7 @@ async fn mcp_client() -> Result<DimClient> {
 }
 
 async fn routine_client() -> Result<DimClient> {
-    let socket = env::var("HIQ_DIM_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_dim_root().join("daemon.sock"));
+    let socket = default_dim_endpoint();
     ensure_dim_daemon(&socket).await?;
     let (client, _incoming) =
         DimClient::connect(&socket, "hiq-routine-cli", Duration::from_secs(60)).await?;
@@ -3310,9 +3399,7 @@ async fn routine_client() -> Result<DimClient> {
 }
 
 async fn plugin_call(method: &str, params: Value) -> Result<Value> {
-    let socket = env::var("HIQ_DIM_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_dim_root().join("daemon.sock"));
+    let socket = default_dim_endpoint();
     ensure_dim_daemon(&socket).await?;
     let (client, _incoming) =
         DimClient::connect(&socket, "hiq-plugin-cli", Duration::from_secs(300)).await?;
@@ -3551,9 +3638,7 @@ async fn mcp_call(method: &str, params: Value) -> Result<Value> {
 /// marker file makes the migration a one-shot even if the user later deletes
 /// every Dima server on purpose.
 async fn mcp_import_pi(cwd: Option<&str>) -> Result<Value> {
-    let home = env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("HOME is not set"))?;
+    let home = hiq_capabilities::user_home().ok_or_else(|| anyhow!("user home is not set"))?;
     let marker = home.join(".hiq").join("mcp-import-pi.json");
     if marker.is_file() {
         return Ok(json!({"imported": [], "skipped": "already imported"}));

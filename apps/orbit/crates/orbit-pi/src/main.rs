@@ -50,6 +50,7 @@ mod backdrop;
 mod branch_picker;
 mod bug_report;
 mod bundled_extensions;
+mod bundled_skills;
 mod checkpoint;
 mod command_palette;
 mod commands;

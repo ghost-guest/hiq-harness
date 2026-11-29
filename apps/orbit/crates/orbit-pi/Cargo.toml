@@ -1,6 +1,6 @@
 [package]
 name = "orbit-pi"
-version = "0.2.21"
+version = "0.2.22"
 description = "HIQ desktop workbench with the Dima coding agent"
 edition.workspace = true
 license.workspace = true
@@ -66,6 +66,11 @@ rusqlite = { version = "0.41", default-features = false, features = ["bundled"] 
 anyhow = { workspace = true }
 # Local-time formatting for response-footer timestamps
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Dima's npm payload is a `.tar.gz` on every platform. These were previously
+# gated to Unix because only the macOS updater existed; the Windows updater
+# uses the same verified extraction path.
+flate2 = "1"
+tar = "0.4"
 # base64 payloads for prompt image attachments
 base64 = "0.22"
 # Verify the SHA-512 `integrity` npm publishes for every Dima native tarball
@@ -175,10 +180,6 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 block2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
-# The Unix self-update unpacks a signed `.tar.gz` release beside the running
-# install before swapping it in.
-flate2 = "1"
-tar = "0.4"
 # Probe the parent process's liveness (`kill(pid, 0)`) while the update
 # helper waits for the app to finish quitting before it swaps directories.
 libc = "0.2"

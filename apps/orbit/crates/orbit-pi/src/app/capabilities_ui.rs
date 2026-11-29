@@ -1972,31 +1972,29 @@ impl OrbitApp {
                 CapabilityAction::OpenPermissions,
             ));
         }
-        let permission_row = |title: String,
-                              detail: String,
-                              state: PermissionState|
-         -> AnyElement {
-            let (dot, ink) = match state {
-                PermissionState::Granted => (theme.success, theme.text_secondary),
-                PermissionState::Denied => (theme.error, theme.error),
-                PermissionState::Unknown | PermissionState::NotRequired => {
-                    (theme.text_muted, theme.text_muted)
-                }
+        let permission_row =
+            |title: String, detail: String, state: PermissionState| -> AnyElement {
+                let (dot, ink) = match state {
+                    PermissionState::Granted => (theme.success, theme.text_secondary),
+                    PermissionState::Denied => (theme.error, theme.error),
+                    PermissionState::Unknown | PermissionState::NotRequired => {
+                        (theme.text_muted, theme.text_muted)
+                    }
+                };
+                let status = div()
+                    .flex()
+                    .items_center()
+                    .gap(DynamicSpacing::Base06.px(&theme))
+                    .child(div().size(px(7.)).rounded_full().bg(dot))
+                    .child(
+                        div()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(ink)
+                            .child(state.label()),
+                    )
+                    .into_any_element();
+                self.setting_row(theme, &title, Some(&detail), None, Some(status))
             };
-            let status = div()
-                .flex()
-                .items_center()
-                .gap(DynamicSpacing::Base06.px(&theme))
-                .child(div().size(px(7.)).rounded_full().bg(dot))
-                .child(
-                    div()
-                        .text_size(TextSize::Small.px(&theme))
-                        .text_color(ink)
-                        .child(state.label()),
-                )
-                .into_any_element();
-            self.setting_row(theme, &title, Some(&detail), None, Some(status))
-        };
         let detail = computer.detail();
         let mut rows = vec![self.setting_row(
             theme,
@@ -2022,11 +2020,7 @@ impl OrbitApp {
                 computer.automation,
             ));
         }
-        self.settings_section(
-            theme,
-            &computer.status_title(),
-            rows,
-        )
+        self.settings_section(theme, &computer.status_title(), rows)
     }
 
     fn browser_section(&self, snapshot: &CapabilitySnapshot, theme: Theme) -> AnyElement {

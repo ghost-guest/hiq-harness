@@ -29,7 +29,7 @@ pub fn sessions_dir() -> PathBuf {
     }
     let agent_dir = env::var_os("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".pi/agent")))
+        .or_else(|| hiq_capabilities::user_home().map(|home| home.join(".pi").join("agent")))
         .unwrap_or_else(|| PathBuf::from(".pi/agent"));
     agent_dir.join("sessions")
 }

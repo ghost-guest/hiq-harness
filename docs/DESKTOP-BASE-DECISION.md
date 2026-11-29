@@ -4,17 +4,18 @@
 > 当桌面层，把它的后端从 codewhale 换成 dim（`dim-client`）。**
 > 这条路是纯 Rust，不引入 webview/Node/TS，也不需要重写 25.5 万行界面。
 
-## 0. 基线锁定（2026-11-25）
+## 0. 基线锁定（2026-11-29）
 
 两边都按上游最新 `main` 固定，不再沿用本地旧改动：
 
 | 底座 | commit | 版本 / 时间 | 状态 |
 |---|---|---|---|
-| dim | `5ce5a58062a43aac38f226cd2a8410818e32c1ca` | `0.1.0-alpha.29`，2026-11-25 21:01 +0800 | `cargo build --locked -p dimcode` 通过；隔离 home 的 App Server 冒烟通过 |
+| dim | `e5007486934c27b9eca62b8684a077c7148834d5` | `0.1.0-alpha.30`，2026-11-28 23:08 +0800 | 官方 `dimcode-darwin-arm64` release 二进制 SHA256 校验通过；`--version` 为 `0.1.0-alpha.30` |
 | Orbit | `372d16efe71fb6f733b67aeb032a4ba6b51b8361` | `orbit-pi` / `orbit-rpc` `0.2.21` | 原装源码已覆盖 `apps/orbit`；`cargo build --workspace --locked` 通过 |
 
-dim 当前检出在 `/tmp/kh/dim-source-20261123`（`main`，已是最新 commit），
-尚未 vendored 进仓库；开始 `orbit-dim` 之前应把它固定到稳定路径（如 `vendor/dim`）。
+dim 本轮不再使用 `/tmp` 源码树；macOS 使用 `vendor/bin/dimcode` 的官方 release
+二进制，Windows 由 `scripts/bundle-windows.ps1` 从 npm `dimcode-windows-x64`
+拉取同一版本。
 
 本地对 `apps/orbit` 的旧二开已整体移除，替换前备份在
 `/tmp/orbit-backup-20261125-205437.tar.gz`（临时文件，不进入仓库）。

@@ -123,6 +123,13 @@ impl OrbitApp {
                         self.toast_info(tr!("updater_ui.orbit_is_up_to_date"));
                     }
                 }
+                UpdaterEvent::Installed { version } => {
+                    self.updater_status = UpdateStatus::Idle;
+                    self.updater_version = None;
+                    self.updater_notes = None;
+                    self.updater_dialog = None;
+                    self.toast_info(tr!("updater_ui.up_to_date_detail", version = version));
+                }
                 UpdaterEvent::Failed(error) => {
                     self.updater_status = UpdateStatus::Idle;
                     if matches!(self.updater_dialog, Some(UpdateDialog::Checking)) {

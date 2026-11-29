@@ -140,9 +140,7 @@ impl Render for ComputerHudView {
                         .flex()
                         .items_center()
                         .gap(DynamicSpacing::Base08.px(&theme))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                            window.start_window_move()
-                        })
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
                         .child(icon(
                             "icons/monitor.svg",
                             TextSize::Default.px(&theme),
@@ -173,13 +171,7 @@ impl Render for ComputerHudView {
                                         .child(subtitle),
                                 ),
                         )
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .rounded_full()
-                                .bg(dot)
-                                .flex_none(),
-                        ),
+                        .child(div().size(px(7.)).rounded_full().bg(dot).flex_none()),
                 )
                 .child(
                     div()
@@ -200,11 +192,7 @@ impl Render for ComputerHudView {
                                 .items_center()
                                 .justify_center()
                                 .gap(DynamicSpacing::Base06.px(&theme))
-                                .child(icon(
-                                    "icons/monitor.svg",
-                                    px(28.),
-                                    theme.text_disabled,
-                                ))
+                                .child(icon("icons/monitor.svg", px(28.), theme.text_disabled))
                                 .child(
                                     div()
                                         .text_size(TextSize::XSmall.px(&theme))
@@ -250,35 +238,32 @@ impl Render for ComputerHudView {
                                 .text_color(theme.text_muted)
                                 .child(tr!("computer_hud.footer")),
                         )
-                        .child(Button::new("computer-hud-stop", ButtonVariant::Danger)
-                            .size(ButtonSize::Default)
-                            .icon("icons/stop-square.svg")
-                            .label(stop_label)
-                            .loading(self.stopping)
-                            .on_click(&theme, move |_: &ClickEvent, _, cx: &mut App| {
-                                let _ = weak_view.update(cx, |view, cx| {
-                                    view.stopping = true;
-                                    cx.notify();
-                                });
-                                if let Some(app) = weak_app.as_ref().and_then(|app| app.upgrade()) {
-                                    let _ = app.update(cx, |app, cx| app.request_abort(cx));
-                                }
-                            })),
+                        .child(
+                            Button::new("computer-hud-stop", ButtonVariant::Danger)
+                                .size(ButtonSize::Default)
+                                .icon("icons/stop-square.svg")
+                                .label(stop_label)
+                                .loading(self.stopping)
+                                .on_click(&theme, move |_: &ClickEvent, _, cx: &mut App| {
+                                    let _ = weak_view.update(cx, |view, cx| {
+                                        view.stopping = true;
+                                        cx.notify();
+                                    });
+                                    if let Some(app) =
+                                        weak_app.as_ref().and_then(|app| app.upgrade())
+                                    {
+                                        let _ = app.update(cx, |app, cx| app.request_abort(cx));
+                                    }
+                                }),
+                        ),
                 ),
         )
     }
 }
 
 impl super::OrbitApp {
-    pub(super) fn on_computer_tool_start(
-        &mut self,
-        value: &Value,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tool_name) = value
-            .get("toolName")
-            .and_then(Value::as_str)
-        else {
+    pub(super) fn on_computer_tool_start(&mut self, value: &Value, cx: &mut Context<Self>) {
+        let Some(tool_name) = value.get("toolName").and_then(Value::as_str) else {
             return;
         };
         let tool = computer_tool(tool_name)
@@ -483,10 +468,8 @@ impl super::OrbitApp {
         };
         self.computer_hud.capture_in_flight = true;
         self.computer_hud.last_capture = Some(Instant::now());
-        let path = std::env::temp_dir().join(format!(
-            "hiq-computer-preview-{}.png",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hiq-computer-preview-{}.png", std::process::id()));
         let capture_path = path.clone();
         cx.spawn(async move |this, cx| {
             let capture = cx.background_executor().spawn(async move {
@@ -712,9 +695,7 @@ fn snapshot_identity(value: &Value) -> Option<(String, Option<String>)> {
 mod tests {
     use super::*;
     use crate::theme::{Theme, ThemeId};
-    use gpui::{
-        point, px, size, Bounds, TestAppContext, WindowBounds, WindowOptions,
-    };
+    use gpui::{point, px, size, Bounds, TestAppContext, WindowBounds, WindowOptions};
     use serde_json::json;
 
     #[test]

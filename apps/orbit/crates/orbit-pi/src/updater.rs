@@ -67,6 +67,9 @@ pub enum UpdaterEvent {
         total: u64,
     },
     UpToDate,
+    Installed {
+        version: String,
+    },
     Failed(String),
     #[cfg(unix)]
     QuitAndInstall,
@@ -413,7 +416,6 @@ impl Updater {
         }
     }
 
-    #[cfg(unix)]
     pub fn install_available_update(&self) -> bool {
         if self.status() != UpdateStatus::Ready {
             return false;
@@ -430,28 +432,54 @@ impl Updater {
             }
         }
         self.set_status(UpdateStatus::Updating);
-        if let Some(app) = current_app_bundle() {
-            if let Err(error) = relaunch_after_exit(&app) {
-                eprintln!("HIQ updater: could not schedule relaunch: {error:#}");
+        #[cfg(unix)]
+        {
+            if let Some(app) = current_app_bundle() {
+                if let Err(error) = relaunch_after_exit(&app) {
+                    eprintln!("HIQ updater: could not schedule relaunch: {error:#}");
+                }
+            }
+            let events = self.events.clone();
+            let spawned = std::thread::Builder::new()
+                .name("hiq-dima-update-handoff".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let _ = events.send(UpdaterEvent::QuitAndInstall);
+                });
+            if spawned.is_err() {
+                self.fail("could not start the Dima update handoff");
+                return false;
             }
         }
-        let events = self.events.clone();
-        let spawned = std::thread::Builder::new()
-            .name("hiq-dima-update-handoff".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = events.send(UpdaterEvent::QuitAndInstall);
-            });
-        if spawned.is_err() {
-            self.fail("could not start the Dima update handoff");
-            return false;
+        #[cfg(not(unix))]
+        {
+            let version = self
+                .staged
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .map(|update| update.version.clone());
+            if let Some(version) = version {
+                *self
+                    .staged
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                *self
+                    .offer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                *self
+                    .current_version
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(version.clone());
+                self.set_status(UpdateStatus::Idle);
+                let _ = self.events.send(UpdaterEvent::Installed { version });
+            } else {
+                self.fail("staged Dima update is missing");
+                return false;
+            }
         }
         true
-    }
-
-    #[cfg(not(unix))]
-    pub fn install_available_update(&self) -> bool {
-        false
     }
 
     fn set_status(&self, next: UpdateStatus) {
@@ -508,13 +536,21 @@ fn update_root() -> Option<PathBuf> {
     if let Some(root) = std::env::var_os("HIQ_DIMA_UPDATE_ROOT") {
         return Some(PathBuf::from(root));
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
     #[cfg(target_os = "macos")]
     {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
         Some(home.join("Library/Application Support/Dima/updates"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     {
+        let root = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)?;
+        Some(root.join("HIQ").join("dima").join("updates"))
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
         Some(
             std::env::var_os("XDG_STATE_HOME")
                 .map(PathBuf::from)
@@ -531,23 +567,36 @@ fn discover_current_binary() -> Option<PathBuf> {
         }
     }
     if let Some(root) = update_root() {
-        let managed = root.join("current/bin/dimcode");
+        let managed = dim_binary_path(&root.join("current"));
         if managed.is_file() {
             return Some(managed);
         }
     }
     let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
     let dir = executable.parent()?;
+    let name = dim_binary_name();
     for candidate in [
-        dir.join("dimcode"),
-        dir.join("../Resources/bin/dimcode"),
-        dir.join("../../Resources/bin/dimcode"),
+        dir.join(name),
+        dir.join("../Resources/bin").join(name),
+        dir.join("../../Resources/bin").join(name),
     ] {
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     None
+}
+
+fn dim_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "dimcode.exe"
+    } else {
+        "dimcode"
+    }
+}
+
+fn dim_binary_path(root: &Path) -> PathBuf {
+    root.join("bin").join(dim_binary_name())
 }
 
 fn preference_path() -> PathBuf {
@@ -835,8 +884,9 @@ fn stage_and_activate(
     validate_version(&offer.version)?;
     let versions = install_root.join("versions");
     let final_dir = versions.join(&offer.version);
-    if final_dir.join("bin/dimcode").is_file()
-        && probe_binary_version(&final_dir.join("bin/dimcode"))
+    let final_binary = dim_binary_path(&final_dir);
+    if final_binary.is_file()
+        && probe_binary_version(&final_binary)
             .is_some_and(|version| same_version(&version, &offer.version))
     {
         activate(install_root, &offer.version, &final_dir)?;
@@ -858,7 +908,7 @@ fn stage_and_activate(
         verify_integrity(&archive, &offer.integrity)?;
         fs::create_dir_all(&package_dir)?;
         extract_package(&archive, &package_dir)?;
-        let binary = package_dir.join("bin/dimcode");
+        let binary = dim_binary_path(&package_dir);
         let staged_version = probe_binary_version(&binary)
             .ok_or_else(|| anyhow!("staged Dima binary does not answer --version"))?;
         if !same_version(&staged_version, &offer.version) {
@@ -996,15 +1046,15 @@ fn extract_package(archive: &Path, destination: &Path) -> Result<()> {
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mut mode = entry.header().mode().unwrap_or(0o644) & 0o777;
-            if clean == Path::new("bin/dimcode") {
+            if clean == Path::new("bin").join(dim_binary_name()) {
                 mode |= 0o755;
             }
             fs::set_permissions(&output, fs::Permissions::from_mode(mode))?;
         }
     }
-    let binary = destination.join("bin/dimcode");
+    let binary = dim_binary_path(destination);
     if !binary.is_file() {
-        bail!("Dima tarball does not contain bin/dimcode");
+        bail!("Dima tarball does not contain bin/{}", dim_binary_name());
     }
     Ok(())
 }
@@ -1043,9 +1093,53 @@ fn activate(install_root: &Path, version: &str, directory: &Path) -> Result<()> 
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn activate(_install_root: &Path, _version: &str, _directory: &Path) -> Result<()> {
-    bail!("automatic Dima runtime switching is not implemented on this platform")
+#[cfg(windows)]
+fn activate(install_root: &Path, version: &str, directory: &Path) -> Result<()> {
+    validate_version(version)?;
+    let current = install_root.join("current");
+    let temporary = install_root.join(format!(".current-{}", unique_nonce()));
+    let backup = install_root.join(".current-backup");
+    let _ = fs::remove_dir_all(&temporary);
+    let _ = fs::remove_dir_all(&backup);
+
+    copy_tree(directory, &temporary).with_context(|| {
+        format!(
+            "stage Dima runtime {} at {}",
+            directory.display(),
+            temporary.display()
+        )
+    })?;
+    if current.exists() {
+        fs::rename(&current, &backup)
+            .with_context(|| format!("move old Dima runtime {}", current.display()))?;
+    }
+    if let Err(error) = fs::rename(&temporary, &current) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &current);
+        }
+        return Err(error)
+            .with_context(|| format!("switch Dima runtime to {}", directory.display()));
+    }
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)
+        .with_context(|| format!("read Dima runtime directory {}", source.display()))?
+    {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

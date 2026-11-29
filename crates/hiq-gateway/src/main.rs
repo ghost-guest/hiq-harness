@@ -213,8 +213,11 @@ async fn main() -> Result<()> {
     match relay::load_config(&relay_config_path) {
         Ok(Some(config)) => {
             let runtime = relay::spawn(config, state.clone(), app.clone(), &gateway_home);
-            if let Err(error) =
-                relay::spawn_control_socket(gateway_home.join("control.sock"), runtime).await
+            if let Err(error) = relay::spawn_control_socket(
+                orbit_dim_bridge::gateway_control_endpoint(&gateway_home),
+                runtime,
+            )
+            .await
             {
                 eprintln!("[hiq-gateway] relay control socket: {error:#}");
             }
@@ -877,7 +880,7 @@ fn parse_args() -> Result<(IpAddr, u16, PathBuf, PathBuf)> {
     let mut bind = IpAddr::from([0, 0, 0, 0]);
     let mut port = DEFAULT_PORT;
     let mut cwd = env::current_dir()?;
-    let mut socket = orbit_dim_bridge::default_dim_root().join("daemon.sock");
+    let mut socket = orbit_dim_bridge::default_dim_endpoint();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {

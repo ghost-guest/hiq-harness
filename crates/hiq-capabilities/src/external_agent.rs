@@ -474,34 +474,73 @@ fn adapter_command(
 }
 
 fn find_binary(name: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
-        .map(|directory| directory.join(name))
+        .map(|directory| directory.join(&name))
         .find(|candidate| candidate.is_file())
 }
 
 fn process_alive(pid: u32) -> bool {
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        Command::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+            })
+    }
 }
 
 fn signal_group(pid: u32, signal: &str) {
-    let group = format!("-{pid}");
-    let direct = pid.to_string();
-    let _ = Command::new("/bin/kill")
-        .args([format!("-{signal}"), group])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("/bin/kill")
-        .args([format!("-{signal}"), direct])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let group = format!("-{pid}");
+        let direct = pid.to_string();
+        let _ = Command::new("/bin/kill")
+            .args([format!("-{signal}"), group])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("/bin/kill")
+            .args([format!("-{signal}"), direct])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("taskkill");
+        command.args(["/PID", &pid.to_string(), "/T"]);
+        if signal == "KILL" {
+            command.arg("/F");
+        }
+        let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 }
 
 fn wait_for_agent_pid(task_dir: &Path, timeout: Duration) -> Result<u32, ExternalAgentError> {
@@ -543,10 +582,15 @@ fn find_runner_binary() -> Option<PathBuf> {
     }
     let executable = env::current_exe().ok()?;
     let directory = executable.parent()?;
+    let name = if cfg!(windows) {
+        "hiq-external-runner.exe"
+    } else {
+        "hiq-external-runner"
+    };
     for candidate in [
-        directory.join("hiq-external-runner"),
-        directory.join("../Resources/bin/hiq-external-runner"),
-        directory.join("../../Resources/bin/hiq-external-runner"),
+        directory.join(name),
+        directory.join("../Resources/bin").join(name),
+        directory.join("../../Resources/bin").join(name),
     ] {
         if candidate.is_file() {
             return Some(candidate);
@@ -554,7 +598,7 @@ fn find_runner_binary() -> Option<PathBuf> {
     }
     env::var_os("PATH").and_then(|paths| {
         env::split_paths(&paths)
-            .map(|dir| dir.join("hiq-external-runner"))
+            .map(|dir| dir.join(name))
             .find(|path| path.is_file())
     })
 }

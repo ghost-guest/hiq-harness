@@ -1,0 +1,17 @@
+[package]
+name = "hiq-desktop-launcher"
+version = "0.2.22"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Windows entry point for the packaged HIQ desktop app"
+
+[[bin]]
+name = "HIQ"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }

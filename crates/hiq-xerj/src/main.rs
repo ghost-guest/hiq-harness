@@ -82,18 +82,25 @@ fn locate_xerj() -> Result<PathBuf, String> {
     }
     if let Ok(executable) = env::current_exe() {
         if let Some(directory) = executable.parent() {
-            candidates.push(directory.join("xerj"));
-            candidates.push(directory.join("../Resources/bin/xerj"));
-            candidates.push(directory.join("../../Resources/bin/xerj"));
+            let name = if cfg!(windows) { "xerj.exe" } else { "xerj" };
+            candidates.push(directory.join(name));
+            candidates.push(directory.join("../Resources/bin").join(name));
+            candidates.push(directory.join("../../Resources/bin").join(name));
         }
     }
     if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("vendor/bin/xerj"));
-        candidates.push(cwd.join("plugins/hiq-xerj/bin/xerj"));
+        let name = if cfg!(windows) { "xerj.exe" } else { "xerj" };
+        candidates.push(cwd.join("vendor/bin").join(name));
+        candidates.push(cwd.join("plugins/hiq-xerj/bin").join(name));
     }
-    candidates.push(data_dir().join("bin/xerj"));
+    candidates.push(
+        data_dir()
+            .join("bin")
+            .join(if cfg!(windows) { "xerj.exe" } else { "xerj" }),
+    );
     if let Some(paths) = env::var_os("PATH") {
-        candidates.extend(env::split_paths(&paths).map(|directory| directory.join("xerj")));
+        let name = if cfg!(windows) { "xerj.exe" } else { "xerj" };
+        candidates.extend(env::split_paths(&paths).map(|directory| directory.join(name)));
     }
     candidates
         .into_iter()
@@ -116,10 +123,16 @@ fn data_dir() -> PathBuf {
     if let Some(home) = env::var_os("HIQ_HOME").map(PathBuf::from) {
         return home.join("xerj");
     }
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Library/Application Support/HIQ/xerj")
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        hiq_capabilities::user_home()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library/Application Support/HIQ/xerj")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        hiq_capabilities::hiq_home().join("xerj")
+    }
 }
 
 fn ensure_node(xerj: &Path, data_dir: &Path, requested_port: u16) -> Result<u16, String> {

@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
-use crate::dim_rpc::DimClient;
+use crate::{dim_rpc::DimClient, executable_name};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -305,10 +305,11 @@ fn discover_sidecar(executable_dir: &Path, binary_name: &str, env_name: &str) ->
     if let Some(bin) = env::var_os(env_name).map(PathBuf::from) {
         return bin.is_file().then_some(bin);
     }
+    let name = executable_name(binary_name);
     for candidate in [
-        executable_dir.join(binary_name),
-        executable_dir.join("../Resources/bin").join(binary_name),
-        executable_dir.join("../../Resources/bin").join(binary_name),
+        executable_dir.join(&name),
+        executable_dir.join("../Resources/bin").join(&name),
+        executable_dir.join("../../Resources/bin").join(&name),
     ] {
         if candidate.is_file() {
             return Some(candidate);
@@ -316,7 +317,7 @@ fn discover_sidecar(executable_dir: &Path, binary_name: &str, env_name: &str) ->
     }
     env::var_os("PATH").and_then(|paths| {
         env::split_paths(&paths)
-            .map(|dir| dir.join(binary_name))
+            .map(|dir| dir.join(&name))
             .find(|path| path.is_file())
     })
 }

@@ -998,20 +998,27 @@ pub fn home_dir() -> PathBuf {
 /// [`home_dir`] when the platform gives one. `None` keeps a caller that would
 /// *write* there from writing to a relative path instead.
 pub fn home_dir_opt() -> Option<PathBuf> {
-    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(home));
-    }
+    // Git Bash exports HOME as `/c/Users/name`, which is not a native Windows
+    // path. Prefer the profile variables there and keep HOME as the POSIX
+    // fallback for macOS/Linux.
+    #[cfg(windows)]
     if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(profile));
     }
-    match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
-        // `HOMEPATH` is root-relative (`\Users\name`), so `join` appends it to
-        // the drive rather than replacing it.
-        (Some(drive), Some(path)) if !drive.is_empty() && !path.is_empty() => {
-            Some(PathBuf::from(drive).join(path))
+    #[cfg(windows)]
+    {
+        match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+            // `HOMEPATH` is root-relative (`\Users\name`), so `join` appends it
+            // to the drive rather than replacing it.
+            (Some(drive), Some(path)) if !drive.is_empty() && !path.is_empty() => {
+                return Some(PathBuf::from(drive).join(path));
+            }
+            _ => {}
         }
-        _ => None,
     }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Platform-correct labels for the primary shortcut modifier.

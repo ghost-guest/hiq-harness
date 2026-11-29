@@ -3,7 +3,7 @@
 > **2026-11-25 基线重置（历史基线）**
 > `apps/orbit` 已整体替换为上游最新 `imrj05/orbit@372d16e`（`orbit-pi` /
 > `orbit-rpc` `0.2.21`），本地对 Orbit 的二开与 `harnessd` 接缝已全部移除；
-> dim 已更新到 `arcships/dim@5ce5a580`（`0.1.0-alpha.29`）。
+> dim 已更新到 `arcships/dim@e5007486`（`0.1.0-alpha.30`）。
 > 本文中所有 `0.2.20`、`bridge.rs`、旧 `harnessd` 接缝、旧打包脚本和旧测试数字
 > 都是**重置前的历史记录**，不再代表当前代码；当前集成基线见
 > `docs/DESKTOP-BASE-DECISION.md`。
@@ -12,6 +12,59 @@
 > `docs/KERNEL-STATUS.md`（1483 行施工日志，每条结论都带文件行号）、
 > `IMPLEMENTATION.md`（最初的需求文档）。
 > 这份交接的目的是：**你不用重新趟一遍，也不要推翻已经验证过的东西。**
+
+---
+
+## 2026-11-29：0.2.22 桌面发布收口（当前）
+
+这一轮把源码版本、安装版、DMG 和 Windows 构建入口统一到 **0.2.22**。
+
+### 已完成并验证
+
+- 安装版 `~/Applications/HIQ.app` 已由 `scripts/self-update.sh` 原子替换并重启；
+  `CFBundleShortVersionString = 0.2.22`，`codesign --verify --deep --strict`
+  通过。
+- 根 workspace `cargo test` 全通过；Orbit 桌面测试
+  **2426 passed / 0 failed / 5 ignored**；`harness selftest` 全通过；
+  Go 插件 `go vet ./... && go build ./...` 通过。
+- `scripts/self-update.sh` 的 packaged E2E 全通过：真实 Dima 模型、
+  Rust/Go 插件、XERJ、记忆、角色、浏览器、Computer Use 状态、手机网关、
+  自建中继和外部 Agent。
+- 生成并挂载验证 `dist/HIQ-0.2.22-aarch64.dmg`；DMG 内 `HIQ.app` 版本
+  0.2.22，包含 `Applications` 链接、LICENSE、NOTICE、README，
+  ad-hoc 签名完整性通过。SHA256：
+  `c29886097b995376abbac8de4193a0f96d0c1980cdf671d9b49be272a5f68fbc`。
+- Windows GNU 交叉编译检查通过：桌面层、bridge、gateway、relay、
+  MCP、XERJ、外部 Agent runner、desktop launcher 均无编译错误。
+- Dima 内核升级到官方 `0.1.0-alpha.30`（release tarball SHA256
+  `4cbe4552bd9cf8583a9177e8b58443d89a1a281ad125199ea8cf171de90662fe`，
+  `dimcode` 二进制 SHA256
+  `33b4be4cc6948894e6ff3b0c0c12836219eaa359cbccb688a5dff5cae190bd54`）。
+
+### Windows 收口
+
+- Windows 不走 Unix socket：Dima 使用 `\\.\pipe\hiq-dim`，gateway 控制面
+  使用 `\\.\pipe\hiq-gateway-control`，照 Dima 上游 `dim-client` 的
+  named-pipe 方案。
+- `crates/hiq-desktop-launcher` 生成用户可双击的 `HIQ.exe`，设置
+  `PI_BIN`、`HIQ_DIM_*`、MCP/XERJ/agent-desktop 路径后启动 `HIQApp.exe`。
+- Windows `HOME` 优先级已改为 `USERPROFILE` → `HOMEDRIVE+HOMEPATH` →
+  `HOME`，避免 Git Bash 的 `/c/Users/...` 被当成原生路径。
+- Windows Dima updater 已实现目录切换和完成事件；更新后 UI 回到 Idle 并
+  提示版本，下一次 bridge/daemon 启动使用新 runtime。
+- `scripts/bundle-windows.ps1` 修正了 `dima-bridge.exe` 的复制名；
+  `scripts/installer/hiq.iss` 限制为 x64，支持 Windows 10 1809+
+  （用户的 22H2 19045 在范围内）。
+- Windows 安装包与 zip 由 `.github/workflows/windows-release.yml` 在
+  `windows-2022` 原生 MSVC 环境构建；结果以 GitHub Actions 实际产物为准。
+
+### 发布边界
+
+- macOS DMG 只有 arm64，ad-hoc 签名，未 notarize。
+- Windows exe 未签名，SmartScreen 会警告；只支持 x64。
+- Windows RTK 只随包附带二进制，不启用 bash 包装器。
+- 100x 内置的是 13 个 skill，Node 100x CLI 仍需外部安装。
+- Windows GUI 仍需实体机器手测；CI 只能证明构建、打包和 Rust 编译通过。
 
 ---
 

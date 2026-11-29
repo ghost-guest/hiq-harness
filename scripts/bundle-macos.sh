@@ -165,9 +165,13 @@ cp "$RTK_SHELL_BIN" "$APP/Contents/Resources/bin/hiq-shell/bash"
 if [ -n "$RTK_BIN" ]; then
   cp "$RTK_BIN" "$APP/Contents/Resources/bin/rtk"
 fi
-if [ -f "$ROOT/vendor/licenses/rtk-LICENSE" ]; then
+if [ -d "$ROOT/vendor/licenses" ]; then
   mkdir -p "$APP/Contents/Resources/licenses"
-  cp "$ROOT/vendor/licenses/rtk-LICENSE" "$APP/Contents/Resources/licenses/rtk-LICENSE"
+  cp "$ROOT"/vendor/licenses/*-LICENSE "$APP/Contents/Resources/licenses/"
+  for notice in "$ROOT"/vendor/licenses/*-NOTICE; do
+    [ -e "$notice" ] || continue
+    cp "$notice" "$APP/Contents/Resources/licenses/"
+  done
 fi
 if [ -n "$XERJ_BIN" ]; then
   cp "$XERJ_BIN" "$APP/Contents/Resources/bin/xerj"

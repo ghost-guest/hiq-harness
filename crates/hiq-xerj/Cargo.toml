@@ -11,4 +11,5 @@ name = "hiq-xerj"
 path = "src/main.rs"
 
 [dependencies]
+hiq-capabilities = { path = "../hiq-capabilities" }
 serde_json.workspace = true

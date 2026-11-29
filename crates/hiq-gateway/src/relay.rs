@@ -39,9 +39,10 @@ use futures::{SinkExt, StreamExt};
 use harness_core::wire::{Envelope, EnvelopeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixListener,
     sync::{mpsc, oneshot, RwLock},
     time::{interval, timeout, MissedTickBehavior},
 };
@@ -224,6 +225,7 @@ pub fn spawn(
     runtime
 }
 
+#[cfg(unix)]
 pub async fn spawn_control_socket(path: PathBuf, runtime: Arc<RelayRuntime>) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -248,6 +250,48 @@ pub async fn spawn_control_socket(path: PathBuf, runtime: Arc<RelayRuntime>) -> 
             let runtime = runtime.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
+                let mut read = BufReader::new(read);
+                let mut line = String::new();
+                if read.read_line(&mut line).await.is_err() {
+                    return;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let response = handle_control(&runtime, request).await;
+                let _ = write.write_all(response.to_string().as_bytes()).await;
+                let _ = write.write_all(b"\n").await;
+            });
+        }
+    });
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn spawn_control_socket(path: PathBuf, runtime: Arc<RelayRuntime>) -> Result<()> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let name = path.to_string_lossy().into_owned();
+    if !name.starts_with(r"\\.\pipe\") {
+        return Err(anyhow!("Windows 控制通道必须是 \\\\.\\pipe\\ 名称：{name}"));
+    }
+    let mut server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&name)?;
+    tokio::spawn(async move {
+        loop {
+            if server.connect().await.is_err() {
+                break;
+            }
+            let connected = server;
+            server = match ServerOptions::new().create(&name) {
+                Ok(next) => next,
+                Err(error) => {
+                    eprintln!("[hiq-gateway] recreate control pipe: {error}");
+                    break;
+                }
+            };
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(connected);
                 let mut read = BufReader::new(read);
                 let mut line = String::new();
                 if read.read_line(&mut line).await.is_err() {

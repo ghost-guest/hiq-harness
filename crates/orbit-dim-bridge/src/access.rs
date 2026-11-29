@@ -47,8 +47,7 @@ impl AccessMode {
         env::var_os(ACCESS_FILE_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                env::var_os("HOME")
-                    .map(PathBuf::from)
+                hiq_capabilities::user_home()
                     .unwrap_or_else(|| PathBuf::from("."))
                     .join(".orbit-pi")
                     .join("access.json")

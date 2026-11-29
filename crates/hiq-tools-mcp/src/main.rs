@@ -631,10 +631,15 @@ fn find_agent_desktop() -> Option<PathBuf> {
     }
     if let Ok(executable) = env::current_exe() {
         if let Some(directory) = executable.parent() {
+            let name = if cfg!(windows) {
+                "agent-desktop.exe"
+            } else {
+                "agent-desktop"
+            };
             for candidate in [
-                directory.join("agent-desktop"),
-                directory.join("../Resources/bin/agent-desktop"),
-                directory.join("../../Resources/bin/agent-desktop"),
+                directory.join(name),
+                directory.join("../Resources/bin").join(name),
+                directory.join("../../Resources/bin").join(name),
             ] {
                 if candidate.is_file() {
                     return Some(candidate);
@@ -643,8 +648,13 @@ fn find_agent_desktop() -> Option<PathBuf> {
         }
     }
     let path = env::var_os("PATH")?;
+    let name = if cfg!(windows) {
+        "agent-desktop.exe"
+    } else {
+        "agent-desktop"
+    };
     env::split_paths(&path)
-        .map(|directory| directory.join("agent-desktop"))
+        .map(|directory| directory.join(name))
         .find(|candidate| candidate.is_file())
 }
 

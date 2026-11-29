@@ -462,9 +462,7 @@ fn default_data_dir() -> PathBuf {
     if let Ok(home) = env::var("HIQ_HOME") {
         return PathBuf::from(home).join("relay");
     }
-    PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()))
-        .join(".hiq")
-        .join("relay")
+    hiq_capabilities::hiq_home().join("relay")
 }
 
 const OFFLINE_PAGE: &str = r#"<!doctype html>

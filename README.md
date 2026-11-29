@@ -1,6 +1,7 @@
 # HIQ
 
-HIQ 是一个个人使用的桌面 Agent Harness：macOS 原生桌面层，Rust 内核，Go 插件。
+HIQ 是一个个人使用的桌面 Agent Harness：macOS 原生桌面层、Windows x64
+桌面版，Rust 内核，Go 插件。
 
 它把「能长期工作的 Agent」需要的几件事放在同一个进程边界里：
 
@@ -10,9 +11,28 @@ HIQ 是一个个人使用的桌面 Agent Harness：macOS 原生桌面层，Rust 
 - 手机作为同一会话的远程客户端；局域网直连，或通过自建中继公网访问
 
 详细设计、事故复盘和验收口径见 [`docs/HANDOFF.md`](docs/HANDOFF.md)，源码调研结论见
-[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。
+[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。0.2.22 的安装包、限制和校验和见
+[`docs/RELEASE-0.2.22.md`](docs/RELEASE-0.2.22.md)。
 
-## 快速开始
+## 下载安装
+
+从 [GitHub Releases](https://github.com/ghost-guest/hiq-harness/releases) 下载：
+
+- **macOS 13+（Apple Silicon）**：`HIQ-<version>-aarch64.dmg`
+- **Windows 10 1809+ / 11 x64**：`HIQ-<version>-x86_64-Setup.exe`
+  或免安装的 `HIQ-<version>-x86_64-pc-windows-msvc.zip`
+
+当前的 macOS DMG 使用 ad-hoc 签名，没有 Apple Developer ID 公证；Windows
+安装包也未做代码签名。首次启动时系统可能显示 Gatekeeper / SmartScreen
+警告，这是发布渠道的签名限制，不代表安装包损坏。校验和随每个 Release
+一起提供，下载后请先核对 SHA256。
+
+Windows 构建只支持 x64：不支持 ARM64、386、Linux 或 macOS Intel。Windows
+上的 RTK 命令过滤暂不启用（RTK 的 HIQ 接入依赖 bash 执行壳）；其他桌面能力
+按 macOS 同一套 Rust 内核和 Dima App Server 运行。模型服务需要在设置中配置
+可用的 OpenAI 兼容 Provider（例如本机 Magpie 或其他中转），安装包不内置密钥。
+
+## 从源码构建
 
 在 macOS 上构建、跑测试、打包、执行 packaged E2E，然后原子替换并重启安装版：
 
@@ -26,6 +46,16 @@ bash scripts/self-update.sh
 ```bash
 bash scripts/run-hiq.sh
 ```
+
+Windows x64 需要在 Windows + PowerShell 7、Node.js、Inno Setup 6 和 MSVC
+工具链环境执行：
+
+```powershell
+./scripts/bundle-windows.ps1
+```
+
+脚本会构建 Rust sidecar、下载并校验 Dima / XERJ / RTK / agent-desktop，
+生成 portable zip 与 Inno Setup 安装包。
 
 常用验证：
 
@@ -53,7 +83,12 @@ Rust 内核与 Dima App Server 之间。当前已接入：
   `~/Library/Application Support/HIQ/xerj`
 - **RTK 命令过滤**：内置 Apache-2.0 的 `rtk-oss`，在 Dima 的执行 shell 里透明
   改写 `git status`、`cargo test` 等命令，压缩工具输出；不新增 MCP 工具，也不
-  改工具定义。详见 [`docs/RTK-INTEGRATION.md`](docs/RTK-INTEGRATION.md)
+  改工具定义。Windows 当前只随包附带二进制，不启用 bash 包装器。详见
+  [`docs/RTK-INTEGRATION.md`](docs/RTK-INTEGRATION.md)
+- **100x Engineer Skills**：默认内置 MIT 许可的 13 个 `100x` skill
+  （规划、mockup、overnight、评审、属性验证、报告等），启动时落到
+  `~/.agents/skills`，不覆盖用户已安装的同名 skill。详见
+  [`docs/100X-BUNDLED-SKILL.md`](docs/100X-BUNDLED-SKILL.md)
 
 ## 手机互联
 
@@ -132,6 +167,8 @@ crates/
   hiq-capabilities/ 角色、记忆、能力快照
   hiq-xerj/          XERJ 的 Rust MCP launcher
   hiq-rtk-shell/     RTK 的透明 bash 包装器
+  hiq-desktop-launcher/ Windows 启动器与环境装配
+apps/orbit/           基于 Orbit 的 GPUI 桌面层（Rust）
 plugins/            Rust / Go 插件
 scripts/            构建、打包、E2E、自更新
 docs/               设计、证据、复盘和路线图
