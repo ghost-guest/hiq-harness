@@ -44,6 +44,20 @@ HIQ 内置 [`Asymptote-Labs/agent-beacon`](https://github.com/Asymptote-Labs/age
 6/6 PASS，包含打包、安装、重启和上述 Beacon E2E。完整依据见
 [`docs/BEACON-INTEGRATION.md`](BEACON-INTEGRATION.md)。
 
+发布产物：
+
+- macOS：`dist/HIQ-0.2.25-aarch64.dmg`，SHA256
+  `50e41b31a7d3d1f14cd216a925231add6caeca72f2c0e77347fae4377326a462`。
+- Windows CI：[run 46278356690](https://github.com/ghost-guest/hiq-harness/actions/runs/46278356690)，
+  head `c6a11be`，`windows-2022` 成功（25m28s）。
+- Windows 安装包：`HIQ-0.2.25-x86_64-Setup.exe`，SHA256
+  `7a06f34d754dffd3d4311a4a4e98e9bf6cb16710b9ca7a5f995e4d35c3c8163d`。
+- Windows 免安装包：`HIQ-0.2.25-x86_64-pc-windows-msvc.zip`，SHA256
+  `2d42d2591bb2f8d3213d98a3e10fbf840a328521d72b6c8cac502c678b414fd7`。
+- Windows artifact 已通过 ZIP CRC；免安装 zip 内确认
+  `bin/beacon.exe`、`bin/beacon-hooks.exe`、`bin/hiq-beacon.exe` 和
+  Beacon 许可证齐全。
+
 ---
 
 ## 2026-11-29：0.2.22 桌面发布收口（历史）

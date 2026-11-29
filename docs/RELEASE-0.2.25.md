@@ -19,8 +19,8 @@ DMG、Windows x64 安装包和免安装 zip 使用同一份 0.2.25 源码构建�
 | 文件 | SHA256 |
 |---|---|
 | `HIQ-0.2.25-aarch64.dmg` | `50e41b31a7d3d1f14cd216a925231add6caeca72f2c0e77347fae4377326a462` |
-| `HIQ-0.2.25-x86_64-Setup.exe` | Windows CI 完成后回填 |
-| `HIQ-0.2.25-x86_64-pc-windows-msvc.zip` | Windows CI 完成后回填 |
+| `HIQ-0.2.25-x86_64-Setup.exe` | `7a06f34d754dffd3d4311a4a4e98e9bf6cb16710b9ca7a5f995e4d35c3c8163d` |
+| `HIQ-0.2.25-x86_64-pc-windows-msvc.zip` | `2d42d2591bb2f8d3213d98a3e10fbf840a328521d72b6c8cac502c678b414fd7` |
 
 每个产物旁都有对应的 `.sha256` 文件。下载后先核对：
 
@@ -77,6 +77,12 @@ Get-FileHash -Algorithm SHA256 .\HIQ-0.2.25-x86_64-Setup.exe
   `codesign --verify --deep --strict` 通过。
 - DMG 挂载验证：版本 0.2.25、`Applications` 链接存在、三个 Beacon 二进制
   存在、codesign 完整性通过，SHA256 复核通过。
+- Windows CI：[run 46278356690](https://github.com/ghost-guest/hiq-harness/actions/runs/46278356690)
+  在 `windows-2022` 上成功（25m28s）。下载的 artifact 通过 ZIP CRC 校验；
+  免安装 zip 内已确认 `bin/beacon.exe`、`bin/beacon-hooks.exe`、
+  `bin/hiq-beacon.exe`、`licenses/beacon-LICENSE` 和
+  `licenses/beacon-NOTICE` 齐全，两个发布产物的 SHA256 与随附
+  `.sha256` 文件一致。
 
 ## 已知限制
 
