@@ -1,0 +1,21 @@
+{
+  "name": "hiq-beacon",
+  "version": "1.3.68",
+  "runtime": "go",
+  "entry": "bin/hiq-beacon",
+  "protocol": "mcp-stdio",
+  "tools": [
+    "search_activity",
+    "summarize_activity",
+    "get_activity_event",
+    "list_activity_filters",
+    "search_memory",
+    "get_memory",
+    "get_memory_context",
+    "intel_lookup",
+    "intel_get_artifact",
+    "intel_check",
+    "intel_check_installed"
+  ],
+  "permissions": []
+}

@@ -15,7 +15,38 @@
 
 ---
 
-## 2026-11-29：0.2.22 桌面发布收口（当前）
+## 2026-11-29：0.2.25 agent-beacon 集成（当前）
+
+HIQ 内置 [`Asymptote-Labs/agent-beacon`](https://github.com/Asymptote-Labs/agent-beacon)
+`v1.3.68`（commit `bb827b99d0ef6089db2e9d6b5c959ed426cc6dd8`，MIT）：
+
+- **Go 启动器**：`plugins/hiq-beacon/main.go` 只负责隔离 `HOME`、设置
+  `BEACON_ENDPOINT_LOG` / `BEACON_ENDPOINT_MODE` / `BEACON_TELEMETRY=0`，
+  然后原样启动上游 `beacon-hooks pi-event` 或 `beacon mcp serve`。
+- **Rust 事件适配**：`crates/orbit-dim-bridge/src/beacon.rs` 把 Dima 的
+  session/prompt/tool/message 生命周期翻译成 Beacon 已接受的 Pi-family
+  envelope；队列 256、单事件 2 秒超时、异步可丢失、fail-open。
+- **MCP**：`crates/orbit-dim-bridge/src/mcp_setup.rs` 用 Dima
+  `session.mcp_temporary` 按会话挂载 `hiq-beacon`，不写 system prompt，
+  不改项目 `.mcp.json`，不把 Beacon 工具塞进每一轮上下文。
+- **数据隔离**：只使用 `~/Library/Application Support/HIQ/beacon`（Windows
+  `%LOCALAPPDATA%\HIQ\beacon`），不读写用户已有的 `~/.beacon`；不启用
+  Beacon Cloud，不自动安装 Claude/Codex hooks。
+- **Skills**：内置上游 `beacon-memory-recall`、`beacon-memory-distill` 两个
+  MIT skill（15 个内置 skill，用户已有同名目录时不覆盖）。
+
+验收：`cargo test -q -p orbit-dim-bridge` 11+23 通过；
+`beacon-smoke.sh` 覆盖 hooks + 11 个 MCP 工具；新增
+`scripts/beacon-e2e.py` 在隔离 Dima daemon 中跑真实模型回合，实际调用
+`exec` 与 Beacon `get_memory_context`，并核对 runtime JSONL 的
+`session.started` / `prompt.submitted` / `tool.invoked` / `tool.completed` /
+`token.usage` / `session.ended`。`RUST_MIN_STACK=16777216 bash scripts/self-update.sh`
+6/6 PASS，包含打包、安装、重启和上述 Beacon E2E。完整依据见
+[`docs/BEACON-INTEGRATION.md`](BEACON-INTEGRATION.md)。
+
+---
+
+## 2026-11-29：0.2.22 桌面发布收口（历史）
 
 这一轮把源码版本、安装版、DMG 和 Windows 构建入口统一到 **0.2.22**。
 

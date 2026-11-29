@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 pub mod access;
+pub mod beacon;
 pub mod dim_rpc;
 pub mod dim_store;
 pub mod mcp_setup;

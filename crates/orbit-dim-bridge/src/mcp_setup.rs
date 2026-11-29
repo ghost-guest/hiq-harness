@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::task::JoinHandle;
 
-use crate::{dim_rpc::DimClient, executable_name};
+use crate::{beacon, dim_rpc::DimClient, executable_name};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,7 +40,7 @@ pub struct McpBinding {
     pub binding_id: String,
 }
 
-const SERVERS: [(&str, &str, &str, &str); 3] = [
+const SERVERS: [(&str, &str, &str, &str); 4] = [
     (
         "hiq-memory",
         "hiq-memory-mcp",
@@ -49,6 +49,7 @@ const SERVERS: [(&str, &str, &str, &str); 3] = [
     ),
     ("hiq-tools", "hiq-tools-mcp", "HIQ_TOOLS", "HIQ_TOOLS_MCP"),
     ("hiq-xerj", "hiq-xerj", "HIQ_XERJ", "HIQ_XERJ_LAUNCHER"),
+    ("hiq-beacon", "hiq-beacon", "HIQ_BEACON", "HIQ_BEACON"),
 ];
 
 /// Remove the legacy project entries from the session's view.
@@ -127,6 +128,9 @@ pub async fn attach(
         if id == "hiq-xerj" && !xerj_allowed_for_tools(allowed_tools) {
             continue;
         }
+        if id == "hiq-beacon" && !beacon_allowed_for_tools(allowed_tools) {
+            continue;
+        }
         if id == "hiq-xerj" && discover_sidecar(&executable_dir, "xerj", "HIQ_XERJ_BIN").is_none() {
             eprintln!("[hiq-mcp] xerj not found; hiq-xerj tools disabled");
             continue;
@@ -167,6 +171,30 @@ pub async fn attach(
             environment.insert(
                 "HIQ_XERJ_DATA_DIR".to_string(),
                 data_dir.to_string_lossy().into_owned(),
+            );
+        }
+        if id == "hiq-beacon" {
+            if let Some(upstream) = discover_sidecar(&executable_dir, "beacon", "HIQ_BEACON_BIN") {
+                environment.insert(
+                    "HIQ_BEACON_BIN".to_string(),
+                    upstream.to_string_lossy().into_owned(),
+                );
+            }
+            if let Some(hooks) =
+                discover_sidecar(&executable_dir, "beacon-hooks", "HIQ_BEACON_HOOKS")
+            {
+                environment.insert(
+                    "HIQ_BEACON_HOOKS".to_string(),
+                    hooks.to_string_lossy().into_owned(),
+                );
+            }
+            environment.insert(
+                "HIQ_BEACON_HOME".to_string(),
+                beacon::beacon_home().to_string_lossy().into_owned(),
+            );
+            environment.insert(
+                "HIQ_BEACON_LOG".to_string(),
+                beacon::log_path().to_string_lossy().into_owned(),
             );
         }
         servers.insert(
@@ -331,6 +359,37 @@ fn xerj_allowed_for_tools(allowed_tools: Option<&[String]>) -> bool {
     allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool.trim().starts_with("xerj_")))
 }
 
+/// Beacon's upstream MCP server has no per-tool filter environment. Mount it
+/// only when the role names a Beacon tool, so a restricted role without memory
+/// access cannot discover the server at all. A role that opts in receives
+/// the upstream server's full surface, including Intel, until Beacon exposes
+/// per-tool filtering.
+fn beacon_allowed_for_tools(allowed_tools: Option<&[String]>) -> bool {
+    const BEACON_TOOLS: [&str; 11] = [
+        "search_activity",
+        "summarize_activity",
+        "get_activity_event",
+        "list_activity_filters",
+        "search_memory",
+        "get_memory",
+        "get_memory_context",
+        "intel_lookup",
+        "intel_get_artifact",
+        "intel_check",
+        "intel_check_installed",
+    ];
+    allowed_tools.is_none_or(|tools| {
+        tools.iter().any(|tool| {
+            let tool = tool.trim();
+            let tool = ["mcp__beacon__", "mcp_hiq_beacon_", "mcp_beacon_"]
+                .iter()
+                .find_map(|prefix| tool.strip_prefix(prefix))
+                .unwrap_or(tool);
+            tool.starts_with("beacon_") || BEACON_TOOLS.contains(&tool)
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +444,32 @@ mod tests {
         assert!(xerj_allowed_for_tools(Some(&[
             "desktop_snapshot".to_string(),
             "xerj_search".to_string(),
+        ])));
+    }
+
+    #[test]
+    fn beacon_is_only_mounted_when_the_role_opts_in() {
+        assert!(beacon_allowed_for_tools(None));
+        assert!(!beacon_allowed_for_tools(Some(&[])));
+        assert!(!beacon_allowed_for_tools(Some(&[
+            "desktop_snapshot".to_string(),
+            "memory_search".to_string(),
+        ])));
+        assert!(beacon_allowed_for_tools(Some(&[
+            "desktop_snapshot".to_string(),
+            "get_memory_context".to_string(),
+        ])));
+        assert!(beacon_allowed_for_tools(Some(&[
+            "beacon_memory_search".to_string(),
+        ])));
+        assert!(beacon_allowed_for_tools(Some(&[
+            "mcp__beacon__get_memory_context".to_string(),
+        ])));
+        assert!(beacon_allowed_for_tools(Some(&[
+            "mcp_hiq_beacon_get_memory_context".to_string(),
+        ])));
+        assert!(beacon_allowed_for_tools(Some(&[
+            "mcp_beacon_intel_lookup".to_string(),
         ])));
     }
 }

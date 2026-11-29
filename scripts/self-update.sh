@@ -54,6 +54,7 @@ step "2/6 Orbit desktop tests"
 
 step "3/6 fetch RTK OSS and build official Rust/Go plugins"
 bash "$ROOT/scripts/fetch-rtk.sh"
+bash "$ROOT/scripts/fetch-beacon.sh"
 bash "$ROOT/scripts/build-plugins.sh"
 
 step "4/6 build release HIQ.app"
@@ -74,12 +75,26 @@ PROFILE="$PROFILE" bash "$ROOT/scripts/bundle-macos.sh"
   echo "FAIL 打包后缺少 rtk-oss"
   exit 1
 }
+[ -x "$BUILT/Contents/Resources/bin/hiq-beacon" ] || {
+  echo "FAIL 打包后缺少 hiq-beacon"
+  exit 1
+}
+[ -x "$BUILT/Contents/Resources/bin/beacon" ] || {
+  echo "FAIL 打包后缺少 beacon"
+  exit 1
+}
+[ -x "$BUILT/Contents/Resources/bin/beacon-hooks" ] || {
+  echo "FAIL 打包后缺少 beacon-hooks"
+  exit 1
+}
 
 step "5/6 packaged runtime E2E"
+HIQ_APP="$BUILT" bash "$ROOT/scripts/beacon-smoke.sh"
 HIQ_APP="$BUILT" SKIP_BUILD=1 \
   HIQ_E2E_AGENTS="${HIQ_E2E_AGENTS:-codex}" \
   HIQ_E2E_GATEWAY=1 \
   bash "$ROOT/scripts/smoke-app.sh"
+HIQ_APP="$BUILT" python3 "$ROOT/scripts/beacon-e2e.py"
 
 step "6/6 atomic install and relaunch"
 rm -rf "$STAGE"

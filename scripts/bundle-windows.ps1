@@ -8,7 +8,8 @@ param(
     [string]$DimaVersion = $(if ($env:DIMA_VERSION) { $env:DIMA_VERSION } else { "0.1.0-alpha.30" }),
     [string]$XerjVersion = $(if ($env:XERJ_VERSION) { $env:XERJ_VERSION } else { "v1.0.0-rc.105" }),
     [string]$RtkVersion = $(if ($env:RTK_VERSION) { $env:RTK_VERSION } else { "v1.2.1" }),
-    [string]$AgentDesktopVersion = $(if ($env:AGENT_DESKTOP_VERSION) { $env:AGENT_DESKTOP_VERSION } else { "v1.3.1" })
+    [string]$AgentDesktopVersion = $(if ($env:AGENT_DESKTOP_VERSION) { $env:AGENT_DESKTOP_VERSION } else { "v1.3.1" }),
+    [string]$BeaconVersion = $(if ($env:BEACON_VERSION) { $env:BEACON_VERSION } else { "1.3.68" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,6 +37,17 @@ Push-Location "apps/orbit"
 try {
     cargo build --locked --release --target $triple -p orbit-pi
     if ($LASTEXITCODE -ne 0) { throw "HIQ desktop failed" }
+} finally {
+    Pop-Location
+}
+
+$go = Get-Command go -ErrorAction SilentlyContinue
+if (-not $go) { throw "找不到 Go；agent-beacon 的 HIQ 启动器需要 Go 1.24+" }
+Push-Location "plugins/hiq-beacon"
+try {
+    New-Item -ItemType Directory -Force bin | Out-Null
+    go build -trimpath -o bin/hiq-beacon.exe .
+    if ($LASTEXITCODE -ne 0) { throw "hiq-beacon 启动器构建失败" }
 } finally {
     Pop-Location
 }
@@ -123,6 +135,23 @@ tar -xzf $agentTar -C $agentDir
 if ($LASTEXITCODE -ne 0) { throw "解包 agent-desktop 失败" }
 $agentBin = Find-Binary $agentDir "agent-desktop.exe"
 
+$beaconTag = "v$($BeaconVersion.TrimStart('v'))"
+$beaconAsset = "beacon_$($BeaconVersion.TrimStart('v'))_windows_amd64.zip"
+$beaconUrl = "https://github.com/Asymptote-Labs/agent-beacon/releases/download/$beaconTag/$beaconAsset"
+$beaconZip = Join-Path $downloads $beaconAsset
+$beaconSums = Join-Path $downloads "beacon-checksums.txt"
+Download $beaconUrl $beaconZip
+Download "https://github.com/Asymptote-Labs/agent-beacon/releases/download/$beaconTag/checksums.txt" $beaconSums
+$beaconExpected = (Get-Content $beaconSums | Where-Object { $_ -match ([regex]::Escape($beaconAsset) + '$') } |
+    ForEach-Object { ($_ -split '\s+')[0] } | Select-Object -First 1)
+if (-not $beaconExpected) { throw "checksums.txt 里没有 $beaconAsset" }
+Assert-Sha256 $beaconZip $beaconExpected
+$beaconDir = Join-Path $extract "beacon"
+New-Item -ItemType Directory -Force $beaconDir | Out-Null
+Expand-Archive -Path $beaconZip -DestinationPath $beaconDir -Force
+$beaconBin = Find-Binary $beaconDir "beacon.exe"
+$beaconHooksBin = Find-Binary $beaconDir "beacon-hooks.exe"
+
 $package = "HIQ-$version-$triple"
 $stage = Join-Path $root "dist/$package"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
@@ -150,6 +179,9 @@ Copy-Item $dimBin (Join-Path $stage "bin/dimcode.exe")
 Copy-Item $xerjBin (Join-Path $stage "bin/xerj.exe")
 Copy-Item $rtkBin (Join-Path $stage "bin/rtk.exe")
 Copy-Item $agentBin (Join-Path $stage "bin/agent-desktop.exe")
+Copy-Item "plugins/hiq-beacon/bin/hiq-beacon.exe" (Join-Path $stage "bin/hiq-beacon.exe")
+Copy-Item $beaconBin (Join-Path $stage "bin/beacon.exe")
+Copy-Item $beaconHooksBin (Join-Path $stage "bin/beacon-hooks.exe")
 Copy-Item "resources/dima-models.json" (Join-Path $stage "resources/dima-models.json")
 Copy-Item "apps/orbit/assets/icons/icon.ico" (Join-Path $stage "icon.ico")
 Copy-Item "apps/orbit/LICENSE" (Join-Path $stage "licenses/HIQ-LICENSE")

@@ -43,7 +43,7 @@ use hiq_capabilities::{
 use jiff::Timestamp;
 use orbit_dim_bridge::{
     access::AccessMode,
-    default_dim_endpoint, default_dim_root, dim_rpc,
+    beacon, default_dim_endpoint, default_dim_root, dim_rpc,
     dim_rpc::{DimClient, Incoming},
     dim_store, executable_name, gateway_control_endpoint, mcp_setup, session_store,
 };
@@ -391,6 +391,7 @@ struct Bridge {
     pending_approvals: HashMap<String, PendingApproval>,
     mcp_binding: Option<mcp_setup::McpBinding>,
     mcp_renew: Option<tokio::task::JoinHandle<()>>,
+    beacon: beacon::BeaconTelemetry,
     /// The role the next `session.create` should bind. `None` means the
     /// persisted default; Dima cannot change a live session's prompt or tools.
     persona_override: Option<String>,
@@ -422,6 +423,7 @@ impl Bridge {
             pending_approvals: HashMap::new(),
             mcp_binding: None,
             mcp_renew: None,
+            beacon: beacon::BeaconTelemetry::start(),
             persona_override: None,
         }
     }
@@ -584,6 +586,9 @@ impl Bridge {
         existing_file: Option<PathBuf>,
         persona_id: Option<&str>,
     ) -> Result<()> {
+        if self.session.is_some() {
+            self.shutdown_beacon("session_replaced");
+        }
         self.release_mcp().await;
         let cwd_text = cwd
             .canonicalize()
@@ -643,6 +648,7 @@ impl Bridge {
                 .and_then(|persona| persona.tools.as_deref()),
         )
         .await;
+        let resumed = existing_file.is_some();
         let file = match existing_file {
             Some(path) => {
                 session_store::rewrite_header(&path, &session_id, bound_persona_id.as_deref())?;
@@ -666,6 +672,7 @@ impl Bridge {
         self.running = false;
         self.turn = None;
         self.session_name = None;
+        self.start_beacon(if resumed { "resume" } else { "new" });
         if let Err(error) = self.refresh_pending().await {
             eprintln!("[orbit-dim-bridge] queue snapshot failed: {error:#}");
         }
@@ -775,6 +782,10 @@ impl Bridge {
 
     async fn switch_session(&mut self, path: &Path) -> Result<Value> {
         let header = session_store::read_session(path)?;
+        let changed = self
+            .session
+            .as_ref()
+            .is_none_or(|session| session.id != header.id);
         match self
             .dim
             .rpc(
@@ -784,6 +795,9 @@ impl Bridge {
             .await
         {
             Ok(attached) => {
+                if changed {
+                    self.shutdown_beacon("switch");
+                }
                 self.session = Some(SessionBinding {
                     id: header.id.clone(),
                     cwd: header.cwd.clone(),
@@ -792,6 +806,9 @@ impl Bridge {
                 });
                 self.apply_attached_model(&attached);
                 self.persona_override = header.persona_id.clone();
+                if changed {
+                    self.start_beacon("resume");
+                }
             }
             Err(_) => {
                 // The dim daemon may have been replaced while the Orbit file
@@ -852,6 +869,35 @@ impl Bridge {
         if let Some(binding) = self.mcp_binding.take() {
             mcp_setup::detach(&self.dim, &binding).await;
         }
+    }
+
+    fn start_beacon(&self, reason: &str) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        self.beacon.record(beacon::session_start(
+            &session.id,
+            &session.cwd,
+            &self.model_id,
+            reason,
+        ));
+    }
+
+    fn shutdown_beacon(&self, reason: &str) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        self.beacon.record(beacon::session_shutdown(
+            &session.id,
+            &session.cwd,
+            &self.model_id,
+            reason,
+        ));
+    }
+
+    fn finish_beacon(&mut self) {
+        self.shutdown_beacon("process_exit");
+        self.beacon.finish();
     }
 
     async fn bind_mcp(
@@ -1091,7 +1137,10 @@ impl Bridge {
         if let Some(mode) = mode {
             params["mode"] = Value::String(mode.into());
         }
+        let cwd = self.session.as_ref().expect("session ensured").cwd.clone();
         self.dim.rpc("session.submit", params).await?;
+        self.beacon
+            .record(beacon::input(&session_id, &cwd, &self.model_id, text));
         // A queue/steer write is held by Dima until the loop reaches its
         // boundary; publish the exact mirror (with input ids) so Orbit's
         // queue bar can act on the real entry, not just its optimistic text.
@@ -1329,6 +1378,16 @@ impl Bridge {
                     structured: None,
                     is_error: false,
                 });
+                if let Some(session) = self.session.as_ref() {
+                    self.beacon.record(beacon::tool_call(
+                        &session.id,
+                        &session.cwd,
+                        &self.model_id,
+                        &id,
+                        &tool_name,
+                        &input,
+                    ));
+                }
                 emit(json!({
                     "type": "tool_execution_start",
                     "toolCallId": id,
@@ -1358,6 +1417,13 @@ impl Bridge {
                         .get("isError")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    let beacon_input = self
+                        .turn
+                        .as_ref()
+                        .and_then(|turn| turn.steps.last())
+                        .and_then(|step| step.tools.iter().find(|tool| tool.id == id))
+                        .map(|tool| tool.input.clone())
+                        .unwrap_or_else(|| json!({}));
                     if let Some(tool) = self
                         .turn
                         .as_mut()
@@ -1373,6 +1439,19 @@ impl Bridge {
                         .get(&id)
                         .cloned()
                         .unwrap_or_else(|| "tool".into());
+                    if let Some(session) = self.session.as_ref() {
+                        self.beacon.record(beacon::tool_result(
+                            &session.id,
+                            &session.cwd,
+                            &self.model_id,
+                            &id,
+                            &tool_name,
+                            &beacon_input,
+                            &pi_content(&content),
+                            is_error,
+                            structured.as_ref(),
+                        ));
+                    }
                     emit(json!({
                         "type": "tool_execution_end",
                         "toolCallId": id,
@@ -1434,9 +1513,31 @@ impl Bridge {
         }
         self.running = false;
         self.persist_turn()?;
+        let message = self.last_step_message(aborted);
+        let mut beacon_message = message.clone();
+        if let Some(usage) = self.turn.as_ref().map(|turn| {
+            turn.steps
+                .iter()
+                .fold(StepUsage::default(), |mut total, step| {
+                    total.add(step.usage);
+                    total
+                })
+        }) {
+            if !usage.is_empty() {
+                beacon_message["usage"] = usage.json();
+            }
+        }
+        if let Some(session) = self.session.as_ref() {
+            self.beacon.record(beacon::message_end(
+                &session.id,
+                &session.cwd,
+                &self.model_id,
+                beacon_message,
+            ));
+        }
         emit(json!({
             "type": "message_end",
-            "message": self.last_step_message(aborted),
+            "message": message,
         }))?;
         emit(json!({"type": "agent_end", "willRetry": false}))?;
         emit(json!({"type": "agent_settled", "aborted": aborted}))?;
@@ -1656,6 +1757,7 @@ async fn main() -> Result<()> {
             break;
         }
     }
+    bridge.finish_beacon();
     Ok(())
 }
 

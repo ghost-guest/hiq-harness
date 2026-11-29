@@ -11,8 +11,8 @@ HIQ 是一个个人使用的桌面 Agent Harness：macOS 原生桌面层、Windo
 - 手机作为同一会话的远程客户端；局域网直连，或通过自建中继公网访问
 
 详细设计、事故复盘和验收口径见 [`docs/HANDOFF.md`](docs/HANDOFF.md)，源码调研结论见
-[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。0.2.24 的安装包、限制和校验和见
-[`docs/RELEASE-0.2.24.md`](docs/RELEASE-0.2.24.md)。
+[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。0.2.25 的安装包、限制和校验和见
+[`docs/RELEASE-0.2.25.md`](docs/RELEASE-0.2.25.md)。
 
 ## 下载安装
 
@@ -47,8 +47,8 @@ bash scripts/self-update.sh
 bash scripts/run-hiq.sh
 ```
 
-Windows x64 需要在 Windows + PowerShell 7、Node.js、Inno Setup 6 和 MSVC
-工具链环境执行：
+Windows x64 需要在 Windows + PowerShell 7、Node.js、Go 1.24+、Inno Setup 6
+和 MSVC 工具链环境执行：
 
 ```powershell
 ./scripts/bundle-windows.ps1
@@ -63,6 +63,7 @@ Windows x64 需要在 Windows + PowerShell 7、Node.js、Inno Setup 6 和 MSVC
 cargo test
 cargo run -p harness-cli -- selftest
 cd plugins && go vet ./... && go build ./...
+HIQ_APP=dist/HIQ.app python3 scripts/beacon-e2e.py
 ```
 
 ## 桌面能力
@@ -85,10 +86,20 @@ Rust 内核与 Dima App Server 之间。当前已接入：
   改写 `git status`、`cargo test` 等命令，压缩工具输出；不新增 MCP 工具，也不
   改工具定义。Windows 当前只随包附带二进制，不启用 bash 包装器。详见
   [`docs/RTK-INTEGRATION.md`](docs/RTK-INTEGRATION.md)
+- **Agent Beacon 活动与项目记忆**：内置 `Asymptote-Labs/agent-beacon` 的 Go
+  采集器和 MCP server，记录本机会话活动，并按需召回经人工批准的项目记忆。
+  数据固定放在 `~/Library/Application Support/HIQ/beacon`（Windows 为
+  `%LOCALAPPDATA%\HIQ\beacon`），不读写用户自己的 `~/.beacon`，默认关闭上游
+  CLI 遥测和 Cloud 连接。通过 Dima `session.mcp_temporary` 按会话挂载，不进入
+  system prompt。详见
+  [`docs/BEACON-INTEGRATION.md`](docs/BEACON-INTEGRATION.md)
 - **100x Engineer Skills**：默认内置 MIT 许可的 13 个 `100x` skill
   （规划、mockup、overnight、评审、属性验证、报告等），启动时落到
   `~/.agents/skills`，不覆盖用户已安装的同名 skill。详见
   [`docs/100X-BUNDLED-SKILL.md`](docs/100X-BUNDLED-SKILL.md)
+- **Agent Beacon Skills**：额外内置 `beacon-memory-recall` 和
+  `beacon-memory-distill` 两个 MIT skill，和 100x 一样落到
+  `~/.agents/skills`，不覆盖用户自己的同名目录
 
 ## 手机互联
 
@@ -168,6 +179,7 @@ crates/
   hiq-xerj/          XERJ 的 Rust MCP launcher
   hiq-rtk-shell/     RTK 的透明 bash 包装器
   hiq-desktop-launcher/ Windows 启动器与环境装配
+plugins/hiq-beacon/    agent-beacon 的 Go launcher 与官方插件清单
 apps/orbit/           基于 Orbit 的 GPUI 桌面层（Rust）
 plugins/            Rust / Go 插件
 scripts/            构建、打包、E2E、自更新
@@ -187,5 +199,5 @@ docs/               设计、证据、复盘和路线图
 
 HIQ 的产品与实现参考了 **Orbit** 和 **Dima** 两个项目，并借鉴了 Cindy、ccpocket、
 OpenAI Codex、pi、Octet、Deva、Letta、kiso、CodeWhale、OpenCode、maka、Raven
-以及 **XERJ**、**RTK** 等其他开源项目的协议、交互和 Harness 机制。各项目的具体来源、
-适配范围和许可证边界记录在 `docs/` 与代码注释中。
+以及 **XERJ**、**RTK**、**agent-beacon** 等其他开源项目的协议、交互和 Harness
+机制。各项目的具体来源、适配范围和许可证边界记录在 `docs/` 与代码注释中。

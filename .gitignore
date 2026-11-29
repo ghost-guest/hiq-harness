@@ -47,6 +47,9 @@ vendor/bin/agent-desktop
 vendor/bin/agent-desktop-macos-helper
 vendor/bin/xerj
 vendor/bin/rtk
+vendor/bin/beacon
+vendor/bin/beacon-hooks
+plugins/hiq-beacon/launcher
 dist/
 
 # orbit 的构建产物

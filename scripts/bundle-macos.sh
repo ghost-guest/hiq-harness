@@ -131,6 +131,34 @@ if [ -z "$XERJ_BIN" ]; then
   echo "警告：未找到 xerj，HIQ 的 XERJ 能力将不可用。运行 scripts/fetch-xerj.sh 后重新打包。"
 fi
 
+BEACON_LAUNCHER_BIN="$ROOT/plugins/hiq-beacon/bin/hiq-beacon"
+if [ ! -x "$BEACON_LAUNCHER_BIN" ]; then
+  echo "构建 agent-beacon Go 启动器…"
+  mkdir -p "$ROOT/plugins/hiq-beacon/bin"
+  ( cd "$ROOT/plugins/hiq-beacon" && go build -trimpath -o bin/hiq-beacon . )
+fi
+BEACON_BIN="${BEACON_BIN:-}"
+BEACON_HOOKS_BIN="${BEACON_HOOKS_BIN:-}"
+for candidate in "$ROOT/vendor/bin/beacon" "$ROOT/plugins/hiq-beacon/bin/beacon"; do
+  if [ -z "$BEACON_BIN" ] && [ -x "$candidate" ]; then
+    BEACON_BIN="$candidate"
+  fi
+done
+for candidate in "$ROOT/vendor/bin/beacon-hooks" "$ROOT/plugins/hiq-beacon/bin/beacon-hooks"; do
+  if [ -z "$BEACON_HOOKS_BIN" ] && [ -x "$candidate" ]; then
+    BEACON_HOOKS_BIN="$candidate"
+  fi
+done
+[ -x "$BEACON_LAUNCHER_BIN" ] || { echo "找不到 hiq-beacon 启动器"; exit 1; }
+[ -n "$BEACON_BIN" ] && [ -x "$BEACON_BIN" ] || {
+  echo "找不到 agent-beacon。运行 scripts/fetch-beacon.sh 后重新打包。"
+  exit 1
+}
+[ -n "$BEACON_HOOKS_BIN" ] && [ -x "$BEACON_HOOKS_BIN" ] || {
+  echo "找不到 beacon-hooks。运行 scripts/fetch-beacon.sh 后重新打包。"
+  exit 1
+}
+
 # RTK 的完整版包含 BUSL-1.1 compression engine，不能随 HIQ 分发。
 # 只接受 fetch-rtk.sh 下载并校验过的 Apache-2.0 `rtk-oss`。
 RTK_BIN="${RTK_BIN:-$ROOT/vendor/bin/rtk}"
@@ -160,6 +188,9 @@ cp "$RELAY_BIN" "$APP/Contents/Resources/bin/hiq-relay"
 cp "$PROXY_BIN" "$APP/Contents/Resources/bin/hiq-proxy"
 cp "$EXTERNAL_RUNNER_BIN" "$APP/Contents/Resources/bin/hiq-external-runner"
 cp "$XERJ_LAUNCHER_BIN" "$APP/Contents/Resources/bin/hiq-xerj"
+cp "$BEACON_LAUNCHER_BIN" "$APP/Contents/Resources/bin/hiq-beacon"
+cp "$BEACON_BIN" "$APP/Contents/Resources/bin/beacon"
+cp "$BEACON_HOOKS_BIN" "$APP/Contents/Resources/bin/beacon-hooks"
 mkdir -p "$APP/Contents/Resources/bin/hiq-shell"
 cp "$RTK_SHELL_BIN" "$APP/Contents/Resources/bin/hiq-shell/bash"
 if [ -n "$RTK_BIN" ]; then
@@ -211,6 +242,11 @@ export HIQ_GATEWAY_BIN="$RESOURCES/bin/hiq-gateway"
 export HIQ_EXTERNAL_RUNNER="$RESOURCES/bin/hiq-external-runner"
 export HIQ_AGENT_DESKTOP_BIN="$RESOURCES/bin/agent-desktop"
 export HIQ_XERJ_LAUNCHER="$RESOURCES/bin/hiq-xerj"
+export HIQ_BEACON="$RESOURCES/bin/hiq-beacon"
+export HIQ_BEACON_BIN="$RESOURCES/bin/beacon"
+export HIQ_BEACON_HOOKS="$RESOURCES/bin/beacon-hooks"
+export HIQ_BEACON_HOME="${HIQ_BEACON_HOME:-$HOME/Library/Application Support/HIQ/beacon}"
+export HIQ_BEACON_LOG="${HIQ_BEACON_LOG:-$HIQ_BEACON_HOME/runtime.jsonl}"
 if [ -x "$RESOURCES/bin/hiq-shell/bash" ]; then
   export HIQ_RTK_SHELL="${HIQ_RTK_SHELL:-$RESOURCES/bin/hiq-shell/bash}"
 fi
@@ -235,6 +271,9 @@ chmod +x "$APP/Contents/MacOS/$EXEC_NAME" \
   "$APP/Contents/Resources/bin/hiq-proxy" \
   "$APP/Contents/Resources/bin/hiq-external-runner" \
   "$APP/Contents/Resources/bin/hiq-xerj" \
+  "$APP/Contents/Resources/bin/hiq-beacon" \
+  "$APP/Contents/Resources/bin/beacon" \
+  "$APP/Contents/Resources/bin/beacon-hooks" \
   "$APP/Contents/Resources/bin/hiq-shell/bash" \
   "$APP/Contents/Resources/bin/agent-desktop" \
   "$APP/Contents/Resources/bin/agent-desktop-macos-helper"
@@ -322,7 +361,7 @@ sign_designated "$APP/Contents/Resources/bin/dimcode" "$BUNDLE_ID.dimcode"
 sign_designated "$APP/Contents/Resources/bin/hiq-shell/bash" "$BUNDLE_ID.rtk-shell"
 for binary in \
   hiq-memory-mcp hiq-tools-mcp hiq-gateway hiq-relay hiq-proxy \
-  hiq-external-runner hiq-xerj agent-desktop-macos-helper agent-desktop; do
+  hiq-external-runner hiq-xerj hiq-beacon beacon beacon-hooks agent-desktop-macos-helper agent-desktop; do
   sign_designated \
     "$APP/Contents/Resources/bin/$binary" \
     "$BUNDLE_ID.$binary"

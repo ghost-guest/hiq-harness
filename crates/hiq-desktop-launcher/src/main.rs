@@ -97,6 +97,17 @@ fn run() -> Result<(), String> {
         ),
         ("HIQ_XERJ_BIN", path(&bin.join(executable_name("xerj")))),
         ("HIQ_XERJ_DATA_DIR", path(&local.join("xerj"))),
+        ("HIQ_BEACON", path(&bin.join(executable_name("hiq-beacon")))),
+        ("HIQ_BEACON_BIN", path(&bin.join(executable_name("beacon")))),
+        (
+            "HIQ_BEACON_HOOKS",
+            path(&bin.join(executable_name("beacon-hooks"))),
+        ),
+        ("HIQ_BEACON_HOME", path(&local.join("beacon"))),
+        (
+            "HIQ_BEACON_LOG",
+            path(&local.join("beacon").join("runtime.jsonl")),
+        ),
         ("HIQ_RTK_BIN", path(&bin.join(executable_name("rtk")))),
         // HIQ's RTK integration is a bash exec-shell wrapper. Windows has no
         // bash, so the bridge must not claim it enabled. The upstream `rtk.exe`

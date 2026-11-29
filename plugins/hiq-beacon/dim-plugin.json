@@ -1,0 +1,6 @@
+{
+  "name": "hiq-beacon",
+  "description": "Agent Beacon local activity and approved-memory MCP tools",
+  "version": "1.3.68",
+  "mcp": "mcp.json"
+}

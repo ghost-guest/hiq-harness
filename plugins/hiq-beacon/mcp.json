@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "beacon": {
+      "type": "stdio",
+      "command": "bin/hiq-beacon",
+      "args": []
+    }
+  }
+}

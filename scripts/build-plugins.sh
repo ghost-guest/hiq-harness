@@ -31,6 +31,25 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "$ROOT/plugins/hiq-echo-go/bin/hiq-echo-go"
 fi
 
+echo "==> build Go plugin launcher (agent-beacon)"
+mkdir -p "$ROOT/plugins/hiq-beacon/bin"
+(
+  cd "$ROOT/plugins/hiq-beacon"
+  go build -trimpath -o bin/hiq-beacon .
+)
+if [ -x "$ROOT/vendor/bin/beacon" ] && [ -x "$ROOT/vendor/bin/beacon-hooks" ]; then
+  cp "$ROOT/vendor/bin/beacon" "$ROOT/plugins/hiq-beacon/bin/beacon"
+  cp "$ROOT/vendor/bin/beacon-hooks" "$ROOT/plugins/hiq-beacon/bin/beacon-hooks"
+else
+  echo "缺 vendor/bin/beacon 或 beacon-hooks；先运行 scripts/fetch-beacon.sh"
+  exit 1
+fi
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$ROOT/plugins/hiq-beacon/bin/hiq-beacon"
+  codesign --force --sign - "$ROOT/plugins/hiq-beacon/bin/beacon"
+  codesign --force --sign - "$ROOT/plugins/hiq-beacon/bin/beacon-hooks"
+fi
+
 echo "==> stage XERJ plugin (upstream Rust MCP server)"
 cargo build --release -p hiq-xerj
 mkdir -p "$ROOT/plugins/hiq-xerj/bin"
@@ -50,4 +69,5 @@ fi
 echo "==> plugin binaries"
 file "$ROOT/plugins/hiq-echo-rust/bin/hiq-echo-rust" \
   "$ROOT/plugins/hiq-echo-go/bin/hiq-echo-go" \
+  "$ROOT/plugins/hiq-beacon/bin/hiq-beacon" \
   "$ROOT/plugins/hiq-xerj/bin/hiq-xerj"

@@ -1,6 +1,6 @@
 [package]
 name = "orbit-pi"
-version = "0.2.24"
+version = "0.2.25"
 description = "HIQ desktop workbench with the Dima coding agent"
 edition.workspace = true
 license.workspace = true
