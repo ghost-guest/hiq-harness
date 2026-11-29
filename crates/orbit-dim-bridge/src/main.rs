@@ -27,6 +27,7 @@ use std::{
 use std::os::unix::net::UnixStream;
 
 use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use croner::Cron;
 use hiq_capabilities::{
     external_agent::{AgentKind, AgentPermission, ExternalAgentStore},
@@ -52,6 +53,79 @@ use uuid::Uuid;
 
 const BRANCH_ID: &str = "main";
 const DEFAULT_CONTEXT_WINDOW: u64 = 256_000;
+
+struct PromptImage {
+    bytes: Vec<u8>,
+    mime: String,
+}
+
+impl PromptImage {
+    fn from_value(value: &Value) -> Result<Self> {
+        let mime = value
+            .get("mimeType")
+            .or_else(|| value.get("mime_type"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("prompt image has no mimeType"))?;
+        if !mime.starts_with("image/") {
+            return Err(anyhow!("prompt attachment is not an image: {mime}"));
+        }
+        let data = value
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("prompt image has no data"))?;
+        let data = match data.split_once(',') {
+            Some((prefix, rest)) if prefix.starts_with("data:") => rest,
+            _ => data,
+        };
+        let bytes = BASE64.decode(data).context("decode prompt image base64")?;
+        Ok(Self {
+            bytes,
+            mime: mime.to_string(),
+        })
+    }
+
+    fn orbit_block(&self) -> Value {
+        json!({
+            "type": "image",
+            "data": BASE64.encode(&self.bytes),
+            "mimeType": self.mime,
+        })
+    }
+}
+
+fn prompt_images(value: &Value) -> Result<Vec<PromptImage>> {
+    match value.get("images") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(images)) => images.iter().map(PromptImage::from_value).collect(),
+        Some(_) => Err(anyhow!("prompt images must be an array")),
+    }
+}
+
+fn user_content(text: &str, sources: &[Value]) -> Value {
+    let mut content = Vec::with_capacity(sources.len() + usize::from(!text.is_empty()));
+    if !text.is_empty() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    content.extend(
+        sources
+            .iter()
+            .cloned()
+            .map(|source| json!({"type": "image", "source": source})),
+    );
+    json!({"content": content})
+}
+
+fn orbit_content(text: &str, images: &[PromptImage]) -> Value {
+    if images.is_empty() {
+        return Value::String(text.to_string());
+    }
+    let mut content = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+    if !text.is_empty() {
+        content.push(json!({"type": "text", "text": text}));
+    }
+    content.extend(images.iter().map(PromptImage::orbit_block));
+    Value::Array(content)
+}
 
 fn split_model(value: &str) -> Option<(String, String)> {
     let (provider, model_id) = value.split_once(':').or_else(|| value.split_once('/'))?;
@@ -608,7 +682,43 @@ impl Bridge {
         })
     }
 
-    async fn prompt(&mut self, text: &str, mode: Option<&str>) -> Result<Value> {
+    async fn import_images(&self, session_id: &str, images: &[PromptImage]) -> Result<Vec<Value>> {
+        let mut sources = Vec::with_capacity(images.len());
+        for image in images {
+            // Dima's own CLI writes clipboard images to a `NamedTempFile`
+            // before `attachment.import`; the extension is not consulted.
+            // (dim v0.1.0-alpha.30, crates/dim-cli/src/images.rs:298-315)
+            let mut file =
+                tempfile::NamedTempFile::new().context("create prompt image temporary file")?;
+            file.write_all(&image.bytes)
+                .context("write prompt image temporary file")?;
+            let imported = self
+                .dim
+                .rpc(
+                    "attachment.import",
+                    json!({
+                        "sessionId": session_id,
+                        "path": file.path(),
+                        "image": true,
+                    }),
+                )
+                .await;
+            let imported = imported?;
+            let source = imported
+                .get("image")
+                .cloned()
+                .ok_or_else(|| anyhow!("Dima attachment.import returned no image source"))?;
+            sources.push(source);
+        }
+        Ok(sources)
+    }
+
+    async fn prompt(
+        &mut self,
+        text: &str,
+        images: &[PromptImage],
+        mode: Option<&str>,
+    ) -> Result<Value> {
         self.ensure_session().await?;
         if let Some(requested) = self.persona_override.clone() {
             let session = self.session.as_ref().expect("session ensured");
@@ -634,16 +744,18 @@ impl Bridge {
         let session = self.session.as_ref().expect("session ensured");
         let session_id = session.id.clone();
         let file = session.file.clone();
+        let sources = self.import_images(&session_id, images).await?;
+        let content = orbit_content(text, images);
         self.messages.push(json!({
             "role": "user",
-            "content": text,
+            "content": content,
             "timestamp": session_store::now_millis(),
         }));
         session_store::append_message(
             &file,
             json!({
                 "role": "user",
-                "content": text,
+                "content": content,
                 "timestamp": session_store::now_millis(),
             }),
         )?;
@@ -655,12 +767,26 @@ impl Bridge {
             });
         }
         self.running = true;
-        let mut params = json!({
-            "sessionId": session_id,
-            "branchId": BRANCH_ID,
-            "submissionId": Uuid::new_v4().to_string(),
-            "text": text,
-        });
+        let mut params = if images.is_empty() {
+            json!({
+                "sessionId": session_id,
+                "branchId": BRANCH_ID,
+                "submissionId": Uuid::new_v4().to_string(),
+                "text": text,
+            })
+        } else {
+            // Dima's TUI imports with `attachment.import` and submits the
+            // returned source in `user.content`; `text` is absent whenever
+            // that content array is present.
+            // (dim v0.1.0-alpha.30, crates/dim-cli/src/attachments.rs:31-53,
+            // crates/dimcode/tests/cli_tui_flow.rs:2665-2700)
+            json!({
+                "sessionId": session_id,
+                "branchId": BRANCH_ID,
+                "submissionId": Uuid::new_v4().to_string(),
+                "user": user_content(text, &sources),
+            })
+        };
         if let Some(mode) = mode {
             params["mode"] = Value::String(mode.into());
         }
@@ -3888,21 +4014,24 @@ async fn dispatch(bridge: &mut Bridge, command: &str, value: &Value) -> Result<V
                 .get("message")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("prompt has no message"))?;
-            bridge.prompt(text, None).await
+            let images = prompt_images(value)?;
+            bridge.prompt(text, &images, None).await
         }
         "steer" => {
             let text = value
                 .get("message")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("steer has no message"))?;
-            bridge.prompt(text, Some("steer")).await
+            let images = prompt_images(value)?;
+            bridge.prompt(text, &images, Some("steer")).await
         }
         "follow_up" => {
             let text = value
                 .get("message")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("follow_up has no message"))?;
-            bridge.prompt(text, Some("queue")).await
+            let images = prompt_images(value)?;
+            bridge.prompt(text, &images, Some("queue")).await
         }
         "abort" => bridge.abort().await,
         "new_session" => bridge.new_session().await,
@@ -4064,6 +4193,149 @@ mod approval_bridge_tests {
         assert!(!extension_ui_allows(&json!({"value": "Deny"})));
         assert!(!extension_ui_allows(&json!({"cancelled": true})));
         assert!(!extension_ui_allows(&json!({})));
+    }
+}
+
+#[cfg(test)]
+mod prompt_image_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_images_decode_orbit_blocks_and_data_urls() {
+        let request = json!({
+            "message": "what is in this screenshot?",
+            "images": [
+                {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+                {"type": "image", "data": "data:image/jpeg;base64,d29ybGQ=", "mimeType": "image/jpeg"},
+            ],
+        });
+
+        let images = prompt_images(&request).expect("prompt images");
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].bytes, b"hello");
+        assert_eq!(images[0].mime, "image/png");
+        assert_eq!(images[1].bytes, b"world");
+        assert_eq!(images[1].mime, "image/jpeg");
+    }
+
+    #[test]
+    fn text_only_requests_keep_their_pi_string_content() {
+        let request = json!({"message": "hello"});
+        assert!(prompt_images(&request).unwrap().is_empty());
+        assert_eq!(orbit_content("hello", &[]), json!("hello"));
+    }
+
+    #[test]
+    fn image_requests_use_dima_user_content_and_pi_session_blocks() {
+        let images = vec![PromptImage {
+            bytes: b"hello".to_vec(),
+            mime: "image/png".into(),
+        }];
+        let source = json!({"type": "file", "fileId": "file-1", "mediaType": "image/png"});
+
+        assert_eq!(
+            user_content("look", &[source]),
+            json!({
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image", "source": {"type": "file", "fileId": "file-1", "mediaType": "image/png"}},
+                ]
+            })
+        );
+        assert_eq!(
+            orbit_content("look", &images),
+            json!([
+                {"type": "text", "text": "look"},
+                {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+            ])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn import_images_posts_a_real_temp_file_to_dima() {
+        use tokio::{
+            io::{AsyncWriteExt as _, BufReader},
+            net::UnixListener,
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let socket = home.path().join("dim.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut hello = String::new();
+            reader.read_line(&mut hello).await.unwrap();
+            let hello: Value = serde_json::from_str(&hello).unwrap();
+            assert_eq!(hello["method"], "hello");
+            let mut stream = reader.into_inner();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "protocolVersion": 4,
+                    "serverVersion": "0.1.0-alpha.30",
+                    "features": ["session.create", "session.history"]
+                }
+            });
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+
+            let mut reader = BufReader::new(stream);
+            let mut import = String::new();
+            reader.read_line(&mut import).await.unwrap();
+            let request: Value = serde_json::from_str(&import).unwrap();
+            assert_eq!(request["method"], "attachment.import");
+            assert_eq!(request["params"]["sessionId"], "session-1");
+            assert_eq!(request["params"]["image"], true);
+            assert_eq!(
+                fs::read(request["params"]["path"].as_str().unwrap()).unwrap(),
+                b"hello"
+            );
+            let mut stream = reader.into_inner();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "image": {
+                        "type": "file",
+                        "fileId": "file-1",
+                        "mediaType": "image/png"
+                    }
+                }
+            });
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let (client, _incoming) =
+            DimClient::connect(&socket, "prompt-image-test", Duration::from_secs(5))
+                .await
+                .unwrap();
+        let sources = Bridge::new(client)
+            .import_images(
+                "session-1",
+                &[PromptImage {
+                    bytes: b"hello".to_vec(),
+                    mime: "image/png".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sources,
+            vec![json!({
+                "type": "file",
+                "fileId": "file-1",
+                "mediaType": "image/png"
+            })]
+        );
+        server.await.unwrap();
     }
 }
 

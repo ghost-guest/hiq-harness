@@ -7,11 +7,13 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 croner = { version = "4", default-features = false, features = ["jiff"] }
 hiq-capabilities = { path = "../hiq-capabilities" }
 jiff = "0.2"
 serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["net", "io-std"] }
 uuid.workspace = true
 rusqlite.workspace = true

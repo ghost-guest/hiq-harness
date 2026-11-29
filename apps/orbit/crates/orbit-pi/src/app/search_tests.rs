@@ -38,10 +38,10 @@ fn enter_during_an_ime_composition_does_not_step_the_search(cx: &mut gpui::TestA
         app.update(cx, |app, cx| {
             let input = open_search(app, cx);
 
-            // Sogou with the pinyin buffer emptied: session open, preedit empty.
+            // A live preedit: Enter confirms the IME candidate, not the find
+            // bar's next hit.
             input.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
-                input.replace_and_mark_text_in_range(None, "", None, window, cx);
             });
             assert!(input.read(cx).is_composing());
 

@@ -528,12 +528,18 @@ impl ComposerInput {
         self.content.clone()
     }
 
-    /// Whether an IME composition session is open. Submit-like handlers must
-    /// bail while this is set: Enter may be confirming an IME candidate, not
-    /// asking to submit the draft. True even when the preedit string is empty
-    /// — the session belongs to the IME, not to the span it currently marks.
+    /// Whether the IME currently owns this field's keystrokes.
+    ///
+    /// macOS and X11 expose that through their marked-text contract: an empty
+    /// preedit has no marked range, so the IME has let go and Backspace/Enter
+    /// belong to the composer. Windows is the exception: gpui 0.2.2's key gate
+    /// only sees `platform_marked_range`, and Sogou keeps a composition open
+    /// with an empty preedit, so the session flag must keep owning the keys
+    /// there (issue #100). Zed's editor follows the same split by deriving
+    /// composition from `marked_text_range` and clearing it for empty text
+    /// (`crates/editor/src/input.rs:2835,3048`).
     pub fn is_composing(&self) -> bool {
-        self.composing
+        self.composing && (cfg!(target_os = "windows") || self.marked_range.is_some())
     }
 
     /// End the composition session: forget the preedit span and hand the keys
@@ -4119,18 +4125,20 @@ mod geometry_tests {
             assert_eq!(input.read(cx).text(), "ok!");
 
             // `unmark_text` ends composition but keeps the text, like
-            // NSTextView. An empty composition clears the preedit and keeps the
-            // session open: the IME still owns the next keystroke, and only
-            // `unmark_text` or a commit hands it back (issue #100).
+            // NSTextView. An empty preedit clears the mark; on macOS and X11
+            // that also ends the IME session, matching Zed's editor. Windows
+            // keeps the session so gpui's key gate still routes Sogou's next
+            // Backspace to the IME (issue #100).
             input.update(cx, |input, cx| {
                 input.clear(cx);
                 input.replace_and_mark_text_in_range(None, "n", None, window, cx);
                 input.replace_and_mark_text_in_range(None, "", None, window, cx);
             });
             assert_eq!(input.read(cx).text(), "", "empty composition cleared");
-            assert!(
+            assert_eq!(
                 input.read(cx).is_composing(),
-                "an empty preedit keeps the composition session"
+                cfg!(target_os = "windows"),
+                "only Windows keeps the session after an empty preedit"
             );
 
             input.update(cx, |input, cx| {
@@ -4184,12 +4192,13 @@ mod geometry_tests {
         });
     }
 
-    /// Issue #100 regression: Sogou keeps the composition session — and its
+    /// Issue #100 on Windows: Sogou keeps the composition session — and its
     /// candidate window — open after Backspace has emptied the pinyin buffer,
     /// which it reports as an empty preedit update. Enter and Backspace belong
     /// to the IME there, so they must not reach the composer's bindings: the
     /// draft was being submitted and committed text deleted while the IME was
     /// still waiting for the keystroke.
+    #[cfg(target_os = "windows")]
     #[gpui::test]
     fn ime_empty_preedit_keeps_the_keys_away_from_the_composer(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
@@ -4234,6 +4243,40 @@ mod geometry_tests {
             assert!(!input.read(cx).is_composing());
             input.update(cx, |input, cx| input.backspace(&Backspace, window, cx));
             assert_eq!(input.read(cx).text(), "draft你");
+        });
+    }
+
+    /// macOS and X11 drop the marked range when the IME clears its preedit.
+    /// Zed's editor uses that same signal to end composition
+    /// (`crates/editor/src/input.rs:3048`); keeping our private `composing`
+    /// flag alive made Backspace a no-op until the next ordinary keystroke.
+    #[cfg(not(target_os = "windows"))]
+    #[gpui::test]
+    fn ime_empty_preedit_returns_the_keys_to_the_composer(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let input = ime_input(cx);
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| input.set_text("draft", cx));
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "nihao", Some(5..5), window, cx);
+            });
+            assert_eq!(input.read(cx).text(), "draftnihao");
+
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "", None, window, cx)
+            });
+            assert_eq!(input.read(cx).text(), "draft");
+            assert!(
+                !input.read(cx).is_composing(),
+                "an empty preedit has no marked text, so the IME no longer owns the keys"
+            );
+
+            input.update(cx, |input, cx| input.backspace(&Backspace, window, cx));
+            assert_eq!(
+                input.read(cx).text(),
+                "draf",
+                "Backspace edits committed text instead of being swallowed"
+            );
         });
     }
 
@@ -4309,7 +4352,6 @@ mod geometry_tests {
             input.update(cx, |input, cx| {
                 input.set_text("draft", cx);
                 input.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
-                input.replace_and_mark_text_in_range(None, "", None, window, cx);
             });
             assert!(input.read(cx).is_composing());
             window.focus(&input.read(cx).focus_handle(cx));
@@ -4352,7 +4394,6 @@ mod geometry_tests {
             window.focus(&input.read(cx).focus_handle(cx));
             input.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
-                input.replace_and_mark_text_in_range(None, "", None, window, cx);
             });
             assert!(input.read(cx).is_composing());
 
@@ -4385,7 +4426,6 @@ mod geometry_tests {
 
             title.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
-                input.replace_and_mark_text_in_range(None, "", None, window, cx);
             });
             assert!(
                 super::any_composing(cx, &[&title, &body]),

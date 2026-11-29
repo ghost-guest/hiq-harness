@@ -5045,12 +5045,14 @@ name = "orbit-dim-bridge"
 version = "0.2.22"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "croner",
  "hiq-capabilities",
  "jiff 0.2.46",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

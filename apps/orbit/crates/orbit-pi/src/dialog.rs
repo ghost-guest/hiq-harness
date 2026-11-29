@@ -1099,10 +1099,10 @@ mod tests {
                 .input
                 .clone()
                 .expect("an input dialog has a field");
-            // Sogou with the pinyin buffer emptied: session open, preedit empty.
+            // A live preedit: Enter confirms the IME candidate, not the
+            // dialog.
             input.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
-                input.replace_and_mark_text_in_range(None, "", None, window, cx);
             });
 
             dialog.update(cx, |dialog, cx| {
