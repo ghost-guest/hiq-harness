@@ -14,6 +14,14 @@ macOS Apple Silicon DMG、Windows x64 安装包和免安装 zip 使用同一份
 | Windows 10 1809+ / 11 x64 | `HIQ-0.2.22-x86_64-Setup.exe` | 当前用户安装，无需管理员权限 |
 | Windows x64 | `HIQ-0.2.22-x86_64-pc-windows-msvc.zip` | 解压后运行 `HIQ.exe` |
 
+## 校验值
+
+| 文件 | SHA256 |
+|---|---|
+| `HIQ-0.2.22-aarch64.dmg` | `c29886097b995376abbac8de4193a0f96d0c1980cdf671d9b49be272a5f68fbc` |
+| `HIQ-0.2.22-x86_64-Setup.exe` | `799d9529ad3ef4d14cc5ab3b73d125e8c32b46c37c0d7a4f70daaa9db2aecaad` |
+| `HIQ-0.2.22-x86_64-pc-windows-msvc.zip` | `db040ceade5d40bc6ac6b0add0564003c641704077aa43f001ec8fad31986a22` |
+
 每个产物旁都有对应的 `.sha256` 文件。下载后先核对：
 
 ```bash
@@ -66,5 +74,9 @@ Get-FileHash -Algorithm SHA256 .\HIQ-0.2.22-x86_64-Setup.exe
 - macOS 安装版 `scripts/self-update.sh` 原子替换与重启
 - macOS DMG 挂载、签名完整性、文件布局和 SHA256
 - Windows `windows-2022` CI：x64 MSVC 构建、portable zip、Inno Setup 安装包
+
+Windows CI 实际运行：
+[run 46218586755](https://github.com/ghost-guest/hiq-harness/actions/runs/46218586755)，
+`build-windows` 在 25m24s 内完成并上传 `hiq-windows-x64` artifact。
 
 验收命令和实际输出记录在 `docs/HANDOFF.md` 的 0.2.22 收口段。

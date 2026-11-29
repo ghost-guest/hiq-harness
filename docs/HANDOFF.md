@@ -57,6 +57,12 @@
   （用户的 22H2 19045 在范围内）。
 - Windows 安装包与 zip 由 `.github/workflows/windows-release.yml` 在
   `windows-2022` 原生 MSVC 环境构建；结果以 GitHub Actions 实际产物为准。
+  `v0.2.22` 的 [run 46218586755](https://github.com/ghost-guest/hiq-harness/actions/runs/46218586755)
+  已成功（25m24s），产物校验值：
+  - `HIQ-0.2.22-x86_64-Setup.exe`：
+    `799d9529ad3ef4d14cc5ab3b73d125e8c32b46c37c0d7a4f70daaa9db2aecaad`
+  - `HIQ-0.2.22-x86_64-pc-windows-msvc.zip`：
+    `db040ceade5d40bc6ac6b0add0564003c641704077aa43f001ec8fad31986a22`
 
 ### 发布边界
 
