@@ -11,8 +11,8 @@ HIQ 是一个个人使用的桌面 Agent Harness：macOS 原生桌面层、Windo
 - 手机作为同一会话的远程客户端；局域网直连，或通过自建中继公网访问
 
 详细设计、事故复盘和验收口径见 [`docs/HANDOFF.md`](docs/HANDOFF.md)，源码调研结论见
-[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。0.2.23 的安装包、限制和校验和见
-[`docs/RELEASE-0.2.23.md`](docs/RELEASE-0.2.23.md)。
+[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。0.2.24 的安装包、限制和校验和见
+[`docs/RELEASE-0.2.24.md`](docs/RELEASE-0.2.24.md)。
 
 ## 下载安装
 
