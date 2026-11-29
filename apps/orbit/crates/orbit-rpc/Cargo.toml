@@ -1,6 +1,6 @@
 [package]
 name = "orbit-rpc"
-version = "0.2.22"
+version = "0.2.23"
 description = "Rust client for the pi CLI RPC protocol (pi --mode rpc)"
 edition.workspace = true
 license.workspace = true

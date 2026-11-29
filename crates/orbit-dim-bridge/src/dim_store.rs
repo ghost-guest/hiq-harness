@@ -11,13 +11,8 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 
-use crate::default_dim_root;
-
 pub fn database_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("HIQ_DIM_DB") {
-        return PathBuf::from(path);
-    }
-    default_dim_root().join("runtime").join("dimcode.sqlite")
+    hiq_capabilities::dim_database_path()
 }
 
 #[derive(Clone, Copy, Debug, Default)]

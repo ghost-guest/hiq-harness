@@ -61,3 +61,50 @@ pub fn hiq_home() -> PathBuf {
             .join(".hiq")
     }
 }
+
+/// HIQ's private Dima data root.
+///
+/// HIQ owns its daemon identity and lifecycle. Sharing Dima.app's root makes
+/// the first HIQ request adopt Dima's already-running daemon, and
+/// `DIM_USER_AGENT` can then never become `hiq/<version>`.
+pub fn dim_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("HIQ_DIM_ROOT") {
+        return PathBuf::from(root);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        user_home()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library/Application Support/HIQ/dima")
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("HIQ")
+            .join("dima")
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                user_home()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".local/state")
+            })
+            .join("hiq")
+            .join("dima")
+    }
+}
+
+/// HIQ's Dima SQLite database. `HIQ_DIM_DB` remains the test and maintenance
+/// override so scanners never need a second path implementation.
+pub fn dim_database_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("HIQ_DIM_DB") {
+        return PathBuf::from(path);
+    }
+    dim_root().join("runtime").join("dimcode.sqlite")
+}

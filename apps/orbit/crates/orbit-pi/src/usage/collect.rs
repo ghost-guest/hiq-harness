@@ -1,10 +1,10 @@
 //! Reading the agent's usage store into a [`UsageIndex`].
 //!
-//! Dima's SQLite store (`.../Dima/runtime/dimcode.sqlite`) is the production
-//! source: one `model/usage` timeline event per provider round trip, including
-//! requests made by Dima's CLI or another client. The legacy JSONL scanner
-//! remains for Orbit's own transcript and for tests, but the app prefers the
-//! database whenever it exists.
+//! HIQ's Dima SQLite store (`.../HIQ/dima/runtime/dimcode.sqlite`) is the
+//! production source: one `model/usage` timeline event per provider round
+//! trip, including requests made by Dima's CLI or another client. The legacy
+//! JSONL scanner remains for Orbit's own transcript and for tests, but the app
+//! prefers the database whenever it exists.
 //!
 //! Scanning is incremental and off-thread. JSONL files are parsed once and
 //! cached against `(len, mtime)`; Dima's database is re-read only when new
@@ -188,17 +188,7 @@ struct DimaCache {
 }
 
 fn dima_db_path() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("HIQ_DIM_DB") {
-        let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let path = home
-        .join("Library")
-        .join("Application Support")
-        .join("Dima")
-        .join("runtime")
-        .join("dimcode.sqlite");
+    let path = hiq_capabilities::dim_database_path();
     path.is_file().then_some(path)
 }
 

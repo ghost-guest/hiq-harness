@@ -1,6 +1,6 @@
 [package]
 name = "orbit-pi"
-version = "0.2.22"
+version = "0.2.23"
 description = "HIQ desktop workbench with the Dima coding agent"
 edition.workspace = true
 license.workspace = true
@@ -43,6 +43,7 @@ markdown2pdf = { version = "1.6.2", default-features = false }
 # Private empty image root for rendering untrusted transcript Markdown.
 tempfile = "3"
 orbit-rpc = { path = "../orbit-rpc" }
+hiq-capabilities = { path = "../../../../crates/hiq-capabilities" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 unicode-segmentation = "1"

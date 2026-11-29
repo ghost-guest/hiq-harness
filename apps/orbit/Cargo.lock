@@ -2851,6 +2851,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hiq-capabilities"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "uuid",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4418,7 +4430,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbit-pi"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4432,6 +4444,7 @@ dependencies = [
  "flate2",
  "futures",
  "gpui",
+ "hiq-capabilities",
  "ignore",
  "image",
  "include_dir",
@@ -4464,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "orbit-rpc"
-version = "0.2.22"
+version = "0.2.23"
 dependencies = [
  "anyhow",
  "serde",
