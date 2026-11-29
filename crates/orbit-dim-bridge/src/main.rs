@@ -225,6 +225,154 @@ struct PendingApproval {
     request_id: String,
 }
 
+/// One input Dima still holds unapplied, mirrored from
+/// `session.input.pending` and kept current by `input/*` session events.
+///
+/// The id is what makes an exact withdrawal possible:
+/// `session.input.withdraw` takes `inputId` and, with `steer`, adopts the
+/// replacement in the same batch (dim v0.1.0-alpha.30,
+/// `crates/dim-agent-capabilities/src/input_queue.rs:650-790`).
+#[derive(Clone, Debug, PartialEq)]
+struct PendingInput {
+    id: String,
+    mode: String,
+    text: String,
+    /// The original `UserInput` (`{content:[...]}`), passed back verbatim as
+    /// the steer replacement so text, images, and runtime blocks survive.
+    user: Value,
+}
+
+#[derive(Debug, Default)]
+struct PendingMirror {
+    entries: Vec<PendingInput>,
+}
+
+impl PendingMirror {
+    fn from_rows(rows: &[Value]) -> Self {
+        let mut mirror = Self::default();
+        for row in rows {
+            if row.get("applied").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(user) = row.get("user").filter(|user| !user.is_null()).cloned() else {
+                continue;
+            };
+            let Some(id) = row.get("inputId").and_then(Value::as_str) else {
+                continue;
+            };
+            let mode = row
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("queue")
+                .to_string();
+            mirror.upsert(PendingInput {
+                id: id.to_string(),
+                mode,
+                text: pending_text(&user),
+                user,
+            });
+        }
+        mirror
+    }
+
+    fn upsert(&mut self, input: PendingInput) {
+        if let Some(existing) = self.entries.iter_mut().find(|entry| entry.id == input.id) {
+            *existing = input;
+        } else {
+            self.entries.push(input);
+        }
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.entries.retain(|entry| entry.id != id);
+    }
+
+    fn get(&self, id: &str) -> Option<&PendingInput> {
+        self.entries.iter().find(|entry| entry.id == id)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Fold one Dima session event into the mirror. `input/message` adds the
+    /// message; applied, consumed, and deleted take it out. A withdrawal
+    /// command is not itself a fact — `input/deleted` is.
+    fn apply_event(&mut self, event: &Value) {
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let name = event.get("name").and_then(Value::as_str).unwrap_or("");
+        if kind != "input" {
+            return;
+        }
+        let data = &event["data"];
+        match name {
+            "message" => {
+                let Some(user) = data.get("user").filter(|user| !user.is_null()).cloned() else {
+                    return;
+                };
+                let Some(id) = event
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| data.get("input_id").and_then(Value::as_str))
+                else {
+                    return;
+                };
+                let mode = data
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queue")
+                    .to_string();
+                self.upsert(PendingInput {
+                    id: id.to_string(),
+                    mode,
+                    text: pending_text(&user),
+                    user,
+                });
+            }
+            "applied" | "consumed" | "deleted" => {
+                if let Some(id) = data.get("input_id").and_then(Value::as_str) {
+                    self.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn payload(&self) -> Value {
+        let steering: Vec<&PendingInput> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.mode == "steer")
+            .collect();
+        let follow_up: Vec<&PendingInput> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.mode != "steer")
+            .collect();
+        json!({
+            "steering": steering.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(),
+            "followUp": follow_up.iter().map(|entry| entry.text.as_str()).collect::<Vec<_>>(),
+            "steeringIds": steering.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
+            "followUpIds": follow_up.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// The operator-visible text of a Dima `UserInput`.
+fn pending_text(user: &Value) -> String {
+    user.get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
 struct Bridge {
     dim: DimClient,
     session: Option<SessionBinding>,
@@ -239,6 +387,7 @@ struct Bridge {
     tool_names: HashMap<String, String>,
     usage: UsageTotals,
     running: bool,
+    pending: PendingMirror,
     pending_approvals: HashMap<String, PendingApproval>,
     mcp_binding: Option<mcp_setup::McpBinding>,
     mcp_renew: Option<tokio::task::JoinHandle<()>>,
@@ -269,6 +418,7 @@ impl Bridge {
             tool_names: HashMap::new(),
             usage: UsageTotals::default(),
             running: false,
+            pending: PendingMirror::default(),
             pending_approvals: HashMap::new(),
             mcp_binding: None,
             mcp_renew: None,
@@ -283,6 +433,149 @@ impl Bridge {
         let cwd = env::current_dir()?;
         let persona_id = self.persona_override.clone();
         self.create_session(&cwd, None, persona_id.as_deref()).await
+    }
+
+    /// Read every pending input page from Dima. The endpoint is the same
+    /// source the official web client restores its queue strip from
+    /// (`web/src/stores/chat.ts:637-643`).
+    async fn fetch_pending(&self) -> Result<PendingMirror> {
+        let Some(session) = self.session.as_ref() else {
+            return Ok(PendingMirror::default());
+        };
+        let mut rows = Vec::new();
+        let mut after: Option<Value> = None;
+        loop {
+            let mut params = json!({
+                "sessionId": session.id,
+                "branchId": BRANCH_ID,
+            });
+            if let Some(cursor) = after.take() {
+                params["after"] = cursor;
+            }
+            let page = self.dim.rpc("session.input.pending", params).await?;
+            if let Some(inputs) = page.get("inputs").and_then(Value::as_array) {
+                rows.extend(inputs.iter().cloned());
+            }
+            match page.get("next") {
+                Some(Value::Null) | None => break,
+                Some(next) => after = Some(next.clone()),
+            }
+        }
+        Ok(PendingMirror::from_rows(&rows))
+    }
+
+    async fn refresh_pending(&mut self) -> Result<()> {
+        self.pending = self.fetch_pending().await?;
+        self.emit_queue()
+    }
+
+    fn emit_queue(&self) -> Result<()> {
+        let mut payload = self.pending.payload();
+        payload["type"] = Value::String("queue_update".into());
+        emit(payload)
+    }
+
+    /// Withdraw exactly one queued input. With `steer`, Dima adopts the
+    /// original `user` content as a steering message in the same batch
+    /// (`session.input.withdraw`), which is how the official web queue's
+    /// Steer button works (`web/src/features/chat/QueuedInputs.vue:19-32`).
+    async fn withdraw_queue(&mut self, input_id: &str, steer: bool) -> Result<Value> {
+        self.ensure_session().await?;
+        let Some(session_id) = self.session.as_ref().map(|session| session.id.clone()) else {
+            return Err(anyhow!("no Dima session to withdraw from"));
+        };
+        // Fresh read: the replacement must be exactly what Dima holds,
+        // including images and runtime blocks the queue text omits.
+        let pending = self.fetch_pending().await?;
+        let input = pending.get(input_id).cloned();
+        if steer && input.is_none() {
+            self.pending = pending;
+            self.emit_queue()?;
+            return Ok(json!({"status": "notHeld"}));
+        }
+        let mut params = json!({
+            "sessionId": session_id,
+            "branchId": BRANCH_ID,
+            "inputId": input_id,
+        });
+        if let Some(input) = input.as_ref().filter(|_| steer) {
+            params["steer"] = input.user.clone();
+        }
+        let result = self.dim.rpc("session.input.withdraw", params).await?;
+        if result.get("status").and_then(Value::as_str) == Some("deleted") {
+            self.pending.remove(input_id);
+            if let (Some(input), Some(new_id)) = (
+                input,
+                result
+                    .get("steer")
+                    .and_then(|steer| steer.get("inputId"))
+                    .and_then(Value::as_str),
+            ) {
+                self.pending.upsert(PendingInput {
+                    id: new_id.to_string(),
+                    mode: "steer".into(),
+                    text: input.text,
+                    user: input.user,
+                });
+            }
+        }
+        // The withdrawal reply is published after the input/deleted fact, so
+        // this read is authoritative even when a session event was missed.
+        match self.fetch_pending().await {
+            Ok(pending) => self.pending = pending,
+            Err(error) => {
+                eprintln!("[orbit-dim-bridge] queue refresh after withdraw failed: {error:#}");
+            }
+        }
+        self.emit_queue()?;
+        Ok(result)
+    }
+
+    /// Withdraw every held input, one by one. Dima has no bulk queue clear;
+    /// the echo keeps Orbit's Escape-to-composer behavior.
+    async fn clear_queue(&mut self) -> Result<Value> {
+        self.ensure_session().await?;
+        let Some(session_id) = self.session.as_ref().map(|session| session.id.clone()) else {
+            return Ok(json!({"steering": [], "followUp": []}));
+        };
+        let pending = self.fetch_pending().await?;
+        let mut removed = PendingMirror::default();
+        let mut first_error: Option<anyhow::Error> = None;
+        for input in pending.entries {
+            let result = self
+                .dim
+                .rpc(
+                    "session.input.withdraw",
+                    json!({
+                        "sessionId": session_id,
+                        "branchId": BRANCH_ID,
+                        "inputId": input.id,
+                    }),
+                )
+                .await;
+            match result {
+                Ok(result) if result.get("status").and_then(Value::as_str) == Some("deleted") => {
+                    removed.upsert(input)
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        match self.fetch_pending().await {
+            Ok(pending) => self.pending = pending,
+            Err(error) => {
+                eprintln!("[orbit-dim-bridge] queue refresh after clear failed: {error:#}");
+            }
+        }
+        self.emit_queue()?;
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(removed.payload()),
+        }
     }
 
     async fn create_session(
@@ -367,11 +660,15 @@ impl Bridge {
         });
         self.messages.clear();
         self.usage = UsageTotals::default();
+        self.pending = PendingMirror::default();
         self.pending_approvals.clear();
         self.hydrate_usage();
         self.running = false;
         self.turn = None;
         self.session_name = None;
+        if let Err(error) = self.refresh_pending().await {
+            eprintln!("[orbit-dim-bridge] queue snapshot failed: {error:#}");
+        }
         Ok(())
     }
 
@@ -526,10 +823,14 @@ impl Bridge {
         self.messages = session_store::read_messages(path).unwrap_or_default();
         self.session_name = session_store::last_session_name(path).unwrap_or(None);
         self.usage = UsageTotals::default();
+        self.pending = PendingMirror::default();
         self.pending_approvals.clear();
         self.hydrate_usage();
         self.running = false;
         self.turn = None;
+        if let Err(error) = self.refresh_pending().await {
+            eprintln!("[orbit-dim-bridge] queue snapshot failed: {error:#}");
+        }
         Ok(json!({}))
     }
 
@@ -640,7 +941,7 @@ impl Bridge {
                 .and_then(|session| session.persona_id.clone()),
             "sessionName": self.session_name,
             "messageCount": self.messages.len(),
-            "pendingMessageCount": 0,
+            "pendingMessageCount": self.pending.len(),
             "capabilities": {"extension_ui": []},
         })
     }
@@ -791,6 +1092,14 @@ impl Bridge {
             params["mode"] = Value::String(mode.into());
         }
         self.dim.rpc("session.submit", params).await?;
+        // A queue/steer write is held by Dima until the loop reaches its
+        // boundary; publish the exact mirror (with input ids) so Orbit's
+        // queue bar can act on the real entry, not just its optimistic text.
+        if mode.is_some() {
+            if let Err(error) = self.refresh_pending().await {
+                eprintln!("[orbit-dim-bridge] queue refresh after submit failed: {error:#}");
+            }
+        }
         Ok(json!({
             "disposition": "started",
             "sessionId": self.session.as_ref().map(|session| session.id.clone()),
@@ -940,6 +1249,13 @@ impl Bridge {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         let name = event.get("name").and_then(Value::as_str).unwrap_or("");
         let data = &event["data"];
+        // The queue mirror is event-sourced: input/message adds, and
+        // applied/consumed/deleted remove. Every change is pushed to Orbit in
+        // the same turn so the bar never drifts from Dima's held inputs.
+        if kind == "input" {
+            self.pending.apply_event(event);
+            self.emit_queue()?;
+        }
         match (kind, name) {
             ("turn", "start") => {
                 self.running = true;
@@ -4069,7 +4385,12 @@ async fn dispatch(bridge: &mut Bridge, command: &str, value: &Value) -> Result<V
         "quota.list" => Ok(json!({"providers": []})),
         "get_entries" => Ok(json!({"entries": []})),
         "get_fork_messages" => Ok(json!({"messages": []})),
-        "clear_queue" => Ok(json!({"messages": []})),
+        "withdraw_queue" => {
+            let input_id = required_str(value, "inputId")?;
+            let steer = value.get("steer").and_then(Value::as_bool).unwrap_or(false);
+            bridge.withdraw_queue(input_id, steer).await
+        }
+        "clear_queue" => bridge.clear_queue().await,
         "compact" => Ok(json!({})),
         "set_steering_mode"
         | "set_follow_up_mode"
@@ -4535,5 +4856,74 @@ mod routine_validation_tests {
             .unwrap();
         ensure_routine_trust(&root, "docs_and_examples").unwrap();
         let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod pending_mirror_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn user(text: &str) -> Value {
+        json!({"content": [{"type": "text", "text": text}]})
+    }
+
+    #[test]
+    fn snapshot_keeps_ids_and_splits_lanes_by_mode() {
+        let mirror = PendingMirror::from_rows(&[
+            json!({"inputId": "s1", "mode": "steer", "applied": false, "user": user("tighten")}),
+            json!({"inputId": "q1", "mode": "queue", "applied": false, "user": user("ship it")}),
+            json!({"inputId": "gone", "mode": "queue", "applied": true, "user": user("old")}),
+            json!({"inputId": "img", "mode": "queue", "applied": false,
+                   "user": {"content": [{"type": "image", "source": {"id": "a"}}]}}),
+        ]);
+        let payload = mirror.payload();
+        assert_eq!(payload["steering"], json!(["tighten"]));
+        assert_eq!(payload["followUp"], json!(["ship it", ""]));
+        assert_eq!(payload["steeringIds"], json!(["s1"]));
+        assert_eq!(payload["followUpIds"], json!(["q1", "img"]));
+    }
+
+    #[test]
+    fn session_events_add_then_remove_the_same_id() {
+        let mut mirror = PendingMirror::default();
+        mirror.apply_event(&json!({
+            "type": "input",
+            "name": "message",
+            "id": "q1",
+            "data": {"mode": "queue", "user": user("first")},
+        }));
+        assert_eq!(mirror.len(), 1);
+        assert_eq!(mirror.get("q1").unwrap().text, "first");
+
+        mirror.apply_event(&json!({
+            "type": "input",
+            "name": "applied",
+            "data": {"input_id": "q1", "mode": "queue"},
+        }));
+        assert!(mirror.get("q1").is_none());
+
+        mirror.apply_event(&json!({
+            "type": "input",
+            "name": "message",
+            "id": "q2",
+            "data": {"mode": "queue", "user": user("second")},
+        }));
+        mirror.apply_event(&json!({
+            "type": "input",
+            "name": "deleted",
+            "data": {"input_id": "q2"},
+        }));
+        assert_eq!(mirror.len(), 0);
+    }
+
+    #[test]
+    fn only_text_blocks_become_queue_rows() {
+        let value = json!({"content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "source": {"id": "a"}},
+            {"type": "text", "text": "twice"},
+        ]});
+        assert_eq!(pending_text(&value), "look\ntwice");
     }
 }

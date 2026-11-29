@@ -1104,6 +1104,20 @@ impl OrbitApp {
         // follow-up state refresh, so they are matched BEFORE the
         // data-required branch below.
         match command {
+            // Dima's exact withdraw answers with `deleted` or `notHeld`. The
+            // `queue_update` that follows is authoritative; a not-held input
+            // was already delivered, so the row is gone for a reason worth
+            // saying out loud.
+            "withdraw_queue" => {
+                if data
+                    .and_then(|data| data.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("notHeld")
+                {
+                    self.toast_info(tr!("events.queue_not_held"));
+                }
+                return;
+            }
             "set_model" => {
                 self.send(CommandBody::GetState, "get_state");
                 self.send(

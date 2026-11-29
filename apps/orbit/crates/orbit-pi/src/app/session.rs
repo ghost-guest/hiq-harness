@@ -344,9 +344,9 @@ impl OrbitApp {
         if running {
             // Show it immediately; the next `queue_update` reconciles the list.
             match mode {
-                SendMode::Steer => self.queue.steering.push(text),
+                SendMode::Steer => self.queue.push(QueueLane::Steer, text, None),
                 SendMode::FollowUp => {
-                    self.queue.follow_up.push(text.clone());
+                    self.queue.push(QueueLane::FollowUp, text.clone(), None);
                     self.pending_follow_up = Some(text);
                 }
             }
@@ -674,6 +674,8 @@ impl OrbitApp {
         if !self.send(CommandBody::ClearQueue, "clear_queue") {
             return;
         }
+        let mut queue = queue;
+        queue.forget_input_ids();
         self.queue = queue.clone();
         self.queue_replaced = true;
         for message in queue.steering {
@@ -782,9 +784,27 @@ impl OrbitApp {
         let Some(text) = self.queued_message(target).map(str::to_owned) else {
             return;
         };
+        // Dima holds each queued message under a real input id and withdraws
+        // exactly that one, adopting the replacement as a steer in the same
+        // batch (`session.input.withdraw`). Do not rebuild the whole queue:
+        // a clear-then-resubmit window lets the live turn consume the wrong
+        // message and briefly empties the bar.
+        if let Some(input_id) = self.queue.input_id(target.lane, target.index) {
+            if self.send(
+                CommandBody::WithdrawQueue {
+                    input_id: input_id.to_string(),
+                    steer: true,
+                },
+                "withdraw_queue",
+            ) {
+                cx.notify();
+            }
+            return;
+        }
+        // pi has no per-message queue command; its only path is a rebuild.
         let mut queue = self.queue.clone();
-        queue.lane_mut(target.lane).remove(target.index);
-        queue.steering.insert(0, text);
+        queue.remove(target.lane, target.index);
+        queue.insert(QueueLane::Steer, 0, text, None);
         self.replace_queue(queue);
         cx.notify();
     }

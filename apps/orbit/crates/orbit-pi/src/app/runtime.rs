@@ -84,7 +84,7 @@ impl OrbitApp {
         if matches!(command, "follow_up" | "steer") {
             if let Some(text) = self.pending_follow_up.take() {
                 if let Some(pos) = self.queue.follow_up.iter().position(|t| *t == text) {
-                    self.queue.follow_up.remove(pos);
+                    self.queue.remove(QueueLane::FollowUp, pos);
                 }
                 if self.input.read(cx).text().trim().is_empty() {
                     self.input.update(cx, |input, cx| input.set_text(text, cx));

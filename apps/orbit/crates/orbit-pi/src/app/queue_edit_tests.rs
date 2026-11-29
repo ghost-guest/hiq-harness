@@ -2,12 +2,12 @@
 //! edited before pi delivers it, and can be pushed ahead of the rest of the
 //! queue.
 //!
-//! pi's protocol has no per-message queue command — `queue_update` reports the
-//! lanes as bare strings and `clear_queue` drops everything at once — so an
-//! edit or a promotion is a rebuild: clear, then re-queue the survivors in
-//! their lanes and order. These tests pin the wire sequence that rebuild
-//! produces and the mirror the bar reads, because both are easy to get subtly
-//! wrong (a dropped message, a lane swap, the stale `clear_queue` echo
+//! pi's protocol has no per-message queue command, so its fallback is a
+//! rebuild: clear, then re-queue the survivors. Dima exposes exact ids through
+//! `session.input.pending`; its `queue_update` mirror carries those ids and
+//! withdraws one message with `session.input.withdraw` instead. These tests
+//! pin both paths and the mirror the bar reads, because both are easy to get
+//! subtly wrong (a dropped message, a lane swap, the stale `clear_queue` echo
 //! resurrecting the old rows).
 #![cfg(unix)]
 
@@ -105,6 +105,7 @@ fn queue(steering: &[&str], follow_up: &[&str]) -> PendingQueue {
     PendingQueue {
         steering: steering.iter().map(|s| (*s).to_owned()).collect(),
         follow_up: follow_up.iter().map(|s| (*s).to_owned()).collect(),
+        ..PendingQueue::default()
     }
 }
 
@@ -240,6 +241,115 @@ fn send_now_promotes_a_follow_up_into_the_steer_lane(cx: &mut gpui::TestAppConte
     assert_eq!(wire_message(&commands[1]), "send me first");
     assert_eq!(wire_message(&commands[2]), "keep going");
     assert_eq!(wire_message(&commands[3]), "first");
+}
+
+/// Dima's queue mirror carries the engine's `inputId`. "Send now" must
+/// withdraw exactly that input and let Dima adopt it as a steer in one batch;
+/// rebuilding the queue would re-submit survivors under fresh ids and open a
+/// window where the live turn consumes the wrong message.
+#[gpui::test]
+fn send_now_with_an_input_id_uses_the_exact_withdraw(cx: &mut gpui::TestAppContext) {
+    let (app, fake) = app_with_logging_pi(cx, "exact-withdraw");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.queue = PendingQueue::from_value(&serde_json::json!({
+                "steering": [],
+                "followUp": ["send me first"],
+                "steeringIds": [],
+                "followUpIds": ["input-42"],
+            }));
+            fake.clear();
+
+            app.send_queued_now(follow_up(0), cx);
+
+            assert_eq!(
+                app.queue.follow_up,
+                vec!["send me first"],
+                "the authoritative queue_update owns the local mirror"
+            );
+            assert!(app.queue.steering.is_empty());
+        });
+    });
+
+    let commands = fake.wait_for(1);
+    assert_eq!(wire_types(&commands), vec!["withdraw_queue"]);
+    assert_eq!(commands[0]["inputId"], "input-42");
+    assert_eq!(commands[0]["steer"], true);
+}
+
+/// The row's button is a real pointer target, not only a handler the tests can
+/// call: clicking it must withdraw that input and leave the reader on the same
+/// session. A hit-testing regression here looks like the app "switching
+/// screens" while the message stays in the engine's queue.
+#[gpui::test]
+fn clicking_send_now_withdraws_without_leaving_the_session(cx: &mut gpui::TestAppContext) {
+    let (app, fake) = app_with_logging_pi(cx, "click-exact-withdraw");
+    let cx = cx.add_empty_window();
+    let draw = |cx: &mut gpui::VisualTestContext| {
+        let _ = cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(1200.), gpui::px(800.)),
+            |_, _| app.clone(),
+        );
+    };
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(800.)));
+    cx.update(|_, cx| {
+        app.update(cx, |app, _| {
+            for dependency in &mut app.deps {
+                dependency.installed = true;
+            }
+            app.layout_restored = true;
+            app.setup_open = false;
+            app.sidebar_visible = false;
+            app.current_workspace = Some(std::env::temp_dir());
+            app.current_session_path = Some(std::env::temp_dir().join("queue-click.jsonl"));
+            app.transcript.append_user_message("earlier", Vec::new());
+            app.queue = PendingQueue::from_value(&serde_json::json!({
+                "steering": [],
+                "followUp": ["send me first"],
+                "steeringIds": [],
+                "followUpIds": ["input-42"],
+            }));
+            fake.clear();
+        });
+    });
+    draw(cx);
+
+    let button_bounds = cx
+        .debug_bounds("queue-row-0-send-now")
+        .expect("the send-now control is on screen");
+    let button = button_bounds.center();
+    cx.simulate_mouse_move(button, None, gpui::Modifiers::none());
+    draw(cx);
+    // A real click crosses a frame between press and release. The row's
+    // press state repaints, so the release must be hit-tested against that
+    // frame; ``simulate_click`` fires both events without one.
+    cx.simulate_mouse_down(button, gpui::MouseButton::Left, gpui::Modifiers::none());
+    draw(cx);
+    cx.simulate_mouse_up(button, gpui::MouseButton::Left, gpui::Modifiers::none());
+
+    let session = cx.update(|_, cx| {
+        let app = app.read(cx);
+        (
+            app.current_session_path.clone(),
+            app.settings_open,
+            app.git_open,
+            app.usage_open,
+        )
+    });
+    assert_eq!(
+        session.0,
+        Some(std::env::temp_dir().join("queue-click.jsonl")),
+        "send-now must not leave the session it was drawn in"
+    );
+    assert!(
+        !session.1 && !session.2 && !session.3,
+        "send-now must not open Settings, Git, or Usage"
+    );
+    let commands = fake.wait_for(1);
+    assert_eq!(wire_types(&commands), vec!["withdraw_queue"]);
+    assert_eq!(commands[0]["inputId"], "input-42");
+    assert_eq!(commands[0]["steer"], true);
 }
 
 /// The message pi delivers next has nowhere to move, so the action must not

@@ -38,6 +38,18 @@ pub enum CommandBody {
     Abort,
     /// Drop everything queued for the current session.
     ClearQueue,
+    /// Withdraw one queued message by the engine's own input id, optionally
+    /// re-submitting it as a steering message in the same batch.
+    ///
+    /// Dima exposes this as `session.input.withdraw`; the id comes from
+    /// `session.input.pending` and the `queue_update` mirror. pi has no
+    /// per-message queue command, so its fallback stays `clear_queue` +
+    /// re-queue.
+    WithdrawQueue {
+        #[serde(rename = "inputId")]
+        input_id: String,
+        steer: bool,
+    },
     /// Inject a message into the running turn without aborting it. Delivered
     /// after the current assistant turn finishes its tool calls, before the
     /// next LLM call. Images are `{type:"image", data: base64, mimeType}`.
@@ -1416,13 +1428,23 @@ pub enum QueueLane {
 pub struct PendingQueue {
     pub steering: Vec<String>,
     pub follow_up: Vec<String>,
+    /// Engine-side ids parallel to each lane, when the engine exposes
+    /// per-message queue operations. Empty (or `None` entries) on pi.
+    pub steering_ids: Vec<Option<String>>,
+    pub follow_up_ids: Vec<Option<String>>,
 }
 
 impl PendingQueue {
     pub fn from_value(value: &Value) -> Self {
+        let steering = string_list(value.get("steering"));
+        let follow_up = string_list(value.get("followUp"));
+        let steering_ids = id_list(value.get("steeringIds"), steering.len());
+        let follow_up_ids = id_list(value.get("followUpIds"), follow_up.len());
         Self {
-            steering: string_list(value.get("steering")),
-            follow_up: string_list(value.get("followUp")),
+            steering,
+            follow_up,
+            steering_ids,
+            follow_up_ids,
         }
     }
 
@@ -1451,6 +1473,67 @@ impl PendingQueue {
         }
     }
 
+    /// The engine-side id for one queued message, when it has one.
+    pub fn input_id(&self, lane: QueueLane, index: usize) -> Option<&str> {
+        let ids = match lane {
+            QueueLane::Steer => &self.steering_ids,
+            QueueLane::FollowUp => &self.follow_up_ids,
+        };
+        ids.get(index).and_then(Option::as_deref)
+    }
+
+    /// Append a message and its optional engine id, keeping both lanes'
+    /// parallel arrays aligned.
+    pub fn push(&mut self, lane: QueueLane, message: String, input_id: Option<String>) {
+        let (messages, ids) = match lane {
+            QueueLane::Steer => (&mut self.steering, &mut self.steering_ids),
+            QueueLane::FollowUp => (&mut self.follow_up, &mut self.follow_up_ids),
+        };
+        messages.push(message);
+        ids.push(input_id);
+    }
+
+    /// Insert a message and its optional engine id at `index`.
+    pub fn insert(
+        &mut self,
+        lane: QueueLane,
+        index: usize,
+        message: String,
+        input_id: Option<String>,
+    ) {
+        let (messages, ids) = match lane {
+            QueueLane::Steer => (&mut self.steering, &mut self.steering_ids),
+            QueueLane::FollowUp => (&mut self.follow_up, &mut self.follow_up_ids),
+        };
+        let index = index.min(messages.len());
+        messages.insert(index, message);
+        ids.insert(index.min(ids.len()), input_id);
+    }
+
+    /// Remove one message and its parallel id.
+    pub fn remove(&mut self, lane: QueueLane, index: usize) -> Option<String> {
+        let (messages, ids) = match lane {
+            QueueLane::Steer => (&mut self.steering, &mut self.steering_ids),
+            QueueLane::FollowUp => (&mut self.follow_up, &mut self.follow_up_ids),
+        };
+        if index >= messages.len() {
+            return None;
+        }
+        if index < ids.len() {
+            ids.remove(index);
+        }
+        Some(messages.remove(index))
+    }
+
+    /// Drop all engine ids: a rebuilt queue is re-submitted and gets new ones
+    /// from the engine's next `queue_update`.
+    pub fn forget_input_ids(&mut self) {
+        self.steering_ids.clear();
+        self.follow_up_ids.clear();
+        self.steering_ids.resize(self.steering.len(), None);
+        self.follow_up_ids.resize(self.follow_up.len(), None);
+    }
+
     /// The queued text joined back together (steering first), for restoring
     /// into the composer after `clear_queue`.
     pub fn restore_text(&self) -> Option<String> {
@@ -1476,6 +1559,21 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn id_list(value: Option<&Value>, len: usize) -> Vec<Option<String>> {
+    let mut ids: Vec<Option<String>> = value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.resize(len, None);
+    ids.truncate(len);
+    ids
 }
 
 fn json_u64(value: &Value) -> Option<u64> {
@@ -2008,11 +2106,16 @@ mod tests {
     fn pending_queue_parses_and_restores_text() {
         let value = serde_json::json!({
             "steering": ["Focus on error handling"],
-            "followUp": ["After that, summarize"]
+            "followUp": ["After that, summarize"],
+            "steeringIds": ["s1"],
+            "followUpIds": ["q1"]
         });
         let queue = PendingQueue::from_value(&value);
         assert_eq!(queue.steering, vec!["Focus on error handling"]);
         assert_eq!(queue.follow_up, vec!["After that, summarize"]);
+        assert_eq!(queue.input_id(QueueLane::Steer, 0), Some("s1"));
+        assert_eq!(queue.input_id(QueueLane::FollowUp, 0), Some("q1"));
+        assert_eq!(queue.input_id(QueueLane::FollowUp, 1), None);
         assert_eq!(queue.len(), 2);
         assert!(!queue.is_empty());
         assert_eq!(
@@ -2020,6 +2123,23 @@ mod tests {
             Some("Focus on error handling\n\nAfter that, summarize")
         );
         assert!(PendingQueue::default().restore_text().is_none());
+    }
+
+    #[test]
+    fn withdraw_queue_serializes_by_input_id() {
+        let wire = Command::new(
+            "w1",
+            CommandBody::WithdrawQueue {
+                input_id: "input-7".into(),
+                steer: true,
+            },
+        )
+        .to_wire()
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(parsed["type"], "withdraw_queue");
+        assert_eq!(parsed["inputId"], "input-7");
+        assert_eq!(parsed["steer"], true);
     }
 
     // ── provider authentication protocol ───────────────────────────────

@@ -241,6 +241,7 @@ fn queue_bar_is_one_compact_grouped_surface(cx: &mut gpui::TestAppContext) {
         PendingQueue {
             steering: vec![],
             follow_up: vec!["i need the simple and minimal website design".into()],
+            ..PendingQueue::default()
         },
         cx,
     )
@@ -274,6 +275,7 @@ fn queue_bar_is_one_compact_grouped_surface(cx: &mut gpui::TestAppContext) {
         PendingQueue {
             steering: vec!["tighten the hero".into()],
             follow_up: vec!["i need the simple and minimal website design".into()],
+            ..PendingQueue::default()
         },
         cx,
     )
@@ -337,6 +339,7 @@ fn a_queued_skill_file_stays_clamped_inside_its_row(cx: &mut gpui::TestAppContex
         app.queue = PendingQueue {
             steering: vec![],
             follow_up: vec![skill],
+            ..PendingQueue::default()
         }
     });
     let _ = cx.draw(
@@ -620,6 +623,7 @@ fn an_edited_row_holds_its_inline_field(cx: &mut gpui::TestAppContext) {
             app.queue = PendingQueue {
                 steering: vec![],
                 follow_up: vec!["tighten the hero copy".into()],
+                ..PendingQueue::default()
             };
             app
         })
