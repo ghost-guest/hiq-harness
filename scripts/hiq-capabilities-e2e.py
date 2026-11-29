@@ -16,6 +16,8 @@ import json
 import os
 import select
 import shutil
+import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -216,7 +218,8 @@ def isolated_env(work: Path, bin_dir: Path) -> dict[str, str]:
     home = work / "home"
     dim_root = work / "dimroot"
     dim_home = work / "dimhome"
-    for directory in (home, dim_root, dim_home, work / "ws"):
+    temp_dir = work / "tmp"
+    for directory in (home, dim_root, dim_home, work / "ws", temp_dir):
         directory.mkdir(parents=True, exist_ok=True)
     (work / "access.json").write_text(
         json.dumps({"mode": "full-access"}) + "\n", encoding="utf-8"
@@ -234,11 +237,36 @@ def isolated_env(work: Path, bin_dir: Path) -> dict[str, str]:
             "HIQ_TOOLS_MCP": str(bin_dir / "hiq-tools-mcp"),
             "HIQ_EXTERNAL_RUNNER": str(bin_dir / "hiq-external-runner"),
             "HIQ_AGENT_DESKTOP_BIN": str(bin_dir / "agent-desktop"),
+            "HIQ_XERJ_BIN": str(bin_dir / "xerj"),
+            "HIQ_XERJ_DATA_DIR": str(work / "xerj"),
+            "HIQ_XERJ_PORT": str(free_port()),
+            # chromiumoxide stores its profile under TMPDIR. The packaged
+            # browser test must not share the profile of a HIQ instance or a
+            # previous run, or Chrome aborts on its SingletonLock.
+            "TMPDIR": str(temp_dir),
             "HIQ_DIM_RPC_TIMEOUT_SECS": "600",
             "DIM_USER_AGENT": "hiq/e2e",
         }
     )
     return env
+
+
+def free_port() -> int:
+    # XERJ binds BASE (Elasticsearch-compatible), BASE+1 (native REST) and
+    # BASE+2 (gRPC). Probe all three, otherwise a free BASE can still fail.
+    for base in range(20000, 60000, 3):
+        if all(port_is_free(base + offset) for offset in range(3)):
+            return base
+    raise RuntimeError("no free three-port range for XERJ")
+
+
+def port_is_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        try:
+            listener.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        return True
 
 
 def one_shot(binary: Path, env: dict[str, str], cwd: Path, *args: str) -> dict:
@@ -404,6 +432,74 @@ def run_external_agents(
     return outputs
 
 
+def run_xerj_smoke(bin_dir: Path, env: dict[str, str], workspace: Path, work: Path) -> dict:
+    """Exercise the packaged XERJ launcher, node and search path."""
+    data_dir = work / "xerj"
+    port = env["HIQ_XERJ_PORT"]
+    client = McpClient(bin_dir / "hiq-xerj", env, workspace)
+    launch = data_dir / "node.launch.json"
+    try:
+        names = client.tools()
+        required = {"xerj_search", "xerj_status", "xerj_memory_store"}
+        assert required <= set(names), sorted(required - set(names))
+        status = client.call_text("xerj_status", {})
+        assert "is UP" in status, status[-2000:]
+        if launch.exists():
+            port = json.loads(launch.read_text(encoding="utf-8")).get("port", port)
+
+        corpus = work / "xerj-corpus"
+        corpus.mkdir()
+        (corpus / "probe.rs").write_text(
+            'fn xerj_hiq_probe() -> &\'static str { "HIQ_XERJ_PLUGIN_OK" }\n',
+            encoding="utf-8",
+        )
+        indexed = subprocess.run(
+            [
+                str(bin_dir / "xerj"),
+                "autoindex",
+                str(corpus),
+                "--url",
+                f"http://127.0.0.1:{port}",
+                "--prefix",
+                "hiq-e2e",
+                "--no-graph",
+                "--no-semantic",
+                "--workers",
+                "2",
+                "--max-minutes",
+                "0",
+            ],
+            cwd=workspace,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=180,
+        )
+        if indexed.returncode != 0:
+            raise RuntimeError(
+                f"xerj autoindex failed ({indexed.returncode})\n"
+                f"stdout:\n{indexed.stdout}\nstderr:\n{indexed.stderr}"
+            )
+        searched = client.call_text(
+            "xerj_search",
+            {"prefix": "hiq-e2e", "query": "xerj_hiq_probe", "size": 1},
+        )
+        assert "xerj_hiq_probe" in searched and "hiq-e2e-docs" in searched, (
+            searched[-2000:]
+        )
+        print("PASS XERJ packaged launcher/node/autoindex/search")
+        return {"port": port, "tools": len(names), "dataDir": str(data_dir)}
+    finally:
+        client.close()
+        if launch.exists():
+            try:
+                pid = json.loads(launch.read_text(encoding="utf-8")).get("pid")
+                if isinstance(pid, int):
+                    os.kill(pid, signal.SIGTERM)
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -437,6 +533,8 @@ def main() -> int:
         bin_dir / "hiq-tools-mcp",
         bin_dir / "hiq-external-runner",
         bin_dir / "agent-desktop",
+        bin_dir / "hiq-xerj",
+        bin_dir / "xerj",
     ]
     missing = [str(path) for path in required if not os.access(path, os.X_OK)]
     if missing:
@@ -479,6 +577,9 @@ def main() -> int:
         print(f"PASS plugins installed runtimes={runtimes}")
         result["plugins"] = runtimes
         result["passes"].append("plugins.install_list_runtime")
+
+        result["xerj"] = run_xerj_smoke(bin_dir, env, workspace, work)
+        result["passes"].append("xerj.launcher_node_search")
 
         # Dima materializes plugin tools when a session is created. The bridge
         # created its first session during get_state, before the plugins

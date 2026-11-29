@@ -62,6 +62,7 @@ impl OrbitApp {
         self.tick_wallpaper_library(cx);
         self.tick_repo_star(cx);
         self.tick_background(cx);
+        self.tick_computer_hud(cx);
         // A workspace trusted mid-run reloads project resources only once
         // the current run has settled.
         self.tick_project_trust(cx);
@@ -533,9 +534,11 @@ impl OrbitApp {
                 // `select` / `input` primitives route to the inline panel.
                 Event::ToolExecutionStart { value } => {
                     self.on_ask_tool_start(value, cx);
+                    self.on_computer_tool_start(value, cx);
                 }
                 Event::ToolExecutionEnd { value } => {
                     self.on_ask_tool_end(value, cx);
+                    self.on_computer_tool_end(value, cx);
                 }
                 _ => {}
             }

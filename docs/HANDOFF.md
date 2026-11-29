@@ -15,6 +15,63 @@
 
 ---
 
+## 2026-11-29：RTK 内置（当前）
+
+用户要求把 `rtk-ai/rtk` 集成进 HIQ，必须用 Rust/Go，且不能影响前缀缓存。
+结论和完整依据见 [`docs/RTK-INTEGRATION.md`](RTK-INTEGRATION.md)。
+
+**接入方式**：不走 MCP，不改工具定义。HIQ 自带一个 Rust 包装器
+`crates/hiq-rtk-shell`，安装为
+`Contents/Resources/bin/hiq-shell/bash`；`orbit-dim-bridge` 启动 HIQ 自己的
+Dima daemon 时写入 `exec-shell.json`，把 Dima 的 `exec` shell 指到它。
+包装器只在 `-c` / `-lc` 时调用 `rtk rewrite -- <script>`，按 RTK Pi 扩展
+`hooks/pi/rtk.ts:20,40-52,120-129` 的协议：2 秒超时、只接受 exit 0/3、
+已带 `rtk ` 或 `RTK_DISABLED=1` 时跳过、任何异常 fail-open。RTK 的
+`rewrite_cmd.rs:111-123` 说明 0/3 输出改写、1/2 不输出；Dima 的
+`host_platform.rs:1892-1948` 固定构造 `shell -lc`，`:2668-2714` 只接受
+basename 为 bash/zsh/sh/dash/ksh 的 shell，所以包装器文件名必须是 `bash`。
+
+**缓存口径**：RTK 不修改 system prompt、工具数组、工具顺序或历史前缀，
+只可能缩小当前工具结果 `d`。因此它不会降低 `P / (P + d)`，但不能单独把
+短会话推到 99.5%；那仍取决于 `P` 的长度和 128-token 块对齐。不要把这个
+改动当成缓存命中率的替代方案。
+
+**许可证**：只打包 `rtk-oss`（Apache-2.0，hook core + 命令过滤器），
+不打包含 BUSL-1.1 compression engine 的完整版。`scripts/fetch-rtk.sh`
+固定 `v1.2.1` 并校验上游 `checksums.txt`；二进制不进 Git，许可证放在
+`vendor/licenses/rtk-LICENSE` 并随 App 打包。
+
+**验证**：`cargo test -q -p hiq-rtk-shell`、`cargo test -q -p orbit-dim-bridge`、
+包装器真实 `git status` smoke、`bash scripts/self-update.sh`，以及安装版
+`host.exec_shell.get` 的 `executablePath` 指向
+`.../Resources/bin/hiq-shell/bash`。
+
+---
+
+## 2026-11-28 晚：XERJ 内置（当前）
+
+`xerj-org/xerj@v1.0.0-rc.105` 以官方 Rust MCP 插件形式接入 HIQ，不 fork
+引擎、不重写协议：
+
+- `crates/hiq-xerj` 只做薄 launcher：定位 `xerj`、确保本地节点就绪、设置
+  `XERJ_URL`，然后 `exec xerj mcp`，把上游 25 个工具原样交给 Dima。
+- 节点用上游 `--detach` 启动，客户端断开不会带走节点；`--port` 会同时占用
+  BASE/BASE+1/BASE+2，因此 launcher 先探测连续三个空闲端口，再从
+  `node.launch.json` 读取实际端口。
+- 数据目录固定在 `~/Library/Application Support/HIQ/xerj`；`XERJ_DISABLE_FEEDBACK=true`
+  关闭上游 field-report / corpus-feedback 网络上报。
+- 无角色会话自动挂载全部 XERJ 工具；角色有工具白名单时，只有明确包含
+  `xerj_*` 才挂载，避免 `xerj_autoindex_remove` 等写工具绕过角色边界。
+- 插件包在 `plugins/hiq-xerj/`（`hiq-plugin.json` + `dim-plugin.json` +
+  `mcp.json`）；`scripts/fetch-xerj.sh` 从上游 release 下载并校验 SHA256，
+  二进制不进 Git。引擎源码 Apache-2.0；上游 release 二进制含专有 Query-1
+  model crates，但默认不启用 `--facts-model-dir`。
+
+验收：`cargo test -q -p hiq-xerj`、`cargo test -q -p orbit-dim-bridge`、
+`scripts/self-update.sh` 全通过；打包 E2E 实测 launcher → 节点 → autoindex →
+MCP `xerj_search`，安装版 `HIQ.app` 内可见 `hiq-xerj`/`xerj`，真实会话的
+`xerj mcp` 由 HIQ Dima daemon 拉起。
+
 ## 2026-11-28 晚：记忆三层 + 缓存命中率收口（当前）
 
 ### 1. 记忆用哪个开源项目的形式

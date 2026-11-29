@@ -45,12 +45,15 @@ cargo test -q \
   -p hiq-relay \
   -p hiq-external-runner \
   -p hiq-tools-mcp \
-  -p hiq-memory-mcp
+  -p hiq-memory-mcp \
+  -p hiq-xerj \
+  -p hiq-rtk-shell
 
 step "2/6 Orbit desktop tests"
 ( cd "$ROOT/apps/orbit" && cargo test -q -p orbit-pi --bin orbit-pi )
 
-step "3/6 build official Rust/Go plugins"
+step "3/6 fetch RTK OSS and build official Rust/Go plugins"
+bash "$ROOT/scripts/fetch-rtk.sh"
 bash "$ROOT/scripts/build-plugins.sh"
 
 step "4/6 build release HIQ.app"
@@ -61,6 +64,14 @@ PROFILE="$PROFILE" bash "$ROOT/scripts/bundle-macos.sh"
 }
 [ -x "$BUILT/Contents/Resources/bin/hiq-relay" ] || {
   echo "FAIL 打包后缺少 hiq-relay"
+  exit 1
+}
+[ -x "$BUILT/Contents/Resources/bin/hiq-shell/bash" ] || {
+  echo "FAIL 打包后缺少 RTK shell wrapper"
+  exit 1
+}
+[ -x "$BUILT/Contents/Resources/bin/rtk" ] || {
+  echo "FAIL 打包后缺少 rtk-oss"
   exit 1
 }
 

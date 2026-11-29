@@ -37,6 +37,10 @@ struct BrowserSession {
 #[derive(Clone)]
 struct ToolsServer {
     browser: Arc<Mutex<Option<BrowserSession>>>,
+    /// One `agent-desktop` session per HIQ conversation. The CLI scopes its
+    /// presentation cursor and ref map by this id; a constant would let two
+    /// open conversations cancel each other's overlay.
+    desktop_session: Arc<Mutex<Option<String>>>,
     external: ExternalAgentStore,
     tool_router: ToolRouter<Self>,
 }
@@ -117,6 +121,7 @@ impl ToolsServer {
     fn new() -> Self {
         Self {
             browser: Arc::new(Mutex::new(None)),
+            desktop_session: Arc::new(Mutex::new(None)),
             external: ExternalAgentStore::from_env(),
             tool_router: filter_router(tool_allowlist()),
         }
@@ -194,6 +199,77 @@ impl ToolsServer {
                 &format!("{} 秒内没有返回", DESKTOP_TIMEOUT.as_secs()),
             ),
         }
+    }
+
+    /// Lazily create the per-conversation `agent-desktop` session and turn on
+    /// its presentation-only cursor. `--no-trace` keeps the session manifest
+    /// light: HIQ uses the session for overlay/ref scoping, not for trace
+    /// replay. A session failure must never fail the actual desktop action,
+    /// so every error here degrades to "run without a session".
+    async fn ensure_desktop_session(&self) -> Option<String> {
+        if env::var("HIQ_COMPUTER_CURSOR").is_ok_and(|value| value == "off") {
+            return None;
+        }
+        let mut guard = self.desktop_session.lock().await;
+        if let Some(session) = guard.as_ref() {
+            return Some(session.clone());
+        }
+        let Some(binary) = find_agent_desktop() else {
+            return None;
+        };
+        let conversation = env::var("HIQ_SESSION_ID").unwrap_or_else(|_| "hiq".to_string());
+        let name = format!("hiq-{conversation}");
+        let mut output = start_agent_desktop_session(&binary, &name, true)
+            .await
+            .ok()?;
+        if !output.status.success() {
+            // The overlay is best-effort (older builds or a headless host may
+            // refuse it); the session itself still scopes refs.
+            output = start_agent_desktop_session(&binary, &name, false)
+                .await
+                .ok()?;
+        }
+        if !output.status.success() {
+            eprintln!(
+                "[hiq-tools] agent-desktop session start failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return None;
+        }
+        let session = session_id_from_start(&output.stdout)?;
+        // `session start --cursor` installs the default look; re-enabling with
+        // a label is what makes the overlay read as HIQ rather than an
+        // anonymous pointer. Best-effort: the ref-scoped session is still
+        // useful when a host cannot render the overlay.
+        let _ = Command::new(&binary)
+            .args([
+                "cursor-overlay",
+                "enable",
+                "--session",
+                &session,
+                "--label",
+                "HIQ",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .await;
+        *guard = Some(session.clone());
+        Some(session)
+    }
+
+    /// Desktop UI actions share one session. Status/permissions probes stay
+    /// session-less: they only read TCC state and must not create an overlay.
+    async fn desktop_action(&self, args: &[String]) -> String {
+        let session = self.ensure_desktop_session().await;
+        let mut scoped = Vec::with_capacity(args.len() + 2);
+        if let Some(session) = session {
+            scoped.push("--session".to_string());
+            scoped.push(session);
+        }
+        scoped.extend_from_slice(args);
+        self.desktop(&scoped).await
     }
 }
 
@@ -377,7 +453,7 @@ impl ToolsServer {
             args.push("--window-id".to_string());
             args.push(window_id);
         }
-        self.desktop(&args).await
+        self.desktop_action(&args).await
     }
 
     #[tool(description = "点击 desktop_snapshot 返回的完整 ref（例如 @s8f3k2p9:e8）。")]
@@ -385,7 +461,7 @@ impl ToolsServer {
         &self,
         Parameters(DesktopRefArgs { ref_id }): Parameters<DesktopRefArgs>,
     ) -> String {
-        self.desktop(&["click".to_string(), ref_id]).await
+        self.desktop_action(&["click".to_string(), ref_id]).await
     }
 
     #[tool(description = "向 desktop_snapshot 返回的输入 ref 写入文本。")]
@@ -402,7 +478,7 @@ impl ToolsServer {
             args.push("--replace".to_string());
         }
         args.push(text);
-        self.desktop(&args).await
+        self.desktop_action(&args).await
     }
 
     #[tool(description = "发送键盘快捷键，例如 cmd+s、enter 或 ctrl+shift+p。")]
@@ -410,7 +486,7 @@ impl ToolsServer {
         &self,
         Parameters(DesktopPressArgs { keys }): Parameters<DesktopPressArgs>,
     ) -> String {
-        self.desktop(&["press".to_string(), keys]).await
+        self.desktop_action(&["press".to_string(), keys]).await
     }
 
     #[tool(description = "列出 HIQ 支持的外部 Agent 及本机安装状态。")]
@@ -572,9 +648,71 @@ fn find_agent_desktop() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// `session start` answers with the standard CLI envelope; only the id is
+/// needed here. Kept pure so the overlay wiring can be tested without macOS.
+fn session_id_from_start(stdout: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(stdout).ok()?;
+    value
+        .pointer("/data/session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+async fn start_agent_desktop_session(
+    binary: &std::path::Path,
+    name: &str,
+    cursor: bool,
+) -> std::io::Result<std::process::Output> {
+    let mut command = Command::new(binary);
+    command.args(["session", "start", "--name", name, "--no-trace"]);
+    if cursor {
+        command.arg("--cursor");
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server = ToolsServer::new().serve(rmcp::transport::stdio()).await?;
+    let tools = ToolsServer::new();
+    let desktop_session = tools.desktop_session.clone();
+    // Old sessions are only useful while their overlay child is alive; a
+    // killed HIQ window cannot end its session, so sweep provably-stale ones
+    // whenever a new sidecar starts.
+    if let Some(binary) = find_agent_desktop() {
+        tokio::spawn(async move {
+            let _ = Command::new(binary).args(["session", "gc"]).output().await;
+        });
+    }
+    let server = tools.serve(rmcp::transport::stdio()).await?;
     server.waiting().await?;
+    let session = desktop_session.lock().await.clone();
+    if let (Some(binary), Some(session)) = (find_agent_desktop(), session) {
+        let _ = Command::new(binary)
+            .args(["session", "end", "--session", &session])
+            .output()
+            .await;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod desktop_session_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_session_id_from_the_cli_envelope() {
+        let stdout = br#"{"version":"2.6","ok":true,"command":"session","data":{"session_id":"run-42","name":"hiq-demo"}}"#;
+        assert_eq!(session_id_from_start(stdout).as_deref(), Some("run-42"));
+    }
+
+    #[test]
+    fn a_failed_envelope_has_no_session_id() {
+        let stdout = br#"{"version":"2.6","ok":false,"error":{"code":"X"}}"#;
+        assert_eq!(session_id_from_start(stdout), None);
+    }
 }

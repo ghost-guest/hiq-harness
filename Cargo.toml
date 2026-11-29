@@ -16,6 +16,8 @@ members = [
     "crates/hiq-capabilities",
     "crates/hiq-memory-mcp",
     "crates/hiq-tools-mcp",
+    "crates/hiq-xerj",
+    "crates/hiq-rtk-shell",
     "crates/hiq-gateway",
     "crates/hiq-relay",
     "crates/orbit-dim-bridge",

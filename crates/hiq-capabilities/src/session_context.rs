@@ -45,7 +45,9 @@ pub fn load_with_persona(
     let selected = persona_id
         .map(str::to_string)
         .or_else(|| env::var("HIQ_PERSONA_ID").ok());
-    let persona = PersonaStore::from_env()
+    let store = PersonaStore::from_env();
+    store.ensure_builtins()?;
+    let persona = store
         .active(selected.as_deref(), Some(cwd))?
         .map(|persona| persona.runtime());
     let mut sections = Vec::new();

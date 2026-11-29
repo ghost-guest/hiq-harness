@@ -1,0 +1,6 @@
+{
+  "name": "hiq-xerj",
+  "description": "XERJ local search, code retrieval, memory and RAG as HIQ MCP tools",
+  "version": "0.1.0",
+  "mcp": "mcp.json"
+}

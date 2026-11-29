@@ -11,7 +11,8 @@ use crate::theme::{
 };
 use crate::ui::icon::icon;
 use gpui::{
-    div, AnyElement, FontWeight, Hsla, IntoElement, ParentElement, Pixels, SharedString, Styled,
+    div, AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, Styled,
 };
 
 /// A text field's box, Zed's `InputField`: at least 32px tall, `px_2`
@@ -215,14 +216,24 @@ fn form_label_with(
         None => label,
     };
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(DynamicSpacing::Base02.px(theme))
-        .child(label)
+        .child(
+            label
+                .w_full()
+                .min_w_0()
+                .debug_selector(|| "form-row-label".to_string()),
+        )
         .children(hint.map(|hint| {
             div()
+                .w_full()
+                .min_w_0()
                 .text_size(TextSize::XSmall.px(theme))
                 .text_color(theme.text_muted)
+                .whitespace_normal()
                 .child(hint)
         }))
 }
@@ -231,6 +242,7 @@ fn form_label_with(
 mod tests {
     use super::*;
     use crate::theme::ThemeId;
+    use gpui::AppContext;
 
     #[test]
     fn a_multiline_field_stretches_its_input_and_never_shrinks_below_one_line() {
@@ -282,5 +294,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn form_row_labels_use_the_full_control_width(cx: &mut gpui::TestAppContext) {
+        struct Layout;
+
+        impl gpui::Render for Layout {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let theme = Theme::for_id(ThemeId::ALL[0]);
+                div()
+                    .w(gpui::px(640.))
+                    .p(gpui::px(16.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        FormRow::new(
+                            "自建中继地址",
+                            div()
+                                .debug_selector(|| "form-row-control".to_string())
+                                .w_full()
+                                .h(gpui::px(36.)),
+                        )
+                        .hint("这是足够长的提示文字，不能按单字宽度竖排")
+                        .render(&theme),
+                    )
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let view = cx.update(|_, cx| cx.new(|_| Layout));
+        let _ = cx.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(700.), gpui::px(300.)),
+            |_, _| view,
+        );
+        let label = cx.debug_bounds("form-row-label").expect("label laid out");
+        let control = cx
+            .debug_bounds("form-row-control")
+            .expect("control laid out");
+        assert!(
+            label.size.width >= control.size.width - gpui::px(1.),
+            "label must use the control width: {label:?} vs {control:?}"
+        );
     }
 }

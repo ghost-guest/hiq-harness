@@ -13,6 +13,7 @@ pub mod memory;
 pub mod persona;
 pub mod plugin_manifest;
 pub mod session_context;
+pub mod trust;
 
 use std::path::PathBuf;
 

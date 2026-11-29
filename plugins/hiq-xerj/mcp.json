@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "xerj": {
+      "type": "stdio",
+      "command": "bin/hiq-xerj",
+      "args": []
+    }
+  }
+}

@@ -13,16 +13,19 @@
 use std::{
     collections::HashMap,
     env,
+    ffi::OsString,
     fs::{self, OpenOptions},
     io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _},
     net::{SocketAddr, TcpStream},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    str::FromStr,
     time::Duration,
 };
 
 use anyhow::{anyhow, Context, Result};
+use croner::Cron;
 use hiq_capabilities::{
     external_agent::{AgentKind, AgentPermission, ExternalAgentStore},
     hiq_home,
@@ -30,7 +33,11 @@ use hiq_capabilities::{
     persona::{slug, Persona, PersonaSource, PersonaStore},
     plugin_manifest::{PluginManifest, PluginManifestError},
     session_context,
+    trust::{
+        AdvancementRequest, DemotionRequest, EvidenceRequest, TrustError, TrustLevel, TrustStore,
+    },
 };
+use jiff::Timestamp;
 use orbit_dim_bridge::{
     access::AccessMode,
     default_dim_root,
@@ -1251,6 +1258,164 @@ fn discover_sidecar(executable_dir: &Path, binary_name: &str) -> Option<PathBuf>
     None
 }
 
+#[derive(Debug, Clone)]
+struct RtkShell {
+    wrapper: PathBuf,
+    rtk: PathBuf,
+    real_bash: PathBuf,
+    data_dir: PathBuf,
+}
+
+/// Dima resolves `exec-shell.json` against paths it has detected from `PATH`
+/// and `SHELL`. The wrapper must therefore be named exactly `bash`; its
+/// directory is appended to Dima's `PATH` so detection sees it without
+/// shadowing the user's own `bash`.
+fn discover_rtk_shell(executable_dir: &Path) -> Option<RtkShell> {
+    if env::var_os("HIQ_RTK_DISABLED").is_some_and(|value| value == "1") {
+        return None;
+    }
+    let wrapper = env::var_os("HIQ_RTK_SHELL")
+        .map(PathBuf::from)
+        .filter(|path| is_executable(path))
+        .or_else(|| {
+            [
+                executable_dir.join("hiq-shell/bash"),
+                executable_dir.join("../Resources/bin/hiq-shell/bash"),
+                executable_dir.join("../../Resources/bin/hiq-shell/bash"),
+            ]
+            .into_iter()
+            .find(|path| is_executable(path))
+        })?;
+    let rtk = env::var_os("HIQ_RTK_BIN")
+        .map(PathBuf::from)
+        .filter(|path| is_executable(path))
+        .or_else(|| {
+            [
+                executable_dir.join("rtk"),
+                executable_dir.join("../Resources/bin/rtk"),
+                executable_dir.join("../../Resources/bin/rtk"),
+            ]
+            .into_iter()
+            .find(|path| is_executable(path))
+        })
+        .or_else(|| {
+            env::var_os("PATH").and_then(|paths| {
+                env::split_paths(&paths)
+                    .map(|directory| directory.join("rtk"))
+                    .find(|path| is_executable(path))
+            })
+        })?;
+    let real_bash = discover_real_bash(&wrapper)?;
+    let data_dir = if let Some(root) = env::var_os("HIQ_DIM_ROOT").map(PathBuf::from) {
+        root.parent()
+            .map(|parent| parent.join("rtk"))
+            .unwrap_or_else(|| hiq_capabilities::hiq_home().join("rtk"))
+    } else {
+        hiq_capabilities::hiq_home().join("rtk")
+    };
+    Some(RtkShell {
+        wrapper,
+        rtk,
+        real_bash,
+        data_dir,
+    })
+}
+
+fn discover_real_bash(wrapper: &Path) -> Option<PathBuf> {
+    if let Some(path) = env::var_os("HIQ_REAL_BASH").map(PathBuf::from) {
+        if is_executable(&path) && !same_file(&path, wrapper) {
+            return Some(path);
+        }
+    }
+    for path in ["/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash"] {
+        let path = PathBuf::from(path);
+        if is_executable(&path) && !same_file(&path, wrapper) {
+            return Some(path);
+        }
+    }
+    env::var_os("PATH").and_then(|paths| {
+        env::split_paths(&paths)
+            .map(|directory| directory.join("bash"))
+            .find(|path| is_executable(path) && !same_file(path, wrapper))
+    })
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!(
+            (left.canonicalize(), right.canonicalize()),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
+fn write_exec_shell_config(home: &Path, shell: &RtkShell) -> Result<()> {
+    fs::create_dir_all(home).with_context(|| format!("create Dima home {}", home.display()))?;
+    let path = home.join("exec-shell.json");
+    let temporary = home.join(".exec-shell.json.tmp");
+    let document = json!({
+        "version": 1,
+        "executablePath": shell.wrapper.to_string_lossy(),
+    });
+    fs::write(&temporary, serde_json::to_vec_pretty(&document)?)
+        .with_context(|| format!("write {}", temporary.display()))?;
+    fs::rename(&temporary, &path).with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
+}
+
+fn apply_rtk_environment(command: &mut Command, shell: &RtkShell) {
+    let _ = fs::create_dir_all(&shell.data_dir);
+    let _ = fs::create_dir_all(shell.data_dir.join("config"));
+    let _ = fs::create_dir_all(shell.data_dir.join("tee"));
+    command
+        .env("HIQ_RTK_SHELL", &shell.wrapper)
+        .env("HIQ_RTK_BIN", &shell.rtk)
+        .env("HIQ_REAL_BASH", &shell.real_bash)
+        .env("HIQ_RTK_DATA_DIR", &shell.data_dir)
+        .env("RTK_TELEMETRY_DISABLED", "1")
+        .env("RTK_CONFIG_DIR", shell.data_dir.join("config"))
+        .env("RTK_DB_PATH", shell.data_dir.join("history.db"))
+        .env("RTK_TEE_DIR", shell.data_dir.join("tee"))
+        .env("RTK_RECALL_DB", shell.data_dir.join("recall.db"));
+    if let Some(path) = rtk_shell_path(shell) {
+        command.env("PATH", path);
+    }
+}
+
+fn rtk_shell_path(shell: &RtkShell) -> Option<OsString> {
+    let mut paths = vec![shell.rtk.parent()?.to_path_buf()];
+    if let Some(existing) = env::var_os("PATH") {
+        for path in env::split_paths(&existing) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    if let Some(wrapper_dir) = shell.wrapper.parent() {
+        if !paths.iter().any(|path| path == wrapper_dir) {
+            paths.push(wrapper_dir.to_path_buf());
+        }
+    }
+    env::join_paths(paths).ok()
+}
+
 fn discover_model_config(executable_dir: &Path, root: &Path) -> Option<PathBuf> {
     if let Some(config) = env::var_os("HIQ_DIM_MODEL_CONFIG").map(PathBuf::from) {
         return config.is_file().then_some(config);
@@ -1489,6 +1654,10 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
         .unwrap_or_else(|| root.join("runtime"));
     let log_path = root.join("daemon.log");
     let user_agent = daemon_user_agent();
+    let rtk_shell = discover_rtk_shell(executable_dir);
+    if rtk_shell.is_none() {
+        eprintln!("[orbit-dim-bridge] RTK shell not found; Dima will use its detected login shell");
+    }
     fs::create_dir_all(&root)
         .with_context(|| format!("create HIQ Dima root {}", root.display()))?;
     let identity_path = root.join("identity");
@@ -1509,11 +1678,19 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
         }
         None => PathBuf::new(),
     };
-    let identity = if model_config.as_os_str().is_empty() {
+    let mut identity = if model_config.as_os_str().is_empty() {
         user_agent.clone()
     } else {
         format!("{user_agent}\n{}", model_config.display())
     };
+    if let Some(shell) = &rtk_shell {
+        identity.push_str(&format!(
+            "\nrtk-shell-v1\n{}\n{}\n{}",
+            shell.wrapper.display(),
+            shell.rtk.display(),
+            shell.real_bash.display()
+        ));
+    }
 
     if tokio::net::UnixStream::connect(socket).await.is_ok() {
         // A staged HIQ update lives at a stable launcher path. If that path now
@@ -1559,6 +1736,9 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
             }
         }
         if tokio::net::UnixStream::connect(socket).await.is_ok() {
+            if let Some(shell) = &rtk_shell {
+                write_exec_shell_config(&home, shell)?;
+            }
             let _ = fs::write(&identity_path, format!("{identity}\n"));
             return Ok(());
         }
@@ -1577,6 +1757,9 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
     }
 
     fs::create_dir_all(&home).with_context(|| format!("create Dima home {}", home.display()))?;
+    if let Some(shell) = &rtk_shell {
+        write_exec_shell_config(&home, shell)?;
+    }
     if let Some(parent) = socket.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("create Dima socket directory {}", parent.display()))?;
@@ -1600,7 +1783,8 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
     let stderr = log
         .try_clone()
         .with_context(|| format!("clone Dima daemon log {}", log_path.display()))?;
-    let child = Command::new(&dim_bin)
+    let mut command = Command::new(&dim_bin);
+    command
         .arg("app-server")
         .arg("--model-config")
         .arg(&model_config)
@@ -1612,7 +1796,11 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
         .env("DIM_USER_AGENT", &user_agent)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(stderr))
+        .stderr(Stdio::from(stderr));
+    if let Some(shell) = &rtk_shell {
+        apply_rtk_environment(&mut command, shell);
+    }
+    let child = command
         .spawn()
         .with_context(|| format!("start Dima daemon {}", dim_bin.display()))?;
 
@@ -1943,6 +2131,7 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
         }
         "persona.list" => {
             let store = PersonaStore::from_env();
+            store.ensure_builtins()?;
             let cwd = params.get("cwd").and_then(Value::as_str).map(PathBuf::from);
             let personas = store
                 .list(cwd.as_deref())?
@@ -2030,6 +2219,152 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
             }
             Ok(json!({"removed": removed}))
         }
+        "trust.init" => {
+            let store = trust_store(&params)?;
+            let init = store.ensure_initialized()?;
+            Ok(json!({
+                "init": init,
+                "snapshot": store.snapshot()?,
+            }))
+        }
+        "trust.snapshot" => {
+            let store = trust_store(&params)?;
+            store.ensure_initialized()?;
+            Ok(json!(store.snapshot()?))
+        }
+        "trust.promote" => {
+            let store = trust_store(&params)?;
+            store.ensure_initialized()?;
+            let snapshot = store.promote(AdvancementRequest {
+                task_class: required_string(&params, "taskClass")?,
+                level: trust_level(&params, "level")?,
+                answers: string_array(&params, "answers"),
+                reason: optional_string(&params, "reason"),
+                owner_confirmed: params
+                    .get("ownerConfirmed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                automation_acknowledged: params
+                    .get("automationAcknowledged")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })?;
+            Ok(json!(snapshot))
+        }
+        "trust.demote" => {
+            let store = trust_store(&params)?;
+            store.ensure_initialized()?;
+            let snapshot = store.demote(DemotionRequest {
+                task_class: required_string(&params, "taskClass")?,
+                level: trust_level(&params, "level")?,
+                reason: required_string(&params, "reason")?,
+                owner_confirmed: params
+                    .get("ownerConfirmed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            })?;
+            Ok(json!(snapshot))
+        }
+        "trust.record_evidence" => {
+            let store = trust_store(&params)?;
+            store.ensure_initialized()?;
+            let snapshot = store.record_evidence(EvidenceRequest {
+                task_class: required_string(&params, "taskClass")?,
+                claim: required_string(&params, "claim")?,
+                commands: string_array(&params, "commands"),
+                environment: required_string(&params, "environment")?,
+                result: required_string(&params, "result")?,
+                skipped: string_array(&params, "skipped"),
+                revision: required_string(&params, "revision")?,
+                verdict: required_string(&params, "verdict")?,
+            })?;
+            Ok(json!(snapshot))
+        }
+        "trust.approve_skill" => {
+            let store = trust_store(&params)?;
+            store.ensure_initialized()?;
+            let path = required_string(&params, "path")?;
+            Ok(json!(store.approve_skill(Path::new(&path))?))
+        }
+        "trust.revoke_skill" => {
+            let store = trust_store(&params)?;
+            store.ensure_initialized()?;
+            let path = required_string(&params, "path")?;
+            Ok(json!(store.revoke_skill(Path::new(&path))?))
+        }
+        "routine.list" => {
+            let client = routine_client().await?;
+            let value = client.rpc("schedule.list", json!({})).await?;
+            Ok(value)
+        }
+        "routine.save" => {
+            let mut job = params
+                .get("job")
+                .cloned()
+                .ok_or_else(|| anyhow!("routine.save 需要 job"))?;
+            let cwd = trust_cwd(&params)?;
+            let task_class = required_string(&params, "taskClass")?;
+            ensure_routine_trust(&cwd, &task_class)?;
+            let prompt = job
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if prompt.len() > 32 * 1024 {
+                return Err(anyhow!("routine prompt 最多 32 KiB"));
+            }
+            validate_routine_schedule(
+                job.get("schedule")
+                    .ok_or_else(|| anyhow!("routine.save 需要 job.schedule"))?,
+            )?;
+            if job.get("target").is_none() {
+                job["target"] = json!({"kind": "launch", "cwd": cwd});
+            }
+            let mut request = json!({"job": job});
+            if let Some(revision) = params.get("revision").and_then(Value::as_u64) {
+                request["revision"] = json!(revision);
+            }
+            let client = routine_client().await?;
+            Ok(client.rpc("schedule.save", request).await?)
+        }
+        "routine.delete" => {
+            let client = routine_client().await?;
+            Ok(client
+                .rpc(
+                    "schedule.delete",
+                    json!({"job_id": required_string(&params, "jobId")?}),
+                )
+                .await?)
+        }
+        "routine.enable" => {
+            let client = routine_client().await?;
+            Ok(client
+                .rpc(
+                    "schedule.set_enabled",
+                    json!({
+                        "job_id": required_string(&params, "jobId")?,
+                        "enabled": params.get("enabled").and_then(Value::as_bool)
+                            .ok_or_else(|| anyhow!("routine.enable 需要 enabled"))?,
+                    }),
+                )
+                .await?)
+        }
+        "routine.run_now" => {
+            let client = routine_client().await?;
+            Ok(client
+                .rpc(
+                    "schedule.run_now",
+                    json!({"job_id": required_string(&params, "jobId")?}),
+                )
+                .await?)
+        }
+        "routine.history" => {
+            let client = routine_client().await?;
+            let mut request = json!({"job_id": required_string(&params, "jobId")?});
+            if let Some(limit) = params.get("limit").and_then(Value::as_u64) {
+                request["limit"] = json!(limit);
+            }
+            Ok(client.rpc("schedule.history", request).await?)
+        }
         "external.list" => {
             let store = ExternalAgentStore::from_env();
             Ok(json!({"agents": store.list()}))
@@ -2106,25 +2441,55 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
         "computer.status" => computer_status(),
         "computer.permissions" => {
             let Some(binary) = discover_agent_desktop() else {
-                return Ok(json!({"available": false, "output": "agent-desktop 未安装"}));
+                return Ok(json!({
+                    "available": false,
+                    "ready": false,
+                    "permission": "missing",
+                    "permissions": permission_report(&Value::Null),
+                    "output": "agent-desktop 未安装",
+                }));
             };
-            let output = Command::new(binary)
-                .arg("permissions")
-                .output()
-                .context("运行 agent-desktop permissions")?;
-            Ok(json!({
-                "available": true,
-                "status": output.status.success(),
-                "output": String::from_utf8_lossy(&output.stdout).to_string(),
-                "error": String::from_utf8_lossy(&output.stderr).to_string(),
-            }))
+            let output = match Command::new(&binary).arg("permissions").output() {
+                Ok(output) => output,
+                Err(error) => {
+                    return Ok(json!({
+                        "available": true,
+                        "ready": false,
+                        "permission": "error",
+                        "permissions": permission_report(&Value::Null),
+                        "path": binary,
+                        "error": format!("无法运行 agent-desktop permissions: {error}"),
+                    }));
+                }
+            };
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let mut report = computer_status_from_stdout(&stdout);
+            report["available"] = json!(true);
+            report["status"] = json!(output.status.success());
+            if !output.status.success() {
+                report["ready"] = json!(false);
+                report["permission"] = json!("error");
+                report["error"] = json!(if stderr.trim().is_empty() {
+                    stdout.trim().to_string()
+                } else {
+                    stderr.trim().to_string()
+                });
+            }
+            Ok(report)
         }
         "computer.open_permissions" => {
             let Some(binary) = discover_agent_desktop() else {
                 return Ok(json!({"available": false, "output": "agent-desktop 未安装"}));
             };
+            // `permissions --guide` is a GUI helper. Detach all three stdio
+            // channels so its JSON envelope can never be appended to the
+            // bridge's RPC response and produce "trailing characters".
             Command::new(binary)
                 .args(["permissions", "--guide"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn()
                 .context("打开辅助功能授权引导")?;
             Ok(json!({"opened": true}))
@@ -2141,8 +2506,9 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
 
 fn capability_summary() -> Result<Value> {
     let persona_store = PersonaStore::from_env();
-    let personas = persona_store.list(None).unwrap_or_default();
-    let default_persona = persona_store.default_id().unwrap_or_default();
+    persona_store.ensure_builtins()?;
+    let personas = persona_store.list(None)?;
+    let default_persona = persona_store.default_id()?;
     let memory = MemoryStore::from_env();
     let memory_entries = memory
         .list(&MemoryScope::Global)
@@ -2173,6 +2539,7 @@ fn capability_snapshot(params: &Value) -> Result<Value> {
         .map(PathBuf::from)
         .unwrap_or(env::current_dir()?);
     let persona_store = PersonaStore::from_env();
+    persona_store.ensure_builtins()?;
     let personas = persona_store.list(Some(&cwd))?;
     let default_persona = persona_store.default_id()?;
     let memory = MemoryStore::from_env();
@@ -2267,6 +2634,125 @@ fn string_array(params: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn optional_string(params: &Value, key: &str) -> String {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn required_string(params: &Value, key: &str) -> Result<String> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("缺少 {key}"))
+}
+
+fn trust_cwd(params: &Value) -> Result<PathBuf> {
+    params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| env::current_dir().context("读取当前工作区"))
+}
+
+fn trust_store(params: &Value) -> Result<TrustStore> {
+    Ok(TrustStore::new(trust_cwd(params)?))
+}
+
+fn trust_level(params: &Value, key: &str) -> Result<TrustLevel> {
+    let value = params.get(key).ok_or_else(|| anyhow!("缺少 {key}"))?;
+    let level = match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|level| u8::try_from(level).ok())
+            .ok_or_else(|| anyhow!("{key} 必须是 0..=7")),
+        Value::String(text) => TrustLevel::parse(text)
+            .map(|level| level.as_u8())
+            .map_err(|error: TrustError| anyhow!(error.to_string())),
+        _ => Err(anyhow!("{key} 必须是 0..=7")),
+    }?;
+    TrustLevel::new(level).map_err(|error| anyhow!(error.to_string()))
+}
+
+fn ensure_routine_trust(cwd: &Path, task_class: &str) -> Result<()> {
+    let store = TrustStore::new(cwd);
+    store.ensure_initialized()?;
+    let snapshot = store.snapshot()?;
+    let entry = snapshot
+        .policy
+        .get(task_class)
+        .ok_or_else(|| anyhow!("未知任务类：{task_class}"))?;
+    if entry.ceiling < TrustLevel::L6 {
+        return Err(anyhow!(
+            "任务类 {task_class} 当前是 {}；routine 需要 L6 Bounded automation，\
+             请先在 Trust Ladder 晋升该任务类",
+            entry.ceiling.label()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_routine_schedule(schedule: &Value) -> Result<()> {
+    let object = schedule
+        .as_object()
+        .ok_or_else(|| anyhow!("routine.schedule 必须是对象"))?;
+    let forms = ["cron", "every_minutes", "at"]
+        .iter()
+        .filter(|key| object.contains_key(**key))
+        .count();
+    if forms != 1 {
+        return Err(anyhow!(
+            "routine.schedule 只能三选一：cron、every_minutes 或 at"
+        ));
+    }
+    if let Some(every) = object.get("every_minutes") {
+        let minutes = every
+            .as_u64()
+            .ok_or_else(|| anyhow!("every_minutes 必须是正整数"))?;
+        if minutes < 60 {
+            return Err(anyhow!("routine 最小间隔是 60 分钟，当前是 {minutes} 分钟"));
+        }
+        return Ok(());
+    }
+    if object.contains_key("at") {
+        return Ok(());
+    }
+    let expression = object
+        .get("cron")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("cron 不能为空"))?;
+    let zone = match object.get("tz").and_then(Value::as_str) {
+        Some(name) => {
+            jiff::tz::TimeZone::get(name).map_err(|error| anyhow!("无效时区 {name}: {error}"))?
+        }
+        None => jiff::tz::TimeZone::system(),
+    };
+    let cron =
+        Cron::from_str(expression).map_err(|error| anyhow!("无效 cron {expression}: {error}"))?;
+    let start = Timestamp::now().to_zoned(zone);
+    let first = cron
+        .find_next_occurrence(&start, false)
+        .map_err(|error| anyhow!("计算 cron 下一次运行失败: {error}"))?;
+    let second = cron
+        .find_next_occurrence(&first, false)
+        .map_err(|error| anyhow!("计算 cron 第二次运行失败: {error}"))?;
+    let gap_minutes = (second.timestamp().as_second() - first.timestamp().as_second()) / 60;
+    if gap_minutes < 60 {
+        return Err(anyhow!(
+            "routine 最小间隔是 60 分钟；cron {expression} 的最近间隔是 {gap_minutes} 分钟"
+        ));
+    }
+    Ok(())
+}
+
 fn persona_from_json(value: &Value) -> Result<Persona> {
     let name = value
         .get("name")
@@ -2354,25 +2840,117 @@ fn discover_agent_desktop() -> Option<PathBuf> {
     })
 }
 
+/// Normalize one permission entry from agent-desktop's JSON. The CLI emits
+/// `{"state":"granted"}` today; older builds returned a bare string, so both
+/// shapes are accepted and neither leaks into the settings page as raw JSON.
+fn permission_entry(value: Option<&Value>) -> Value {
+    let state = value
+        .and_then(|value| {
+            value
+                .get("state")
+                .and_then(Value::as_str)
+                .or_else(|| value.as_str())
+        })
+        .unwrap_or("unknown");
+    let detail = value
+        .and_then(|value| value.get("detail"))
+        .and_then(Value::as_str)
+        .filter(|detail| !detail.trim().is_empty());
+    match detail {
+        Some(detail) => json!({"state": state, "detail": detail}),
+        None => json!({"state": state}),
+    }
+}
+
+/// Read the nested permission block from either `status` (`data.permissions`)
+/// or `permissions` (`data`) output. Accessibility is the permission the AX
+/// action loop actually needs; screen recording only gates screenshots, so it
+/// must not make a working adapter look unavailable (the original UI bug).
+fn permission_report(data: &Value) -> Value {
+    let source = data.get("permissions").unwrap_or(data);
+    json!({
+        "accessibility": permission_entry(source.get("accessibility")),
+        "screen_recording": permission_entry(source.get("screen_recording")),
+        "automation": permission_entry(source.get("automation")),
+    })
+}
+
+fn agent_desktop_envelope(stdout: &str) -> Option<Value> {
+    let envelope: Value = serde_json::from_str(stdout.trim()).ok()?;
+    envelope.get("data").cloned()
+}
+
+fn computer_status_from_stdout(stdout: &str) -> Value {
+    let Some(data) = agent_desktop_envelope(stdout) else {
+        return json!({
+            "available": true,
+            "ready": false,
+            "permission": "unknown",
+            "permissions": permission_report(&Value::Null),
+            "output": stdout.trim(),
+            "error": "agent-desktop status 输出不是可解析的 JSON",
+        });
+    };
+    let permissions = permission_report(&data);
+    let accessibility = permissions
+        .pointer("/accessibility/state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let permission = match accessibility {
+        "granted" => "granted",
+        "denied" => "denied",
+        _ => "unknown",
+    };
+    json!({
+        "available": true,
+        "ready": accessibility == "granted",
+        "permission": permission,
+        "adapterVersion": data.get("version").and_then(Value::as_str),
+        "sessionId": data.get("session_id").and_then(Value::as_str),
+        "platform": data.get("platform").and_then(Value::as_str),
+        "permissions": permissions,
+        "output": stdout.trim(),
+    })
+}
+
 fn computer_status() -> Result<Value> {
     let Some(binary) = discover_agent_desktop() else {
         return Ok(json!({
             "available": false,
-            "permission": "unknown",
+            "ready": false,
+            "permission": "missing",
+            "permissions": permission_report(&Value::Null),
             "output": "agent-desktop 未安装；桌面动作不可用",
         }));
     };
-    let output = Command::new(&binary)
-        .arg("status")
-        .output()
-        .context("运行 agent-desktop status")?;
-    Ok(json!({
-        "available": true,
-        "path": binary,
-        "status": output.status.success(),
-        "output": String::from_utf8_lossy(&output.stdout).to_string(),
-        "error": String::from_utf8_lossy(&output.stderr).to_string(),
-    }))
+    let output = match Command::new(&binary).arg("status").output() {
+        Ok(output) => output,
+        Err(error) => {
+            return Ok(json!({
+                "available": true,
+                "ready": false,
+                "permission": "error",
+                "permissions": permission_report(&Value::Null),
+                "path": binary,
+                "error": format!("无法运行 agent-desktop status: {error}"),
+            }));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let mut report = computer_status_from_stdout(&stdout);
+    report["path"] = json!(binary);
+    report["status"] = json!(output.status.success());
+    if !output.status.success() {
+        report["ready"] = json!(false);
+        report["permission"] = json!("error");
+        report["error"] = json!(if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        });
+    }
+    Ok(report)
 }
 
 fn browser_status() -> Result<Value> {
@@ -2718,6 +3296,16 @@ async fn mcp_client() -> Result<DimClient> {
     ensure_dim_daemon(&socket).await?;
     let (client, _incoming) =
         DimClient::connect(&socket, "hiq-mcp-cli", Duration::from_secs(300)).await?;
+    Ok(client)
+}
+
+async fn routine_client() -> Result<DimClient> {
+    let socket = env::var("HIQ_DIM_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_dim_root().join("daemon.sock"));
+    ensure_dim_daemon(&socket).await?;
+    let (client, _incoming) =
+        DimClient::connect(&socket, "hiq-routine-cli", Duration::from_secs(60)).await?;
     Ok(client)
 }
 
@@ -3460,5 +4048,135 @@ mod plugin_validation_tests {
         let _ = fs::remove_dir_all(rust);
         let _ = fs::remove_dir_all(go);
         let _ = fs::remove_dir_all(invalid);
+    }
+}
+
+#[cfg(test)]
+mod computer_status_tests {
+    use super::*;
+
+    // Captured from `agent-desktop status` 1.3.1 on macOS. The old bridge
+    // stored this whole envelope in `output`, so the settings page rendered
+    // the JSON as the detail line and called a granted adapter unavailable.
+    const STATUS: &str = r#"{"version":"2.6","ok":true,"command":"status","data":{"permissions":{"accessibility":{"state":"granted"},"automation":{"state":"unknown"},"screen_recording":{"state":"granted"}},"platform":"macos","session_id":null,"version":"1.3.1"}}"#;
+
+    #[test]
+    fn granted_accessibility_marks_computer_use_ready() {
+        let report = computer_status_from_stdout(STATUS);
+        assert_eq!(report["available"], true);
+        assert_eq!(report["ready"], true);
+        assert_eq!(report["permission"], "granted");
+        assert_eq!(
+            report.pointer("/permissions/accessibility/state"),
+            Some(&json!("granted"))
+        );
+        assert_eq!(
+            report.pointer("/permissions/screen_recording/state"),
+            Some(&json!("granted"))
+        );
+        assert_eq!(
+            report.pointer("/permissions/automation/state"),
+            Some(&json!("unknown"))
+        );
+        assert_eq!(report["adapterVersion"], "1.3.1");
+    }
+
+    #[test]
+    fn denied_accessibility_is_not_ready_even_when_the_binary_exists() {
+        let denied = STATUS.replace(
+            r#""accessibility":{"state":"granted"}"#,
+            r#""accessibility":{"state":"denied"}"#,
+        );
+        let report = computer_status_from_stdout(&denied);
+        assert_eq!(report["available"], true);
+        assert_eq!(report["ready"], false);
+        assert_eq!(report["permission"], "denied");
+    }
+
+    #[test]
+    fn screen_recording_does_not_gate_ax_actions() {
+        let no_recording = STATUS.replace(
+            r#""screen_recording":{"state":"granted"}"#,
+            r#""screen_recording":{"state":"denied"}"#,
+        );
+        let report = computer_status_from_stdout(&no_recording);
+        assert_eq!(report["ready"], true);
+        assert_eq!(
+            report.pointer("/permissions/screen_recording/state"),
+            Some(&json!("denied"))
+        );
+    }
+
+    #[test]
+    fn unparseable_status_says_unknown_instead_of_ready() {
+        let report = computer_status_from_stdout("not json");
+        assert_eq!(report["available"], true);
+        assert_eq!(report["ready"], false);
+        assert_eq!(report["permission"], "unknown");
+    }
+
+    #[test]
+    fn permissions_command_shape_is_accepted_too() {
+        let permissions = r#"{"version":"2.6","ok":true,"command":"permissions","data":{"accessibility":{"state":"granted"},"automation":{"state":"unknown"},"screen_recording":{"state":"granted"}}}"#;
+        let report = computer_status_from_stdout(permissions);
+        assert_eq!(report["ready"], true);
+        assert_eq!(
+            report.pointer("/permissions/accessibility/state"),
+            Some(&json!("granted"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod routine_validation_tests {
+    use super::*;
+    use hiq_capabilities::trust::AdvancementRequest;
+
+    #[test]
+    fn every_minutes_must_be_at_least_an_hour() {
+        let error = validate_routine_schedule(&json!({"every_minutes": 15})).unwrap_err();
+        assert!(error.to_string().contains("60"));
+        validate_routine_schedule(&json!({"every_minutes": 60})).unwrap();
+    }
+
+    #[test]
+    fn cron_must_not_fire_more_than_once_an_hour() {
+        let error =
+            validate_routine_schedule(&json!({"cron": "*/15 * * * *", "tz": "Asia/Shanghai"}))
+                .unwrap_err();
+        assert!(error.to_string().contains("60"));
+        validate_routine_schedule(&json!({"cron": "0 * * * *", "tz": "Asia/Shanghai"})).unwrap();
+        validate_routine_schedule(&json!({"cron": "0 9 * * *", "tz": "Asia/Shanghai"})).unwrap();
+    }
+
+    #[test]
+    fn one_shot_schedule_is_allowed() {
+        validate_routine_schedule(&json!({"at": "2030-01-01T00:00:00Z"})).unwrap();
+    }
+
+    #[test]
+    fn routine_requires_l6_for_its_task_class() {
+        let root = env::temp_dir().join(format!(
+            "hiq-routine-trust-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = TrustStore::new(&root);
+        store.ensure_initialized().unwrap();
+        let error = ensure_routine_trust(&root, "docs_and_examples").unwrap_err();
+        assert!(error.to_string().contains("L6"));
+        store
+            .promote(AdvancementRequest {
+                task_class: "docs_and_examples".into(),
+                level: TrustLevel::L6,
+                answers: (1..=9).map(|index| format!("answer {index}")).collect(),
+                reason: "routine test".into(),
+                owner_confirmed: true,
+                automation_acknowledged: true,
+            })
+            .unwrap();
+        ensure_routine_trust(&root, "docs_and_examples").unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 }

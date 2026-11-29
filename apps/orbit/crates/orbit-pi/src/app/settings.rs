@@ -257,6 +257,16 @@ const SETTINGS_SECTIONS: &[(SettingsSection, &str, &str)] = &[
         "icons/git-fork.svg",
         "capabilities.external",
     ),
+    (
+        SettingsSection::Routines,
+        "icons/clock.svg",
+        "governance.routines",
+    ),
+    (
+        SettingsSection::TrustLadder,
+        "icons/lock.svg",
+        "governance.trust_ladder",
+    ),
     (SettingsSection::Mcp, "icons/tools/mcp.svg", "settings.mcp"),
     (
         SettingsSection::RemoteHosts,
@@ -577,6 +587,16 @@ const SETTINGS_SEARCH_INDEX: &[(SettingsSection, &str, &str)] = &[
         SettingsSection::ExternalAgents,
         "capabilities.external",
         "external agents codex claude code pi opencode collaboration 外部 agent 协同",
+    ),
+    (
+        SettingsSection::Routines,
+        "governance.routines",
+        "routines scheduled tasks cron hourly automation 例行任务 定时",
+    ),
+    (
+        SettingsSection::TrustLadder,
+        "governance.trust_ladder",
+        "trust ladder autonomy evidence ledger skills 信任 阶梯 证据 自动",
     ),
     (
         SettingsSection::Mcp,
@@ -1231,6 +1251,14 @@ impl OrbitApp {
                 tr!("capabilities.external"),
                 tr!("capabilities.external_desc"),
             ),
+            SettingsSection::Routines => (
+                tr!("governance.routines"),
+                tr!("governance.routines_desc"),
+            ),
+            SettingsSection::TrustLadder => (
+                tr!("governance.trust_ladder"),
+                tr!("governance.trust_ladder_desc"),
+            ),
             SettingsSection::Mcp => (tr!("settings.mcp"), tr!("settings.mcp_description")),
             SettingsSection::RemoteHosts => (
                 tr!("settings.remote_hosts"),
@@ -1456,6 +1484,8 @@ impl OrbitApp {
             SettingsSection::ComputerUse => self.computer_use_rows(theme, this.clone()),
             SettingsSection::Browser => self.browser_rows(theme),
             SettingsSection::ExternalAgents => self.external_agent_rows(theme, this.clone()),
+            SettingsSection::Routines => self.routines_rows(theme, this.clone()),
+            SettingsSection::TrustLadder => self.trust_ladder_rows(theme, this.clone()),
             // The MCP page's rows are owned by `mcp_ui`; it needs the cursor
             // and filter state that lives beside the manager.
             SettingsSection::Mcp => self.mcp_rows(theme, this.clone(), cx),
@@ -8870,6 +8900,14 @@ impl OrbitApp {
             | SettingsSection::ComputerUse
             | SettingsSection::Browser
             | SettingsSection::ExternalAgents => self.refresh_capabilities(cx),
+            SettingsSection::Routines => {
+                self.refresh_routines(cx);
+                self.refresh_trust(cx);
+            }
+            SettingsSection::TrustLadder => {
+                self.refresh_skills(cx);
+                self.refresh_trust(cx);
+            }
             SettingsSection::Mcp => self.mcp_section_opened(cx),
             SettingsSection::RemoteHosts => self.remote_hosts_section_opened(cx),
             _ => {}
@@ -10455,6 +10493,8 @@ mod settings_search_tests {
             SettingsSection::ComputerUse,
             SettingsSection::Browser,
             SettingsSection::ExternalAgents,
+            SettingsSection::Routines,
+            SettingsSection::TrustLadder,
         ] {
             assert_eq!(
                 SETTINGS_SECTIONS
@@ -10476,6 +10516,8 @@ mod settings_search_tests {
             ("accessibility", SettingsSection::ComputerUse),
             ("chromiumoxide", SettingsSection::Browser),
             ("collaboration", SettingsSection::ExternalAgents),
+            ("routine", SettingsSection::Routines),
+            ("trust", SettingsSection::TrustLadder),
         ] {
             assert!(
                 settings_search_hits(query)

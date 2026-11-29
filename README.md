@@ -48,6 +48,12 @@ Rust 内核与 Dima App Server 之间。当前已接入：
 - **浏览器控制**：通过 CDP 连接 Chrome / Chromium，结构化读取页面并执行动作
 - **外部 Agent**：把任务交给 Codex、Claude Code、Pi、OpenCode 等独立进程协同
 - **手机互联**：局域网配对，或使用用户自建的中继
+- **XERJ 检索**：内置 `xerj-org/xerj` 的 Rust MCP 插件，提供本地代码/文档检索、
+  语义/混合搜索、记忆与 RAG；HIQ 自动启动本地节点，数据放在
+  `~/Library/Application Support/HIQ/xerj`
+- **RTK 命令过滤**：内置 Apache-2.0 的 `rtk-oss`，在 Dima 的执行 shell 里透明
+  改写 `git status`、`cargo test` 等命令，压缩工具输出；不新增 MCP 工具，也不
+  改工具定义。详见 [`docs/RTK-INTEGRATION.md`](docs/RTK-INTEGRATION.md)
 
 ## 手机互联
 
@@ -101,6 +107,8 @@ HIQ 的缓存策略只改 Harness / 内核自己的行为，不依赖某个中�
 - 缓存即将失效时才压缩；压缩只改投影，不改事实日志
 - 工具结果按 Full → Summary → DiskRef 三段式降级
 - 逐轮预热只重放原请求，唯一语义变化是 `max_tokens = 1`
+- RTK 只缩小当前工具结果 `d`，不修改稳定前缀 `P`；不新增工具定义，不写
+  system prompt
 
 实际命中率必须报告口径：哪个 session、是否含冷启动、逐请求还是会话累计、
 `in` / `cache_read` 来自哪份文件。推导和验收见
@@ -122,7 +130,9 @@ crates/
   hiq-gateway/      手机网关与中继连接器
   hiq-relay/        可独立部署的公共中继
   hiq-capabilities/ 角色、记忆、能力快照
-plugins/            Go 插件
+  hiq-xerj/          XERJ 的 Rust MCP launcher
+  hiq-rtk-shell/     RTK 的透明 bash 包装器
+plugins/            Rust / Go 插件
 scripts/            构建、打包、E2E、自更新
 docs/               设计、证据、复盘和路线图
 ```
@@ -140,5 +150,5 @@ docs/               设计、证据、复盘和路线图
 
 HIQ 的产品与实现参考了 **Orbit** 和 **Dima** 两个项目，并借鉴了 Cindy、ccpocket、
 OpenAI Codex、pi、Octet、Deva、Letta、kiso、CodeWhale、OpenCode、maka、Raven
-等其他开源项目的协议、交互和 Harness 机制。各项目的具体来源、适配范围和许可证
-边界记录在 `docs/` 与代码注释中。
+以及 **XERJ**、**RTK** 等其他开源项目的协议、交互和 Harness 机制。各项目的具体来源、
+适配范围和许可证边界记录在 `docs/` 与代码注释中。

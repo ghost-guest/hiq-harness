@@ -1376,6 +1376,12 @@ pub struct OrbitApp {
     /// computer use, browser control and external agents. The pages share
     /// this snapshot and all mutations go through the Dima bridge.
     capabilities: capabilities_ui::CapabilitiesUi,
+    /// Settings → Trust Ladder and Routines. The trust ledger is
+    /// project-local; routines are Dima's scheduler jobs with HIQ's L6 gate.
+    governance: governance_ui::GovernanceUi,
+    /// Codex-style desktop control window. Driven by the transcript's
+    /// `tool_execution_*` events; see `app/computer_hud.rs`.
+    computer_hud: computer_hud::ComputerHud,
     /// Installed Dima plugins (third-party candidates only).
     plugins: Vec<PluginPackage>,
     /// Catalog loader kept as a seam so UI tests do not spawn the Dima bridge.
@@ -2919,6 +2925,8 @@ impl OrbitApp {
             models_refreshing: false,
             skills: Vec::new(),
             capabilities: capabilities_ui::CapabilitiesUi::new(cx),
+            governance: governance_ui::GovernanceUi::new(cx),
+            computer_hud: computer_hud::ComputerHud::default(),
             subagents: Vec::new(),
             subagents_skipped: Vec::new(),
             selected_subagent: None,
@@ -3174,6 +3182,13 @@ impl OrbitApp {
                 // Issues and pull requests may have arrived while the user
                 // was elsewhere; the Git button catches up on return.
                 app.check_github_on_focus(cx);
+                // Granting Accessibility happens in System Settings, so the
+                // page's cached "denied" report is stale exactly when the
+                // user comes back. Re-probe on focus instead of making them
+                // find a refresh button after every TCC change.
+                if app.settings_open && app.settings_section == SettingsSection::ComputerUse {
+                    app.refresh_capabilities(cx);
+                }
             }
         });
         // Closing the window ends the observer above on its last value — and
@@ -4380,6 +4395,8 @@ pub(crate) enum SettingsSection {
     ComputerUse,
     Browser,
     ExternalAgents,
+    Routines,
+    TrustLadder,
     Mcp,
     RemoteHosts,
     About,
@@ -4808,12 +4825,14 @@ mod ask;
 mod auth_prompt;
 mod bug_report_ui;
 mod capabilities_ui;
+mod computer_hud;
 mod composer_ops;
 mod dialogs;
 mod events;
 pub(crate) mod format;
 mod git_accounts_ui;
 mod git_activity_ui;
+mod governance_ui;
 mod mcp_ui;
 mod new_task;
 mod open_in;

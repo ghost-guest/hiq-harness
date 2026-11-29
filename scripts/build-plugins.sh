@@ -31,6 +31,23 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --sign - "$ROOT/plugins/hiq-echo-go/bin/hiq-echo-go"
 fi
 
+echo "==> stage XERJ plugin (upstream Rust MCP server)"
+cargo build --release -p hiq-xerj
+mkdir -p "$ROOT/plugins/hiq-xerj/bin"
+cp "$ROOT/target/release/hiq-xerj" "$ROOT/plugins/hiq-xerj/bin/hiq-xerj"
+if [ -x "$ROOT/vendor/bin/xerj" ]; then
+  cp "$ROOT/vendor/bin/xerj" "$ROOT/plugins/hiq-xerj/bin/xerj"
+else
+  echo "警告：vendor/bin/xerj 不存在；先运行 scripts/fetch-xerj.sh"
+fi
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$ROOT/plugins/hiq-xerj/bin/hiq-xerj"
+  if [ -x "$ROOT/plugins/hiq-xerj/bin/xerj" ]; then
+    codesign --force --sign - "$ROOT/plugins/hiq-xerj/bin/xerj"
+  fi
+fi
+
 echo "==> plugin binaries"
 file "$ROOT/plugins/hiq-echo-rust/bin/hiq-echo-rust" \
-  "$ROOT/plugins/hiq-echo-go/bin/hiq-echo-go"
+  "$ROOT/plugins/hiq-echo-go/bin/hiq-echo-go" \
+  "$ROOT/plugins/hiq-xerj/bin/hiq-xerj"

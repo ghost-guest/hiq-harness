@@ -1,0 +1,13 @@
+[package]
+name = "hiq-rtk-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "HIQ's transparent bash wrapper for RTK command rewriting"
+
+[[bin]]
+name = "hiq-rtk-shell"
+path = "src/main.rs"
+
+[dependencies]

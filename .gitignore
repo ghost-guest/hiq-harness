@@ -45,6 +45,8 @@ vendor/gpui/target/
 vendor/bin/dimcode
 vendor/bin/agent-desktop
 vendor/bin/agent-desktop-macos-helper
+vendor/bin/xerj
+vendor/bin/rtk
 dist/
 
 # orbit 的构建产物

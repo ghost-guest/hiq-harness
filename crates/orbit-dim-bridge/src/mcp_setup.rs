@@ -9,12 +9,15 @@
 //! `crates/dim-app-server/src/mcp/temporary.rs`; lease 30 s, `renew` extends).
 //! HIQ therefore:
 //! 1. disables the legacy project entries so they cannot leak into new sessions;
-//! 2. attaches both sidecars to the session with `HIQ_PROJECT_ROOT`,
+//! 2. attaches the sidecars to the session with `HIQ_PROJECT_ROOT`,
 //!    `HIQ_PERSONA_ID` and `HIQ_TOOL_ALLOW` in their environment;
 //! 3. renews the lease while the bridge/gateway owns the session.
 //!
-//! The sidecars apply `HIQ_TOOL_ALLOW` with rmcp's `disable_route`, so a tool a
-//! role excludes is absent from `tools/list` and rejected by `tools/call`.
+//! The HIQ sidecars apply `HIQ_TOOL_ALLOW` with rmcp's `disable_route`, so a
+//! tool a role excludes is absent from `tools/list` and rejected by
+//! `tools/call`. XERJ's upstream MCP server does not implement HIQ's role
+//! filter, so a restricted role only gets the whole XERJ server when it names
+//! at least one `xerj_*` tool; otherwise the server is not mounted at all.
 
 use std::{
     collections::BTreeMap,
@@ -37,7 +40,7 @@ pub struct McpBinding {
     pub binding_id: String,
 }
 
-const SERVERS: [(&str, &str, &str, &str); 2] = [
+const SERVERS: [(&str, &str, &str, &str); 3] = [
     (
         "hiq-memory",
         "hiq-memory-mcp",
@@ -45,6 +48,7 @@ const SERVERS: [(&str, &str, &str, &str); 2] = [
         "HIQ_MEMORY_MCP",
     ),
     ("hiq-tools", "hiq-tools-mcp", "HIQ_TOOLS", "HIQ_TOOLS_MCP"),
+    ("hiq-xerj", "hiq-xerj", "HIQ_XERJ", "HIQ_XERJ_LAUNCHER"),
 ];
 
 /// Remove the legacy project entries from the session's view.
@@ -81,7 +85,7 @@ pub async fn disable_legacy_project_entries(dim: &DimClient, cwd: &Path) -> Resu
     Ok(())
 }
 
-/// Attach both HIQ sidecars to one session.
+/// Attach the HIQ sidecars to one session.
 ///
 /// A missing sidecar is skipped so a damaged package cannot make the desktop
 /// session unusable. The returned binding must be renewed; use
@@ -120,18 +124,50 @@ pub async fn attach(
         if env::var(toggle).is_ok_and(|value| value == "off") {
             continue;
         }
+        if id == "hiq-xerj" && !xerj_allowed_for_tools(allowed_tools) {
+            continue;
+        }
+        if id == "hiq-xerj" && discover_sidecar(&executable_dir, "xerj", "HIQ_XERJ_BIN").is_none() {
+            eprintln!("[hiq-mcp] xerj not found; hiq-xerj tools disabled");
+            continue;
+        }
         let Some(executable) = discover_sidecar(&executable_dir, binary, override_env) else {
             eprintln!("[hiq-mcp] {binary} not found; {id} tools disabled");
             continue;
         };
         let mut environment = BTreeMap::new();
         environment.insert("HIQ_PROJECT_ROOT".to_string(), canonical(cwd));
+        // The tools sidecar uses this to give every HIQ conversation its own
+        // agent-desktop session. Without it, all conversations share one
+        // session namespace and the presentation cursor from one thread can
+        // disappear under another thread's actions.
+        environment.insert("HIQ_SESSION_ID".to_string(), session_id.to_string());
         if let Some(persona_id) = persona_id {
             environment.insert("HIQ_PERSONA_ID".to_string(), persona_id.to_string());
         }
         if let Some(allowed) = allowed_tools {
             // Present but empty means "no HIQ tools"; absent means "all".
             environment.insert("HIQ_TOOL_ALLOW".to_string(), allowed.join(","));
+        }
+        if id == "hiq-xerj" {
+            // The launcher needs the upstream binary and a stable data dir.
+            // Both are explicit so a packaged app never depends on the user's
+            // shell PATH or on the current working directory.
+            if let Some(xerj) = discover_sidecar(&executable_dir, "xerj", "HIQ_XERJ_BIN") {
+                environment.insert(
+                    "HIQ_XERJ_BIN".to_string(),
+                    xerj.to_string_lossy().into_owned(),
+                );
+            }
+            let data_dir = env::var_os("HIQ_DIM_ROOT")
+                .map(PathBuf::from)
+                .and_then(|root| root.parent().map(Path::to_path_buf))
+                .unwrap_or_else(hiq_capabilities::hiq_home)
+                .join("xerj");
+            environment.insert(
+                "HIQ_XERJ_DATA_DIR".to_string(),
+                data_dir.to_string_lossy().into_owned(),
+            );
         }
         servers.insert(
             id.to_string(),
@@ -285,6 +321,15 @@ fn discover_sidecar(executable_dir: &Path, binary_name: &str, env_name: &str) ->
     })
 }
 
+/// XERJ is one upstream MCP server with 25 tools; it cannot enforce a
+/// per-tool HIQ allowlist. A role without any `xerj_*` permission must not see
+/// it, otherwise `xerj_autoindex_remove` and other write tools would bypass the
+/// role boundary. Roles that do opt in accept the upstream server's full
+/// surface until XERJ exposes per-tool filtering.
+fn xerj_allowed_for_tools(allowed_tools: Option<&[String]>) -> bool {
+    allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool.trim().starts_with("xerj_")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +371,19 @@ mod tests {
         });
         assert!(project_mcp_entry(&catalog, "hiq-memory").is_none());
         assert!(!project_mcp_enabled(&catalog, "hiq-memory"));
+    }
+
+    #[test]
+    fn xerj_is_only_mounted_when_the_role_opts_in() {
+        assert!(xerj_allowed_for_tools(None));
+        assert!(!xerj_allowed_for_tools(Some(&[])));
+        assert!(!xerj_allowed_for_tools(Some(&[
+            "desktop_snapshot".to_string(),
+            "memory_search".to_string(),
+        ])));
+        assert!(xerj_allowed_for_tools(Some(&[
+            "desktop_snapshot".to_string(),
+            "xerj_search".to_string(),
+        ])));
     }
 }

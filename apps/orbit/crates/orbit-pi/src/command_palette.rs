@@ -637,6 +637,18 @@ impl CommandPalette {
                 "settings preferences mcp model context protocol servers tools",
             ),
             (
+                SettingsSection::Routines,
+                "icons/clock.svg",
+                tr!("governance.routines"),
+                "settings preferences routines scheduled tasks cron automation",
+            ),
+            (
+                SettingsSection::TrustLadder,
+                "icons/lock.svg",
+                tr!("governance.trust_ladder"),
+                "settings preferences trust ladder autonomy evidence ledger",
+            ),
+            (
                 SettingsSection::RemoteHosts,
                 "icons/server-stack.svg",
                 tr!("settings.remote_hosts"),

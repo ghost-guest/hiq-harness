@@ -43,7 +43,9 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
       -p hiq-gateway \
       -p hiq-relay \
       -p hiq-proxy \
-      -p hiq-external-runner )
+      -p hiq-external-runner \
+      -p hiq-xerj \
+      -p hiq-rtk-shell )
 fi
 
 UI_BIN="$ORBIT/target/$TARGET_DIR/orbit-pi"
@@ -54,9 +56,11 @@ GATEWAY_BIN="$ROOT/target/$TARGET_DIR/hiq-gateway"
 RELAY_BIN="$ROOT/target/$TARGET_DIR/hiq-relay"
 PROXY_BIN="$ROOT/target/$TARGET_DIR/hiq-proxy"
 EXTERNAL_RUNNER_BIN="$ROOT/target/$TARGET_DIR/hiq-external-runner"
+XERJ_LAUNCHER_BIN="$ROOT/target/$TARGET_DIR/hiq-xerj"
+RTK_SHELL_BIN="$ROOT/target/$TARGET_DIR/hiq-rtk-shell"
 [ -x "$UI_BIN" ] || { echo "构建后找不到 $UI_BIN"; exit 1; }
 [ -x "$BRIDGE_BIN" ] || { echo "构建后找不到 $BRIDGE_BIN"; exit 1; }
-for binary in "$MEMORY_MCP_BIN" "$TOOLS_MCP_BIN" "$GATEWAY_BIN" "$RELAY_BIN" "$PROXY_BIN" "$EXTERNAL_RUNNER_BIN"; do
+for binary in "$MEMORY_MCP_BIN" "$TOOLS_MCP_BIN" "$GATEWAY_BIN" "$RELAY_BIN" "$PROXY_BIN" "$EXTERNAL_RUNNER_BIN" "$XERJ_LAUNCHER_BIN" "$RTK_SHELL_BIN"; do
   [ -x "$binary" ] || { echo "构建后找不到 $binary"; exit 1; }
 done
 
@@ -111,6 +115,36 @@ fi
   exit 1
 }
 
+XERJ_BIN="${XERJ_BIN:-}"
+if [ -z "$XERJ_BIN" ]; then
+  for candidate in \
+    "$ROOT/vendor/bin/xerj" \
+    "$ROOT/plugins/hiq-xerj/bin/xerj" \
+    "$(command -v xerj 2>/dev/null || true)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      XERJ_BIN="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$XERJ_BIN" ]; then
+  echo "警告：未找到 xerj，HIQ 的 XERJ 能力将不可用。运行 scripts/fetch-xerj.sh 后重新打包。"
+fi
+
+# RTK 的完整版包含 BUSL-1.1 compression engine，不能随 HIQ 分发。
+# 只接受 fetch-rtk.sh 下载并校验过的 Apache-2.0 `rtk-oss`。
+RTK_BIN="${RTK_BIN:-$ROOT/vendor/bin/rtk}"
+if [ "$RTK_BIN" != "$ROOT/vendor/bin/rtk" ] && [ "${HIQ_ALLOW_EXTERNAL_RTK:-0}" != "1" ]; then
+  echo "RTK_BIN 必须指向 vendor/bin/rtk（rtk-oss）。"
+  echo "如确需使用外部构建，显式设置 HIQ_ALLOW_EXTERNAL_RTK=1，并自行确认许可证。"
+  exit 1
+fi
+[ -x "$RTK_BIN" ] || {
+  echo "找不到 rtk-oss：$RTK_BIN"
+  echo "先运行 scripts/fetch-rtk.sh 再重新打包。"
+  exit 1
+}
+
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ORBIT/crates/orbit-pi/Cargo.toml" | head -1)"
 
 echo "组装 $APP"
@@ -125,6 +159,19 @@ cp "$GATEWAY_BIN" "$APP/Contents/Resources/bin/hiq-gateway"
 cp "$RELAY_BIN" "$APP/Contents/Resources/bin/hiq-relay"
 cp "$PROXY_BIN" "$APP/Contents/Resources/bin/hiq-proxy"
 cp "$EXTERNAL_RUNNER_BIN" "$APP/Contents/Resources/bin/hiq-external-runner"
+cp "$XERJ_LAUNCHER_BIN" "$APP/Contents/Resources/bin/hiq-xerj"
+mkdir -p "$APP/Contents/Resources/bin/hiq-shell"
+cp "$RTK_SHELL_BIN" "$APP/Contents/Resources/bin/hiq-shell/bash"
+if [ -n "$RTK_BIN" ]; then
+  cp "$RTK_BIN" "$APP/Contents/Resources/bin/rtk"
+fi
+if [ -f "$ROOT/vendor/licenses/rtk-LICENSE" ]; then
+  mkdir -p "$APP/Contents/Resources/licenses"
+  cp "$ROOT/vendor/licenses/rtk-LICENSE" "$APP/Contents/Resources/licenses/rtk-LICENSE"
+fi
+if [ -n "$XERJ_BIN" ]; then
+  cp "$XERJ_BIN" "$APP/Contents/Resources/bin/xerj"
+fi
 cp "$AGENT_DESKTOP_BIN" "$APP/Contents/Resources/bin/agent-desktop"
 cp "$AGENT_DESKTOP_HELPER_BIN" "$APP/Contents/Resources/bin/agent-desktop-macos-helper"
 cp "$MODEL_CONFIG" "$APP/Contents/Resources/dima-models.json"
@@ -159,6 +206,16 @@ export HIQ_TOOLS_MCP="$RESOURCES/bin/hiq-tools-mcp"
 export HIQ_GATEWAY_BIN="$RESOURCES/bin/hiq-gateway"
 export HIQ_EXTERNAL_RUNNER="$RESOURCES/bin/hiq-external-runner"
 export HIQ_AGENT_DESKTOP_BIN="$RESOURCES/bin/agent-desktop"
+export HIQ_XERJ_LAUNCHER="$RESOURCES/bin/hiq-xerj"
+if [ -x "$RESOURCES/bin/hiq-shell/bash" ]; then
+  export HIQ_RTK_SHELL="${HIQ_RTK_SHELL:-$RESOURCES/bin/hiq-shell/bash}"
+fi
+if [ -x "$RESOURCES/bin/rtk" ]; then
+  export HIQ_RTK_BIN="${HIQ_RTK_BIN:-$RESOURCES/bin/rtk}"
+fi
+if [ -x "$RESOURCES/bin/xerj" ]; then
+  export HIQ_XERJ_BIN="${HIQ_XERJ_BIN:-$RESOURCES/bin/xerj}"
+fi
 
 exec "$CONTENTS/MacOS/HIQApp" "$@"
 LAUNCHER
@@ -173,8 +230,16 @@ chmod +x "$APP/Contents/MacOS/$EXEC_NAME" \
   "$APP/Contents/Resources/bin/hiq-relay" \
   "$APP/Contents/Resources/bin/hiq-proxy" \
   "$APP/Contents/Resources/bin/hiq-external-runner" \
+  "$APP/Contents/Resources/bin/hiq-xerj" \
+  "$APP/Contents/Resources/bin/hiq-shell/bash" \
   "$APP/Contents/Resources/bin/agent-desktop" \
   "$APP/Contents/Resources/bin/agent-desktop-macos-helper"
+if [ -n "$RTK_BIN" ]; then
+  chmod +x "$APP/Contents/Resources/bin/rtk"
+fi
+if [ -n "$XERJ_BIN" ]; then
+  chmod +x "$APP/Contents/Resources/bin/xerj"
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -227,20 +292,48 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - "$APP/Contents/MacOS/HIQApp" 2>/dev/null || true
-  codesign --force --sign - "$APP/Contents/Resources/bin/dima-bridge" 2>/dev/null || true
-  codesign --force --sign - "$APP/Contents/Resources/bin/dimcode" 2>/dev/null || true
-  for binary in \
-    hiq-memory-mcp hiq-tools-mcp hiq-gateway hiq-relay hiq-external-runner \
-    agent-desktop-macos-helper agent-desktop; do
-    codesign --force --sign - "$APP/Contents/Resources/bin/$binary" 2>/dev/null || true
-  done
-  codesign --force --sign - --identifier "$BUNDLE_ID" "$APP" 2>/dev/null \
-    || echo "签名跳过（本地运行不受影响）"
-else
-  echo "未找到 codesign，跳过 ad-hoc 签名"
+if ! command -v codesign >/dev/null 2>&1; then
+  echo "缺少 codesign，无法生成稳定的 TCC 身份"
+  exit 1
 fi
+
+# TCC records the designated requirement when the user grants Accessibility.
+# Without an explicit `-r`, ad-hoc signing generates `designated => cdhash ...`;
+# every self-update changes the cdhash, so System Settings keeps showing HIQ as
+# enabled while the newly built process is denied. Anchor the requirement to a
+# stable identifier instead. The executable is responsible for its own TCC
+# identity, so HIQApp intentionally shares the bundle id with HIQ.app.
+sign_designated() {
+  local path="$1"
+  local identifier="$2"
+  codesign --force --sign - \
+    --identifier "$identifier" \
+    -r="designated => identifier \"$identifier\"" \
+    "$path"
+}
+
+sign_designated "$APP/Contents/MacOS/HIQApp" "$BUNDLE_ID"
+sign_designated "$APP/Contents/Resources/bin/dima-bridge" "$BUNDLE_ID.dima-bridge"
+sign_designated "$APP/Contents/Resources/bin/dimcode" "$BUNDLE_ID.dimcode"
+sign_designated "$APP/Contents/Resources/bin/hiq-shell/bash" "$BUNDLE_ID.rtk-shell"
+for binary in \
+  hiq-memory-mcp hiq-tools-mcp hiq-gateway hiq-relay hiq-proxy \
+  hiq-external-runner hiq-xerj agent-desktop-macos-helper agent-desktop; do
+  sign_designated \
+    "$APP/Contents/Resources/bin/$binary" \
+    "$BUNDLE_ID.$binary"
+done
+if [ -n "$RTK_BIN" ]; then
+  sign_designated "$APP/Contents/Resources/bin/rtk" "$BUNDLE_ID.rtk"
+fi
+if [ -n "$XERJ_BIN" ]; then
+  sign_designated "$APP/Contents/Resources/bin/xerj" "$BUNDLE_ID.xerj"
+fi
+
+# Sign the bundle last: signing it seals the nested executable signatures above.
+sign_designated "$APP" "$BUNDLE_ID"
+codesign --verify --deep --strict "$APP"
+echo "签名要求：$(codesign -dr - "$APP" 2>&1 | tail -1)"
 
 echo "已打包：$APP"
 echo "大小：$(du -sh "$APP" | cut -f1)"

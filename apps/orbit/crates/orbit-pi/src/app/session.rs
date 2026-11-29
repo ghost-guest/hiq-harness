@@ -4281,6 +4281,14 @@ impl OrbitApp {
         if self.settings_open {
             match self.settings_section {
                 SettingsSection::Mcp => self.mcp_refresh(cx),
+                SettingsSection::Routines => {
+                    self.refresh_routines(cx);
+                    self.refresh_trust(cx);
+                }
+                SettingsSection::TrustLadder => {
+                    self.refresh_skills(cx);
+                    self.refresh_trust(cx);
+                }
                 SettingsSection::RemoteHosts => self.remote_hosts_section_opened(cx),
                 SettingsSection::GitAccounts if !self.git_accounts_loading => {
                     self.refresh_git_accounts_for_workspace(cx)

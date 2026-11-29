@@ -166,6 +166,123 @@ pub(super) struct ToolView {
     pub detail: String,
 }
 
+/// One TCC permission reported by `agent-desktop`. `Automation` is often
+/// `unknown` even on a healthy host: macOS only resolves it after the first
+/// Apple Events call, so it must be displayed as "not checked", never denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PermissionState {
+    #[default]
+    Unknown,
+    Granted,
+    Denied,
+    NotRequired,
+}
+
+impl PermissionState {
+    fn parse(state: &str) -> Self {
+        match state {
+            "granted" | "authorized" | "allowed" => Self::Granted,
+            "denied" | "restricted" => Self::Denied,
+            "not_required" | "notRequired" | "not-applicable" => Self::NotRequired,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Self::Granted => tr!("capabilities.permission_granted"),
+            Self::Denied => tr!("capabilities.permission_denied"),
+            Self::Unknown => tr!("capabilities.permission_unknown"),
+            Self::NotRequired => tr!("capabilities.permission_not_required"),
+        }
+    }
+}
+
+/// The Computer Use page's model. `available` means the sidecar binary
+/// exists; `ready` means macOS actually granted Accessibility. Keeping those
+/// separate is the fix for the page claiming "unavailable" after the user had
+/// already granted permission.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ComputerView {
+    pub available: bool,
+    pub ready: bool,
+    pub adapter_version: Option<String>,
+    pub path: Option<String>,
+    pub error: Option<String>,
+    pub accessibility: PermissionState,
+    pub screen_recording: PermissionState,
+    pub automation: PermissionState,
+}
+
+impl ComputerView {
+    fn parse(value: Option<&Value>) -> Self {
+        let Some(value) = value else {
+            return Self::default();
+        };
+        let permission = |key: &str| {
+            value
+                .pointer(&format!("/permissions/{key}/state"))
+                .and_then(Value::as_str)
+                .map(PermissionState::parse)
+        };
+        // Bridge versions before the structured report only had one aggregate
+        // string. Map it onto Accessibility, the permission that gates actions.
+        let aggregate = value.get("permission").and_then(Value::as_str);
+        let accessibility = permission("accessibility")
+            .or_else(|| aggregate.map(PermissionState::parse))
+            .unwrap_or_default();
+        Self {
+            available: value
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            ready: value.get("ready").and_then(Value::as_bool).unwrap_or(false),
+            adapter_version: value
+                .get("adapterVersion")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            path: value
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            error: value
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|error| !error.trim().is_empty())
+                .map(str::to_string),
+            accessibility,
+            screen_recording: permission("screen_recording").unwrap_or_default(),
+            automation: permission("automation").unwrap_or_default(),
+        }
+    }
+
+    fn status_title(&self) -> String {
+        if !self.available {
+            return tr!("capabilities.computer_missing");
+        }
+        if self.ready || self.accessibility == PermissionState::Granted {
+            return tr!("capabilities.computer_ready");
+        }
+        match self.accessibility {
+            PermissionState::Denied => tr!("capabilities.computer_needs_permission"),
+            _ if self.error.is_some() => tr!("capabilities.computer_error"),
+            _ => tr!("capabilities.computer_unknown"),
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        if !self.available {
+            return Some(tr!("capabilities.computer_missing_hint"));
+        }
+        if let Some(error) = &self.error {
+            return Some(error.clone());
+        }
+        self.adapter_version
+            .as_ref()
+            .map(|version| format!("agent-desktop {version}"))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct MobileView {
     pub running: bool,
@@ -198,7 +315,7 @@ pub(super) struct CapabilitySnapshot {
     pub memory_project: Vec<MemoryEntryView>,
     pub agents: Vec<AgentView>,
     pub tasks: Vec<ExternalTaskView>,
-    pub computer: ToolView,
+    pub computer: ComputerView,
     pub browser: ToolView,
     pub mobile: MobileView,
 }
@@ -231,7 +348,7 @@ impl CapabilitySnapshot {
                 .iter()
                 .map(parse_task)
                 .collect(),
-            computer: parse_tool(value.get("computer")),
+            computer: ComputerView::parse(value.get("computer")),
             browser: parse_tool(value.get("browser")),
             mobile: parse_mobile(value.get("mobile")),
         }
@@ -569,7 +686,7 @@ impl CapabilitiesUi {
     }
 }
 
-fn bridge_call(method: &str, params: Value) -> Result<Value, String> {
+pub(super) fn bridge_call(method: &str, params: Value) -> Result<Value, String> {
     let binary = orbit_rpc::pi_binary();
     let mut command = Command::new(&binary);
     command
@@ -1700,12 +1817,14 @@ impl OrbitApp {
             )
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(DynamicSpacing::Base08.px(&theme))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .text_size(TextSize::Small.px(&theme))
                             .text_color(if snapshot.mobile.relay_error.is_some() {
@@ -1830,12 +1949,21 @@ impl OrbitApp {
         theme: Theme,
         this: Entity<OrbitApp>,
     ) -> AnyElement {
-        let mut permissions = div()
+        let computer = &snapshot.computer;
+        let mut actions = div()
             .flex()
             .items_center()
             .gap(DynamicSpacing::Base06.px(&theme));
-        if snapshot.computer.available {
-            permissions = permissions.child(self.capability_action_button(
+        if computer.available {
+            actions = actions.child(self.capability_action_button(
+                "cap-computer-refresh",
+                tr!("capabilities.computer_refresh"),
+                false,
+                theme,
+                this.clone(),
+                CapabilityAction::Refresh,
+            ));
+            actions = actions.child(self.capability_action_button(
                 "cap-computer-permissions",
                 tr!("capabilities.permissions"),
                 false,
@@ -1844,25 +1972,60 @@ impl OrbitApp {
                 CapabilityAction::OpenPermissions,
             ));
         }
-        let computer_detail = if snapshot.computer.available {
-            snapshot.computer.detail.clone()
-        } else {
-            tr!("capabilities.computer_missing")
+        let permission_row = |title: String,
+                              detail: String,
+                              state: PermissionState|
+         -> AnyElement {
+            let (dot, ink) = match state {
+                PermissionState::Granted => (theme.success, theme.text_secondary),
+                PermissionState::Denied => (theme.error, theme.error),
+                PermissionState::Unknown | PermissionState::NotRequired => {
+                    (theme.text_muted, theme.text_muted)
+                }
+            };
+            let status = div()
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base06.px(&theme))
+                .child(div().size(px(7.)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .text_size(TextSize::Small.px(&theme))
+                        .text_color(ink)
+                        .child(state.label()),
+                )
+                .into_any_element();
+            self.setting_row(theme, &title, Some(&detail), None, Some(status))
         };
+        let detail = computer.detail();
+        let mut rows = vec![self.setting_row(
+            theme,
+            &tr!("capabilities.desktop_access"),
+            Some(&tr!("capabilities.computer_desc")),
+            detail.as_deref(),
+            Some(actions.into_any_element()),
+        )];
+        if computer.available {
+            rows.push(permission_row(
+                tr!("capabilities.computer_accessibility"),
+                tr!("capabilities.computer_accessibility_desc"),
+                computer.accessibility,
+            ));
+            rows.push(permission_row(
+                tr!("capabilities.computer_screen_recording"),
+                tr!("capabilities.computer_screen_recording_desc"),
+                computer.screen_recording,
+            ));
+            rows.push(permission_row(
+                tr!("capabilities.computer_automation"),
+                tr!("capabilities.computer_automation_desc"),
+                computer.automation,
+            ));
+        }
         self.settings_section(
             theme,
-            &if snapshot.computer.available {
-                tr!("capabilities.computer_ready")
-            } else {
-                tr!("capabilities.computer_missing")
-            },
-            vec![self.setting_row(
-                theme,
-                &tr!("capabilities.desktop_access"),
-                Some(&tr!("capabilities.computer_desc")),
-                Some(&computer_detail),
-                Some(permissions.into_any_element()),
-            )],
+            &computer.status_title(),
+            rows,
         )
     }
 
@@ -2006,5 +2169,57 @@ impl OrbitApp {
             ),
             rows,
         )
+    }
+}
+
+#[cfg(test)]
+mod computer_view_tests {
+    use super::*;
+
+    fn report(accessibility: &str) -> Value {
+        json!({
+            "available": true,
+            "ready": accessibility == "granted",
+            "permission": accessibility,
+            "adapterVersion": "1.3.1",
+            "permissions": {
+                "accessibility": {"state": accessibility},
+                "screen_recording": {"state": "granted"},
+                "automation": {"state": "unknown"}
+            }
+        })
+    }
+
+    #[test]
+    fn a_binary_with_denied_accessibility_is_not_ready() {
+        let view = ComputerView::parse(Some(&report("denied")));
+        assert!(view.available);
+        assert!(!view.ready);
+        assert_eq!(view.accessibility, PermissionState::Denied);
+    }
+
+    #[test]
+    fn granted_accessibility_is_ready_even_when_automation_is_unknown() {
+        let view = ComputerView::parse(Some(&report("granted")));
+        assert!(view.ready);
+        assert_eq!(view.accessibility, PermissionState::Granted);
+        assert_eq!(view.automation, PermissionState::Unknown);
+    }
+
+    #[test]
+    fn the_detail_line_never_contains_raw_status_json() {
+        let view = ComputerView::parse(Some(&report("granted")));
+        let detail = view.detail().unwrap_or_default();
+        assert_eq!(detail, "agent-desktop 1.3.1");
+        assert!(!detail.contains('{'));
+    }
+
+    #[test]
+    fn an_old_aggregate_report_still_maps_to_accessibility() {
+        let view = ComputerView::parse(Some(&json!({
+            "available": true,
+            "permission": "granted"
+        })));
+        assert_eq!(view.accessibility, PermissionState::Granted);
     }
 }

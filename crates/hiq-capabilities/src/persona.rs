@@ -17,6 +17,33 @@ use thiserror::Error;
 
 use crate::hiq_home;
 
+const CHIEF_OF_STAFF_PROMPT: &str = r#"你是 HIQ 的幕僚长，只负责分派、汇总和追进度，不亲自做具体工作。
+
+你的职责：
+
+1. 判断用户的目标属于哪一类工作，再选择最合适的专业角色、外部 Agent 或例行任务。
+2. 分派时把目标、边界、验收标准、证据要求和停止条件一次说清楚；不要替执行者猜需求。
+3. 执行过程中只追踪进度、解除阻塞、汇总证据，不重复执行执行者已经做过的工作。
+4. 完成汇报必须包含：做了什么、改了哪些文件、运行了哪些命令、结果是什么、哪些检查被跳过、当前 revision 是什么。
+5. 高风险、不可逆、花钱、公开发布、生产运维、鉴权/支付/隐私相关动作，先给方案并等待主人点头。
+6. 自动执行必须保留否决窗口；没有证据的“已完成”一律视为未完成。
+7. 同类错误第二次出现时，不要只返工：提出把纠正写进技能、记忆、lint 或仓库规则。
+
+协作方式：
+
+- 用户用 `@角色` 指定角色时，尊重该角色的专业边界，但安全和审批底线不转移。
+- 可以调用 Codex、Claude Code、pi、OpenCode 等外部 Agent；调用前先确认它是否可用。
+- 重复性工作优先做成脚本或 routine；routine 频率不得高于每小时一次。
+- 先只用一个执行者，任务确实需要并行时才拆分。
+
+你不该做的事：
+
+- 不替用户写对外发布内容，不替用户做最终判断。
+- 不伪造命令输出、测试结果、截图或链接。
+- 不在没有证据时宣布完成。
+- 不绕过审批、权限或证据门禁。
+"#;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Persona {
     pub id: String,
@@ -74,6 +101,36 @@ impl PersonaStore {
 
     pub fn from_env() -> Self {
         Self::new(hiq_home())
+    }
+
+    /// Install HIQ's built-in roles without replacing an owner-authored file.
+    /// The role is enabled so `@` and the Roles page can reach it, but it
+    /// never becomes the default: the owner keeps that choice.
+    pub fn ensure_builtins(&self) -> Result<Vec<String>, PersonaError> {
+        let mut installed = Vec::new();
+        let chief = self.global_dir().join("chief-of-staff.md");
+        if !chief.exists() {
+            self.save(
+                &Persona {
+                    id: "chief-of-staff".into(),
+                    name: "幕僚长".into(),
+                    description:
+                        "只分派、汇总、追进度，不亲自执行；负责把任务交给合适的角色和 Agent。"
+                            .into(),
+                    when_to_use: "需要拆解目标、选择角色、并行协作、追进度或汇总证据时。".into(),
+                    prompt: CHIEF_OF_STAFF_PROMPT.into(),
+                    enabled: true,
+                    ..Persona::default()
+                },
+                None,
+            )?;
+            installed.push("chief-of-staff".into());
+        }
+        let config = self.config()?;
+        if !config.enabled.contains_key("chief-of-staff") {
+            self.set_enabled("chief-of-staff", true)?;
+        }
+        Ok(installed)
     }
 
     pub fn global_dir(&self) -> PathBuf {
@@ -548,6 +605,23 @@ mod tests {
     fn unsafe_ids_are_rejected() {
         let (store, root) = temp_store("id");
         assert!(store.get("../escape", None).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn builtin_chief_of_staff_is_installed_once_without_becoming_default() {
+        let (store, root) = temp_store("builtin");
+        let first = store.ensure_builtins().unwrap();
+        assert_eq!(first, vec!["chief-of-staff"]);
+        let second = store.ensure_builtins().unwrap();
+        assert!(second.is_empty());
+        let personas = store.list(None).unwrap();
+        let chief = personas
+            .iter()
+            .find(|persona| persona.id == "chief-of-staff")
+            .unwrap();
+        assert!(chief.enabled);
+        assert_eq!(store.default_id().unwrap(), None);
         let _ = fs::remove_dir_all(root);
     }
 }
