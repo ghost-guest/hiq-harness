@@ -277,11 +277,39 @@ impl PluginHost {
     }
 }
 
+/// Locate a Python 3 interpreter for the plugin fixtures and the bundled
+/// example plugin. Windows' official launcher is `py -3`; `python3` is the
+/// POSIX name. Probing `--version` avoids treating a Store alias stub as a
+/// working interpreter.
+pub fn python_interpreter() -> Option<(String, Vec<String>)> {
+    const CANDIDATES: [(&str, &[&str]); 3] = [("python3", &[]), ("py", &["-3"]), ("python", &[])];
+    for (program, prefix) in CANDIDATES {
+        let mut command = Command::new(program);
+        command
+            .args(prefix)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if command
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            return Some((
+                program.to_string(),
+                prefix.iter().map(|value| value.to_string()).collect(),
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn python_plugin(hello_protocol: u32) -> PluginSpec {
+    fn python_plugin(hello_protocol: u32) -> Option<PluginSpec> {
         let script = format!(
             r#"
 import json,sys
@@ -297,20 +325,20 @@ for line in sys.stdin:
         print(json.dumps({{'id':m['id'],'result':{{'content':m['params']['input']}}}}),flush=True)
 "#
         );
-        PluginSpec::new("echo", "python3", vec!["-u".into(), "-c".into(), script])
-    }
-
-    fn have_python() -> bool {
-        Command::new("python3").arg("--version").output().is_ok()
+        let (program, mut args) = python_interpreter()?;
+        args.push("-u".into());
+        args.push("-c".into());
+        args.push(script);
+        Some(PluginSpec::new("echo", program, args))
     }
 
     #[test]
     fn handshake_loads_tools_and_strips_the_bypass_cap() {
-        if !have_python() {
+        let Some(spec) = python_plugin(PLUGIN_PROTOCOL) else {
             return;
-        }
+        };
         let mut host = PluginHost::new();
-        host.load(&python_plugin(PLUGIN_PROTOCOL)).unwrap();
+        host.load(&spec).unwrap();
         assert_eq!(host.names(), ["echo"]);
         assert_eq!(
             host.tools(),
@@ -325,11 +353,11 @@ for line in sys.stdin:
 
     #[test]
     fn protocol_mismatch_fails_the_load() {
-        if !have_python() {
+        let Some(spec) = python_plugin(99) else {
             return;
-        }
+        };
         let mut host = PluginHost::new();
-        let err = host.load(&python_plugin(99)).unwrap_err().to_string();
+        let err = host.load(&spec).unwrap_err().to_string();
         assert!(err.contains("protocol"), "got: {err}");
         assert!(
             host.names().is_empty(),
@@ -339,11 +367,11 @@ for line in sys.stdin:
 
     #[test]
     fn tool_call_round_trips() {
-        if !have_python() {
+        let Some(spec) = python_plugin(PLUGIN_PROTOCOL) else {
             return;
-        }
+        };
         let mut host = PluginHost::new();
-        host.load(&python_plugin(PLUGIN_PROTOCOL)).unwrap();
+        host.load(&spec).unwrap();
         let out = host.call_tool("echo.run", json!({"x":1})).unwrap().unwrap();
         assert_eq!(out["content"], json!({"x":1}));
     }

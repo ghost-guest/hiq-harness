@@ -15,7 +15,46 @@
 
 ---
 
-## 2026-11-29：0.2.25 agent-beacon 集成（当前）
+## 2026-11-30：0.2.26 Windows 兼容修复（当前）
+
+这一轮处理 GitHub Issue
+[#1](https://github.com/ghost-guest/hiq-harness/issues/1) 和
+[#2](https://github.com/ghost-guest/hiq-harness/issues/2)，只改 Windows
+兼容路径，不改变 macOS 的既有行为：
+
+- **工作区 slug**：`workspace_slug` 先去掉 `\\?\` / `\\?\UNC\` 前缀，再把
+  `/`、`\`、`:` 统一替换为 `-`。`D:\work\hiq-data` 落到
+  `--D--work-hiq-data--`，不再触发 `os error 123`。bridge 和 harnessd
+  都有跨平台回归测试。
+- **外部 Agent**：Windows 按 `.exe` → `.cmd` → `.bat` → `.ps1` 查找，
+  搜索 PATH、`%APPDATA%\npm`、`%LOCALAPPDATA%\Programs`、WinGet、
+  Chocolatey、Volta、Bun 和 pi managed install；`.ps1` 走
+  `powershell -File`。
+- **控制台黑框**：Rust 统一 `hiq_capabilities::hide_console`，Go beacon
+  统一 `hideWindow`，覆盖外部 Agent、Beacon、Dima sidecar、tasklist /
+  taskkill、agent-desktop、仓库克隆和移动网关。
+- **文件名与重命名**：Explorer / worktree / bug-report 共用 Windows
+  非法字符、保留设备名、结尾点/空格和 UTF-16 长度规则；支持只改大小写。
+- **通知 / 回收站 / worktree / MCP / Git**：WinRT Toast +
+  `MessageBeep`，`IFileOperation` 回收站，Windows 默认
+  `.orbit/worktree-setup.ps1`，`taskkill /T` 杀整棵 MCP 进程树，
+  Git 注入 `-c core.longpaths=true`。
+- **CI**：新增 `.github/workflows/windows-ci.yml`，Windows 发布工作流以它
+  作为构建前置门禁。
+
+完整实现位置和平台约定见
+[`docs/WINDOWS-SUPPORT.md`](WINDOWS-SUPPORT.md)。发布说明和校验和见
+[`docs/RELEASE-0.2.26.md`](RELEASE-0.2.26.md)。
+
+发布产物：
+
+- macOS：`dist/HIQ-0.2.26-aarch64.dmg`，SHA256
+  `09d1a68717ea8f3758e10a55f077c8671a5a2c24432fc32137b1d181ef12a4d6`。
+- Windows CI / 安装包：待 0.2.26 Release 工作流完成后回填。
+
+---
+
+## 2026-11-29：0.2.25 agent-beacon 集成（历史）
 
 HIQ 内置 [`Asymptote-Labs/agent-beacon`](https://github.com/Asymptote-Labs/agent-beacon)
 `v1.3.68`（commit `bb827b99d0ef6089db2e9d6b5c959ed426cc6dd8`，MIT）：

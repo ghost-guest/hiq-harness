@@ -14,6 +14,7 @@
 //! process id and log files so the UI can reconnect after a restart.
 
 use std::{
+    collections::HashSet,
     env, fs,
     io::Write as _,
     path::{Path, PathBuf},
@@ -25,7 +26,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::hiq_home;
+use crate::{hide_console, hiq_home};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -136,7 +137,8 @@ struct ExitRecord {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunSpec {
-    binary: PathBuf,
+    #[serde(alias = "binary")]
+    program: PathBuf,
     args: Vec<String>,
     cwd: PathBuf,
     task_dir: PathBuf,
@@ -231,6 +233,7 @@ impl ExternalAgentStore {
         let runner_log = task_dir.join("runner.log");
         let spec_path = task_dir.join("run.json");
         let command = adapter_command(agent, &binary, cwd, prompt, permission);
+        let program = PathBuf::from(command.get_program());
         let args = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -238,7 +241,7 @@ impl ExternalAgentStore {
         write_private_json(
             &spec_path,
             &RunSpec {
-                binary,
+                program,
                 args,
                 cwd: cwd.to_path_buf(),
                 task_dir: task_dir.clone(),
@@ -262,6 +265,7 @@ impl ExternalAgentStore {
                     .append(true)
                     .open(task_dir.join("runner.stderr.log"))?,
             ));
+        hide_console(&mut runner_command);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -413,76 +417,187 @@ fn adapter_command(
     prompt: &str,
     permission: AgentPermission,
 ) -> Command {
-    let mut command = Command::new(binary);
+    let mut command = launch_command(binary);
     command.current_dir(cwd);
-    match agent {
-        AgentKind::Codex => {
-            command
-                .arg("exec")
-                .arg("--json")
-                .arg("--skip-git-repo-check")
-                .arg("--cd")
-                .arg(cwd)
-                .arg("--sandbox")
-                .arg(match permission {
-                    AgentPermission::ReadOnly => "read-only",
-                    AgentPermission::WorkspaceWrite => "workspace-write",
-                    AgentPermission::FullAccess => "danger-full-access",
-                })
-                .arg(prompt);
-        }
-        AgentKind::Claude => {
-            command
-                .arg("-p")
-                .arg("--output-format")
-                .arg("json")
-                .arg("--permission-prompts")
-                .arg("none")
-                .arg("--permission-mode")
-                .arg(match permission {
-                    AgentPermission::ReadOnly => "plan",
-                    AgentPermission::WorkspaceWrite => "acceptEdits",
-                    AgentPermission::FullAccess => "bypassPermissions",
-                })
-                .arg(prompt);
-        }
-        AgentKind::Pi => {
-            command
-                .arg("--print")
-                .arg("--mode")
-                .arg("json")
-                .arg("--no-session")
-                .arg(prompt);
-            if permission == AgentPermission::ReadOnly {
-                command.arg("--no-tools");
-            }
-        }
-        AgentKind::OpenCode => {
-            command
-                .arg("run")
-                .arg("--format")
-                .arg("json")
-                .arg("--dir")
-                .arg(cwd)
-                .arg(prompt);
-            if permission != AgentPermission::ReadOnly {
-                command.arg("--auto");
-            }
-        }
-    }
+    command.args(adapter_args(agent, cwd, prompt, permission));
     command
 }
 
+/// Run `.cmd`/`.bat` shims directly: Rust's Windows `Command` routes those
+/// through the command interpreter. PowerShell is not executable that way, so
+/// a `.ps1`-only install is handed to `powershell.exe -File` explicitly.
+fn launch_command(binary: &Path) -> Command {
+    #[cfg(windows)]
+    if binary
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("ps1"))
+    {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ]);
+        command.arg(binary);
+        return command;
+    }
+    Command::new(binary)
+}
+
+fn adapter_args(
+    agent: AgentKind,
+    cwd: &Path,
+    prompt: &str,
+    permission: AgentPermission,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    match agent {
+        AgentKind::Codex => {
+            args.extend(
+                ["exec", "--json", "--skip-git-repo-check", "--cd"]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+            args.push(cwd.to_string_lossy().into_owned());
+            args.push("--sandbox".to_string());
+            args.push(
+                match permission {
+                    AgentPermission::ReadOnly => "read-only",
+                    AgentPermission::WorkspaceWrite => "workspace-write",
+                    AgentPermission::FullAccess => "danger-full-access",
+                }
+                .to_string(),
+            );
+            args.push(prompt.to_string());
+        }
+        AgentKind::Claude => {
+            args.extend(
+                [
+                    "-p",
+                    "--output-format",
+                    "json",
+                    "--permission-prompts",
+                    "none",
+                ]
+                .into_iter()
+                .map(str::to_string),
+            );
+            args.push("--permission-mode".to_string());
+            args.push(
+                match permission {
+                    AgentPermission::ReadOnly => "plan",
+                    AgentPermission::WorkspaceWrite => "acceptEdits",
+                    AgentPermission::FullAccess => "bypassPermissions",
+                }
+                .to_string(),
+            );
+            args.push(prompt.to_string());
+        }
+        AgentKind::Pi => {
+            args.extend(
+                ["--print", "--mode", "json", "--no-session"]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+            if permission == AgentPermission::ReadOnly {
+                args.push("--no-tools".to_string());
+            }
+            args.push(prompt.to_string());
+        }
+        AgentKind::OpenCode => {
+            args.extend(
+                ["run", "--format", "json", "--dir"]
+                    .into_iter()
+                    .map(str::to_string),
+            );
+            args.push(cwd.to_string_lossy().into_owned());
+            if permission != AgentPermission::ReadOnly {
+                args.push("--auto".to_string());
+            }
+            args.push(prompt.to_string());
+        }
+    }
+    args
+}
+
 fn find_binary(name: &str) -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        format!("{name}.exe")
+    find_binary_in_dirs(&search_dirs(), name, cfg!(windows))
+}
+
+fn find_binary_in_dirs(dirs: &[PathBuf], name: &str, windows: bool) -> Option<PathBuf> {
+    for filename in binary_file_names(name, windows) {
+        for directory in dirs {
+            let candidate = directory.join(&filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn binary_file_names(name: &str, windows: bool) -> Vec<String> {
+    if windows {
+        ["exe", "cmd", "bat", "ps1"]
+            .into_iter()
+            .map(|extension| format!("{name}.{extension}"))
+            .collect()
     } else {
-        name.to_string()
-    };
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|directory| directory.join(&name))
-        .find(|candidate| candidate.is_file())
+        vec![name.to_string()]
+    }
+}
+
+fn search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(path) = env::var_os("PATH") {
+        dirs.extend(env::split_paths(&path));
+    }
+    #[cfg(windows)]
+    {
+        let app_data = env::var_os("APPDATA").map(PathBuf::from);
+        let local_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let program_data = env::var_os("PROGRAMDATA").map(PathBuf::from);
+        if let Some(app_data) = app_data {
+            dirs.push(app_data.join("npm"));
+        }
+        if let Some(local_data) = local_data {
+            dirs.push(local_data.join("Programs"));
+            dirs.push(local_data.join("Microsoft").join("WinGet").join("Links"));
+            if let Ok(entries) = fs::read_dir(local_data.join("Programs")) {
+                dirs.extend(
+                    entries
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .filter(|path| path.is_dir()),
+                );
+            }
+        }
+        if let Some(program_data) = program_data {
+            dirs.push(program_data.join("chocolatey").join("bin"));
+        }
+        if let Some(home) = crate::user_home() {
+            dirs.extend([
+                home.join(".pi").join("agent").join("bin"),
+                home.join(".local").join("bin"),
+                home.join(".volta").join("bin"),
+                home.join(".bun").join("bin"),
+            ]);
+        }
+    }
+    let mut seen = HashSet::new();
+    dirs.retain(|dir| {
+        let key = if cfg!(windows) {
+            dir.to_string_lossy().to_ascii_lowercase()
+        } else {
+            dir.to_string_lossy().into_owned()
+        };
+        seen.insert(key)
+    });
+    dirs
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -500,11 +615,13 @@ fn process_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt as _;
         let filter = format!("PID eq {pid}");
         Command::new("tasklist")
             .args(["/FI", &filter, "/FO", "CSV", "/NH"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
             .output()
             .is_ok_and(|output| {
                 output.status.success()
@@ -539,6 +656,7 @@ fn signal_group(pid: u32, signal: &str) {
         if signal == "KILL" {
             command.arg("/F");
         }
+        hide_console(&mut command);
         let _ = command.stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
@@ -712,5 +830,29 @@ mod tests {
         assert_eq!(task.runner_pid, 0);
         assert_eq!(store.status("task-legacy").unwrap().state, "failed");
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn windows_candidates_prefer_exe_then_cmd_then_bat_then_ps1() {
+        assert_eq!(
+            binary_file_names("pi", true),
+            ["pi.exe", "pi.cmd", "pi.bat", "pi.ps1"]
+        );
+        assert_eq!(binary_file_names("pi", false), ["pi"]);
+    }
+
+    #[test]
+    fn npm_cmd_shim_is_discovered() {
+        let dir = std::env::temp_dir().join(format!(
+            "hiq-agent-shim-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("pi.cmd");
+        fs::write(&shim, "@echo off\r\n").unwrap();
+        let found = find_binary_in_dirs(&[dir.clone()], "pi", true).unwrap();
+        assert_eq!(found, shim);
+        let _ = fs::remove_dir_all(dir);
     }
 }

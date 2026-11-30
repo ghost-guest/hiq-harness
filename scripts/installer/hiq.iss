@@ -44,8 +44,8 @@ RestartApplications=no
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\HIQ"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\HIQ"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\HIQ"; Filename: "{app}\{#AppExeName}"; AppUserModelID: "HIQ.Desktop"
+Name: "{autodesktop}\HIQ"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon; AppUserModelID: "HIQ.Desktop"
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; Flags: unchecked

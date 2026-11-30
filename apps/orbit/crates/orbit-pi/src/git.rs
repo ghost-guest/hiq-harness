@@ -41,10 +41,21 @@ const MAX_HYDRATED_PATCH_BYTES: usize = 32 * 1024 * 1024;
 /// required locks.
 pub(crate) fn command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
+    add_windows_options(&mut command);
     command.current_dir(cwd);
     command.env("GIT_OPTIONAL_LOCKS", "0");
     orbit_rpc::hide_console(&mut command);
     command
+}
+
+/// Windows Git defaults `core.longpaths` to false, so repositories containing
+/// paths over `MAX_PATH` fail in status/diff/worktree/clone. Apply the setting
+/// per invocation instead of mutating the user's global Git config.
+pub(crate) fn add_windows_options(command: &mut Command) {
+    #[cfg(windows)]
+    command.args(["-c", "core.longpaths=true"]);
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 /// Whether `cwd` sits inside a Git work tree.

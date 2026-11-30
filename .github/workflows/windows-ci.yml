@@ -1,0 +1,53 @@
+name: Windows compatibility
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "apps/orbit/**"
+      - "plugins/**"
+      - "scripts/**"
+      - ".github/workflows/windows-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      # orbit-pi's 2400+ tests recurse deeper than the default 2 MiB test
+      # thread stack. macOS self-update already needs this; Windows must too.
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/orbit -> target
+
+      - name: Kernel Windows tests
+        run: cargo test -p orbit-dim-bridge -p hiq-capabilities -p hiq-tools-mcp
+
+      - name: Orbit RPC Windows tests
+        run: cargo test --manifest-path apps/orbit/Cargo.toml -p orbit-rpc
+
+      - name: Orbit desktop Windows tests
+        run: cargo test --manifest-path apps/orbit/Cargo.toml -p orbit-pi --bin orbit-pi
+
+      - name: Beacon plugin tests
+        working-directory: plugins/hiq-beacon
+        run: go test ./...

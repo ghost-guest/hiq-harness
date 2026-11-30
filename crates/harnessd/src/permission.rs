@@ -115,8 +115,7 @@ pub fn access_file() -> PathBuf {
     std::env::var_os("HIQ_ACCESS_FILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
+            crate::session::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".orbit-pi")
                 .join("access.json")

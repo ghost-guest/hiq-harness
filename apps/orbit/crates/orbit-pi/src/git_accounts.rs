@@ -132,6 +132,7 @@ fn error<T>(err: RunError) -> State<T> {
 fn git_command(workspace: Option<&Path>) -> Command {
     let executable = crate::onboarding::locate("git").unwrap_or_else(|| PathBuf::from("git"));
     let mut command = Command::new(executable);
+    crate::git::add_windows_options(&mut command);
     if let Some(path) = workspace {
         command.current_dir(path);
     }

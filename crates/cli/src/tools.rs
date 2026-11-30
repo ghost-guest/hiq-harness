@@ -7,6 +7,24 @@ use harness_core::agent_loop::{ToolExecutor, ToolRequest, ToolResult};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Build the platform shell used by the `bash` tool and SOP script nodes.
+/// The tool name stays `bash` for prompt compatibility; on Windows the same
+/// command runs through `cmd /C`, because a stock install has no `sh`.
+pub(crate) fn shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut child = Command::new("cmd");
+        child.arg("/C").arg(command);
+        child
+    }
+    #[cfg(not(windows))]
+    {
+        let mut child = Command::new("sh");
+        child.arg("-c").arg(command);
+        child
+    }
+}
+
 pub struct LocalTools {
     /// 工作区根。所有相对路径以此为基准，且不允许越界。
     pub root: PathBuf,
@@ -240,11 +258,7 @@ impl ToolExecutor for LocalTools {
                         blocks_digest: String::new(),
                     });
                 }
-                let out = Command::new("bash")
-                    .arg("-c")
-                    .arg(cmd)
-                    .current_dir(&self.root)
-                    .output();
+                let out = shell_command(cmd).current_dir(&self.root).output();
                 match out {
                     Ok(o) => {
                         let mut text = String::from_utf8_lossy(&o.stdout).to_string();

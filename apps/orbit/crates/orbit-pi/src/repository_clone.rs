@@ -35,6 +35,8 @@ pub fn clone_repository(
         return Err(CloneError::Cancelled);
     }
     let mut command = Command::new("git");
+    crate::git::add_windows_options(&mut command);
+    orbit_rpc::hide_console(&mut command);
     command
         .args(["clone", "--progress", "--"])
         .arg(source)

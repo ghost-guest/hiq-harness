@@ -176,6 +176,7 @@ impl ToolsServer {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        hiq_capabilities::hide_console(command.as_std_mut());
         match timeout(DESKTOP_TIMEOUT, command.output()).await {
             Ok(Ok(output)) => {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -241,7 +242,8 @@ impl ToolsServer {
         // a label is what makes the overlay read as HIQ rather than an
         // anonymous pointer. Best-effort: the ref-scoped session is still
         // useful when a host cannot render the overlay.
-        let _ = Command::new(&binary)
+        let mut command = Command::new(&binary);
+        command
             .args([
                 "cursor-overlay",
                 "enable",
@@ -252,9 +254,9 @@ impl ToolsServer {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await;
+            .stderr(Stdio::null());
+        hiq_capabilities::hide_console(command.as_std_mut());
+        let _ = command.output().await;
         *guard = Some(session.clone());
         Some(session)
     }
@@ -481,7 +483,9 @@ impl ToolsServer {
         self.desktop_action(&args).await
     }
 
-    #[tool(description = "发送键盘快捷键，例如 cmd+s、enter 或 ctrl+shift+p。")]
+    #[tool(
+        description = "发送键盘快捷键。修饰键用当前平台的主修饰键：macOS 用 cmd+s，Windows/Linux 用 ctrl+s；也支持 enter、ctrl+shift+p。"
+    )]
     async fn desktop_press(
         &self,
         Parameters(DesktopPressArgs { keys }): Parameters<DesktopPressArgs>,
@@ -681,9 +685,9 @@ async fn start_agent_desktop_session(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
+        .stderr(Stdio::piped());
+    hiq_capabilities::hide_console(command.as_std_mut());
+    command.output().await
 }
 
 #[tokio::main]
@@ -695,17 +699,20 @@ async fn main() -> anyhow::Result<()> {
     // whenever a new sidecar starts.
     if let Some(binary) = find_agent_desktop() {
         tokio::spawn(async move {
-            let _ = Command::new(binary).args(["session", "gc"]).output().await;
+            let mut command = Command::new(binary);
+            command.args(["session", "gc"]);
+            hiq_capabilities::hide_console(command.as_std_mut());
+            let _ = command.output().await;
         });
     }
     let server = tools.serve(rmcp::transport::stdio()).await?;
     server.waiting().await?;
     let session = desktop_session.lock().await.clone();
     if let (Some(binary), Some(session)) = (find_agent_desktop(), session) {
-        let _ = Command::new(binary)
-            .args(["session", "end", "--session", &session])
-            .output()
-            .await;
+        let mut command = Command::new(binary);
+        command.args(["session", "end", "--session", &session]);
+        hiq_capabilities::hide_console(command.as_std_mut());
+        let _ = command.output().await;
     }
     Ok(())
 }

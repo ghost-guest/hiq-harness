@@ -1,6 +1,6 @@
 [package]
 name = "orbit-pi"
-version = "0.2.25"
+version = "0.2.26"
 description = "HIQ desktop workbench with the Dima coding agent"
 edition.workspace = true
 license.workspace = true
@@ -185,10 +185,18 @@ block2 = "0.6"
 # helper waits for the app to finish quitting before it swaps directories.
 libc = "0.2"
 
+# Windows and Linux have no NSFileManager equivalent; this crate uses
+# `IFileOperation` on Windows and the FreeDesktop trash spec on Linux. macOS
+# keeps its native `trashItemAtURL:` implementation above. Pinned because
+# 5.4.0 raised the MSRV above this workspace's 1.85.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash = "=5.2.9"
+
 # The app's own window caption on Windows (see `platform::start_window_drag`)
 # needs the window's native handle. Already in the graph through gpui, so this
 # adds no package — it only names the version gpui itself uses.
 [target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8.1"
 # Start Git suspended in a job object so cancellation also stops transports.
 process-wrap = { version = "10.0.1", default-features = false, features = ["std", "job-object"] }
 raw-window-handle = "0.6"
@@ -201,6 +209,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     # `GetModuleHandleW` for the tray icon's helper window (`tray::windows`).
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

@@ -10,6 +10,7 @@ name = "hiq-external-runner"
 path = "src/main.rs"
 
 [dependencies]
+hiq-capabilities = { path = "../hiq-capabilities" }
 serde.workspace = true
 serde_json.workspace = true
 

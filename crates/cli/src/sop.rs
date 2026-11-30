@@ -153,9 +153,7 @@ fn execute_node(
         // Script：确定性步骤，不调模型。
         // LoopForge 的原话：「No AI where AI is not needed」
         NodeKind::Script { command } | NodeKind::PreviewBuild { command } => {
-            let out = std::process::Command::new("bash")
-                .arg("-c")
-                .arg(command)
+            let out = crate::tools::shell_command(command)
                 .current_dir(workdir)
                 .output()?;
             if !out.status.success() {

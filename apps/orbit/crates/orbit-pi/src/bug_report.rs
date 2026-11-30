@@ -270,7 +270,7 @@ pub fn save_screenshots(files: &[(String, Vec<u8>)]) -> Result<(PathBuf, Vec<Pat
 /// replaced so a crafted name cannot escape the directory.
 fn sanitize_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let cleaned: String = base
+    let mut cleaned: String = base
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
@@ -280,7 +280,10 @@ fn sanitize_name(name: &str) -> String {
             }
         })
         .collect();
-    let cleaned = cleaned.trim_matches('.').to_string();
+    cleaned = cleaned.trim_matches('.').to_string();
+    if cfg!(windows) {
+        cleaned = crate::platform::sanitize_windows_component(&cleaned);
+    }
     if cleaned.is_empty() {
         "screenshot.png".to_string()
     } else {

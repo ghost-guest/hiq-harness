@@ -1094,20 +1094,26 @@ fn demo() -> Result<()> {
 
 /// 取本机局域网 IP（用于提示手机访问地址）。
 fn local_ip() -> anyhow::Result<String> {
-    let out = std::process::Command::new("bash")
-        .args([
-            "-c",
-            "ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null",
-        ])
-        .output()?;
-    let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if ip.is_empty() {
-        anyhow::bail!("未找到局域网地址");
-    }
-    Ok(ip)
+    // A connected UDP socket makes the OS pick the interface it would route
+    // through; no packet is sent. This works on macOS, Linux and Windows
+    // without parsing `ipconfig`/`ip addr` output.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.connect("8.8.8.8:80")?;
+    Ok(socket.local_addr()?.ip().to_string())
 }
 
 /// 用系统默认浏览器打开界面。
 fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    {
+        // `start` is a cmd built-in; the empty title keeps the URL from being
+        // treated as the window title.
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }

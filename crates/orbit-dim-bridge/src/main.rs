@@ -2104,7 +2104,8 @@ async fn ensure_cache_proxy(
         .try_clone()
         .with_context(|| format!("clone cache proxy log {}", log_path.display()))?;
     let prime = env::var("HIQ_CACHE_PRIME").unwrap_or_else(|_| "auto".to_string());
-    Command::new(&binary)
+    let mut command = Command::new(&binary);
+    command
         .arg("--listen")
         .arg(format!("127.0.0.1:{port}"))
         .arg("--upstream")
@@ -2119,7 +2120,9 @@ async fn ensure_cache_proxy(
         .arg(&state_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(stderr))
+        .stderr(Stdio::from(stderr));
+    hiq_capabilities::hide_console(&mut command);
+    command
         .spawn()
         .with_context(|| format!("start cache proxy {}", binary.display()))?;
 
@@ -2198,6 +2201,7 @@ fn terminate_pid(pid: u32, force: bool) {
         if force {
             command.arg("/F");
         }
+        hiq_capabilities::hide_console(&mut command);
         let _ = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2370,6 +2374,7 @@ async fn ensure_dim_daemon(socket: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));
+    hiq_capabilities::hide_console(&mut command);
     if let Some(shell) = &rtk_shell {
         apply_rtk_environment(&mut command, shell);
     }
@@ -2419,11 +2424,10 @@ fn daemon_user_agent() -> String {
 }
 
 fn binary_version(bin: &Path) -> Option<String> {
-    let output = Command::new(bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut command = Command::new(bin);
+    command.arg("--version").stdin(Stdio::null());
+    hiq_capabilities::hide_console(&mut command);
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -3022,7 +3026,10 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
                     "output": "agent-desktop 未安装",
                 }));
             };
-            let output = match Command::new(&binary).arg("permissions").output() {
+            let mut command = Command::new(&binary);
+            command.arg("permissions");
+            hiq_capabilities::hide_console(&mut command);
+            let output = match command.output() {
                 Ok(output) => output,
                 Err(error) => {
                     return Ok(json!({
@@ -3058,13 +3065,14 @@ async fn capability_call(method: &str, params: Value) -> Result<Value> {
             // `permissions --guide` is a GUI helper. Detach all three stdio
             // channels so its JSON envelope can never be appended to the
             // bridge's RPC response and produce "trailing characters".
-            Command::new(binary)
+            let mut command = Command::new(binary);
+            command
                 .args(["permissions", "--guide"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("打开辅助功能授权引导")?;
+                .stderr(Stdio::null());
+            hiq_capabilities::hide_console(&mut command);
+            command.spawn().context("打开辅助功能授权引导")?;
             Ok(json!({"opened": true}))
         }
         "browser.status" => browser_status(),
@@ -3497,7 +3505,10 @@ fn computer_status() -> Result<Value> {
             "output": "agent-desktop 未安装；桌面动作不可用",
         }));
     };
-    let output = match Command::new(&binary).arg("status").output() {
+    let mut command = Command::new(&binary);
+    command.arg("status");
+    hiq_capabilities::hide_console(&mut command);
+    let output = match command.output() {
         Ok(output) => output,
         Err(error) => {
             return Ok(json!({
@@ -3622,7 +3633,8 @@ fn mobile_start(params: &Value) -> Result<Value> {
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .unwrap_or(env::current_dir()?);
-    let child = Command::new(&binary)
+    let mut command = Command::new(&binary);
+    command
         .arg("--bind")
         .arg("0.0.0.0")
         .arg("--port")
@@ -3631,7 +3643,9 @@ fn mobile_start(params: &Value) -> Result<Value> {
         .arg(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
+        .stderr(Stdio::from(stderr));
+    hiq_capabilities::hide_console(&mut command);
+    let child = command
         .spawn()
         .with_context(|| format!("启动 {}", binary.display()))?;
     let state = json!({
@@ -3882,15 +3896,16 @@ fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         let filter = format!("PID eq {pid}");
-        Command::new("tasklist")
+        let mut command = Command::new("tasklist");
+        command
             .args(["/FI", &filter, "/FO", "CSV", "/NH"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
-            })
+            .stderr(Stdio::null());
+        hiq_capabilities::hide_console(&mut command);
+        command.output().is_ok_and(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+        })
     }
 }
 

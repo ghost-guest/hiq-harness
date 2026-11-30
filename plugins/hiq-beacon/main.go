@@ -22,7 +22,7 @@ import (
 
 const (
 	upstreamVersion = "1.3.68"
-	launcherVersion = "0.2.25"
+	launcherVersion = "0.2.26"
 )
 
 func main() {
@@ -84,6 +84,7 @@ Environment:
 		cmd := exec.Command(beacon, "mcp", "serve", "--transport", "stdio", "--log-path", logPath)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		cmd.Env = baseEnv
+		hideWindow(cmd)
 		return runCommand(cmd)
 	case "hook":
 		hooks, err := locate("HIQ_BEACON_HOOKS", "beacon-hooks")
@@ -96,6 +97,7 @@ Environment:
 		cmd := exec.Command(hooks, "pi-event", "--platform", "pi", "--log", logPath)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		cmd.Env = baseEnv
+		hideWindow(cmd)
 		return runCommand(cmd)
 	default:
 		return fmt.Errorf("unknown command %q (expected mcp or hook)", mode)

@@ -186,7 +186,19 @@ pub fn now_millis() -> u64 {
 
 fn workspace_slug(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
-    format!("--{}--", raw.trim_matches('/').replace('/', "-"))
+    // Pi groups sessions by the workspace path on every host. Windows paths
+    // are not legal single directory names as-is: `D:\work` contains both a
+    // drive colon and a separator. Strip a verbatim prefix first so the same
+    // workspace does not split into `\\?\D:\...` and `D:\...` groups.
+    let raw = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| raw.into_owned());
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let slug = raw
+        .trim_matches(|ch| ch == '/' || ch == '\\')
+        .replace(['/', '\\', ':'], "-");
+    format!("--{slug}--")
 }
 
 #[cfg(test)]
@@ -239,5 +251,16 @@ mod tests {
         let contents = fs::read_to_string(&path).expect("read file");
         assert!(contents.lines().count() >= 2, "the transcript must remain");
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn workspace_slug_is_one_legal_component_on_every_platform() {
+        let slug = |path: &str| workspace_slug(Path::new(path));
+        assert_eq!(slug("/Users/me/proj"), "--Users-me-proj--");
+        assert_eq!(slug("/Users/me/proj/"), "--Users-me-proj--");
+        assert_eq!(slug(r"D:\work\hiq-data"), "--D--work-hiq-data--");
+        assert_eq!(slug(r"\\?\D:\work\hiq-data"), "--D--work-hiq-data--");
+        assert_eq!(slug(r"\\server\share\proj"), "--server-share-proj--");
+        assert_eq!(slug(r"\\?\UNC\server\share\proj"), "--server-share-proj--");
     }
 }

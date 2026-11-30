@@ -155,14 +155,16 @@ pub fn discover_launcher() -> Option<PathBuf> {
 }
 
 fn send_event(launcher: &Path, home: &Path, log: &Path, event: &Value) -> anyhow::Result<()> {
-    let mut child = Command::new(launcher)
+    let mut command = Command::new(launcher);
+    command
         .arg("hook")
         .env("HIQ_BEACON_HOME", home)
         .env("HIQ_BEACON_LOG", log)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    hiq_capabilities::hide_console(&mut command);
+    let mut child = command.spawn()?;
     let mut stdin = child
         .stdin
         .take()

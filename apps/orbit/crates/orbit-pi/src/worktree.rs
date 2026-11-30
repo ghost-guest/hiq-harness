@@ -34,6 +34,15 @@ use serde::{Deserialize, Serialize};
 /// Default worktree directory, relative to the repository root.
 pub const DEFAULT_DIRECTORY: &str = ".wt";
 /// Default setup script, relative to the repository root.
+///
+/// Windows gets a PowerShell script because `cmd /C` cannot run a POSIX
+/// script and a fresh Git checkout has no executable bit. Repositories that
+/// already carry `.orbit/worktree-setup.sh` keep working: resolution falls
+/// back to `.cmd` / `.bat` / `.sh`, and a `.sh` script runs through Git for
+/// Windows' `bash.exe` when present.
+#[cfg(windows)]
+pub const DEFAULT_SETUP_SCRIPT: &str = ".orbit/worktree-setup.ps1";
+#[cfg(not(windows))]
 pub const DEFAULT_SETUP_SCRIPT: &str = ".orbit/worktree-setup.sh";
 /// Repository-local configuration path, relative to the repository root.
 pub const REPO_CONFIG_PATH: &str = ".orbit/worktree.json";
@@ -301,9 +310,34 @@ impl WorktreeConfig {
     /// The effective setup script for `repo_root`, when one exists on disk.
     pub fn effective_setup_script(&self, repo_root: &Path) -> Option<PathBuf> {
         let repo = WorktreeRepoConfig::load(repo_root);
-        let raw = repo.setup_script.as_deref().unwrap_or(&self.setup_script);
+        let configured = repo.setup_script.as_deref();
+        let raw = configured.unwrap_or(&self.setup_script);
         let path = expand_path(repo_root, raw);
-        path.is_file().then_some(path)
+        if path.is_file() {
+            return Some(path);
+        }
+        // Windows shipped after fresh clones already had `.sh` repositories.
+        // Only the global default may fall sideways; an explicit repository
+        // override is honoured verbatim so a typo cannot run another script.
+        #[cfg(windows)]
+        if configured.is_none()
+            && (self.setup_script == DEFAULT_SETUP_SCRIPT
+                || self.setup_script == ".orbit/worktree-setup.sh")
+        {
+            let parent = path.parent()?;
+            for name in [
+                "worktree-setup.ps1",
+                "worktree-setup.cmd",
+                "worktree-setup.bat",
+                "worktree-setup.sh",
+            ] {
+                let candidate = parent.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     }
 
     /// Whether the user has allowed running this repository's setup script.
@@ -394,21 +428,8 @@ pub fn validate_name(name: &str) -> Result<&str, WorktreeError> {
     if name.contains('\0') {
         return Err(WorktreeError::InvalidName(name.to_string()));
     }
-    if cfg!(windows) {
-        if name.contains(['<', '>', ':', '"', '|', '?', '*']) {
-            return Err(WorktreeError::InvalidName(name.to_string()));
-        }
-        if name.ends_with('.') || name.ends_with(' ') {
-            return Err(WorktreeError::InvalidName(name.to_string()));
-        }
-        let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-        const RESERVED: [&str; 22] = [
-            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-        ];
-        if RESERVED.contains(&stem.as_str()) {
-            return Err(WorktreeError::InvalidName(name.to_string()));
-        }
+    if cfg!(windows) && crate::platform::windows_component_is_invalid(name) {
+        return Err(WorktreeError::InvalidName(name.to_string()));
     }
     Ok(name)
 }
@@ -1507,6 +1528,23 @@ mod tests {
         std::fs::create_dir_all(script.parent().expect("script parent")).expect("make .orbit");
         std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write script");
         assert_eq!(config.effective_setup_script(&repo.path), Some(script));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_setup_script_falls_back_to_ps1_or_cmd() {
+        let repo = TempRepo::new();
+        let config = WorktreeConfig::default();
+        let directory = repo.path.join(".orbit");
+        std::fs::create_dir_all(&directory).expect("make .orbit");
+        let script = directory.join("worktree-setup.ps1");
+        std::fs::write(&script, "exit 0\n").expect("write script");
+        assert_eq!(config.effective_setup_script(&repo.path), Some(script));
+
+        std::fs::remove_file(directory.join("worktree-setup.ps1")).expect("remove ps1");
+        let cmd = directory.join("worktree-setup.cmd");
+        std::fs::write(&cmd, "@echo off\r\n").expect("write cmd");
+        assert_eq!(config.effective_setup_script(&repo.path), Some(cmd));
     }
 
     #[test]

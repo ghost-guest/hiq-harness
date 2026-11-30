@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RunSpec {
-    binary: PathBuf,
+    #[serde(alias = "binary")]
+    program: PathBuf,
     args: Vec<String>,
     cwd: PathBuf,
     task_dir: PathBuf,
@@ -64,13 +65,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .create(true)
         .append(true)
         .open(&spec.stderr)?;
-    let mut command = Command::new(&spec.binary);
+    let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
+    hiq_capabilities::hide_console(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -88,7 +90,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     code: None,
                     signal: None,
                     at: now_secs(),
-                    error: Some(format!("spawn {}: {error}", spec.binary.display())),
+                    error: Some(format!("spawn {}: {error}", spec.program.display())),
                 },
             )?;
             return Err(error.into());

@@ -12,13 +12,15 @@
 use std::{
     collections::HashMap,
     path::Path,
-    process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
+
+#[cfg(windows)]
+use std::process::Stdio;
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
@@ -75,14 +77,17 @@ impl DimClient {
             Box<dyn AsyncWrite + Unpin + Send>,
             tokio::process::Child,
         ) = {
-            let mut bridge = tokio::process::Command::new(default_dim_bin()?)
+            let mut command = tokio::process::Command::new(default_dim_bin()?);
+            command
                 .arg("app-server")
                 .arg("--connect-pipe")
                 .arg(socket)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(true)
+                .kill_on_drop(true);
+            hiq_capabilities::hide_console(command.as_std_mut());
+            let mut bridge = command
                 .spawn()
                 .with_context(|| format!("start Dim pipe bridge {}", socket.display()))?;
             let mut readiness = BufReader::new(

@@ -3259,7 +3259,7 @@ dependencies = [
 
 [[package]]
 name = "hiq-desktop-launcher"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -3268,6 +3268,7 @@ dependencies = [
 name = "hiq-external-runner"
 version = "0.1.0"
 dependencies = [
+ "hiq-capabilities",
  "serde",
  "serde_json",
 ]
@@ -5042,7 +5043,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "orbit-dim-bridge"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

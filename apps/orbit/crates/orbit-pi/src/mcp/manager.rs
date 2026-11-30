@@ -1392,7 +1392,9 @@ fn secret_patch(
 
 /// Ask the child to exit before the hard kill. Pi closes its stdio MCP
 /// servers' process groups on a graceful shutdown; a bare `kill` would leave
-/// them orphaned. Non-Unix falls back to `kill` (TerminateProcess).
+/// them orphaned. Windows `TerminateProcess` only kills the direct child —
+/// when Pi is a `.cmd` shim that is `cmd.exe`, while the real `node` server
+/// survives — so `taskkill /T` walks the whole process tree.
 fn terminate_child(child: &mut Child) {
     #[cfg(unix)]
     {
@@ -1402,7 +1404,19 @@ fn terminate_child(child: &mut Child) {
             libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        let _ = taskkill.status();
+        let _ = child.wait();
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = child.kill();
     }

@@ -1,10 +1,11 @@
 //! Optional worktree setup scripts.
 //!
-//! A repository may carry `.orbit/worktree-setup.sh` (configurable). After
-//! `git worktree add` succeeds, Orbit can run that script inside the new
-//! worktree so a user's own steps — linking `.env`, sharing `node_modules`,
-//! warming a build cache — happen before the worktree is opened. Orbit never
-//! hardcodes any of those steps: the script is entirely user-controlled.
+//! A repository may carry `.orbit/worktree-setup.sh` on macOS/Linux or
+//! `.orbit/worktree-setup.ps1` on Windows (both configurable). After `git
+//! worktree add` succeeds, Orbit can run that script inside the new worktree
+//! so a user's own steps — linking `.env`, sharing `node_modules`, warming a
+//! build cache — happen before the worktree is opened. Orbit never hardcodes
+//! any of those steps: the script is entirely user-controlled.
 //!
 //! The script sees two environment variables:
 //!
@@ -59,27 +60,90 @@ impl SetupOutcome {
 /// Build the platform command that runs `script`.
 ///
 /// Unix runs the script through `/bin/sh`, so it works whether or not the
-/// executable bit is set (a fresh checkout on Windows, or a hand-copied
-/// script, is a common case). Windows shells cannot run a POSIX script;
-/// `cmd /C` gives the same observable outcome — spawn failure or exit code —
-/// instead of Orbit second-guessing the file.
-fn script_command(script: &Path) -> Command {
+/// executable bit is set (a fresh checkout is the common case). Windows picks
+/// the interpreter from the extension: PowerShell for `.ps1`, `cmd /C` for
+/// `.cmd`/`.bat`, and Git for Windows' `bash.exe` for `.sh`. A `.sh` script
+/// without Git Bash returns an explicit error instead of a generic spawn
+/// failure, because `cmd /C script.sh` is never going to work.
+fn script_command(script: &Path) -> Result<Command, String> {
     #[cfg(unix)]
     {
         let mut command = Command::new("/bin/sh");
         command.arg(script);
-        command
+        Ok(command)
     }
     #[cfg(windows)]
     {
-        let mut command = Command::new("cmd");
-        command.arg("/C").arg(script);
-        command
+        let extension = script
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "ps1" => {
+                let mut command = Command::new("powershell.exe");
+                command
+                    .args([
+                        "-NoLogo",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                    ])
+                    .arg(script);
+                Ok(command)
+            }
+            "cmd" | "bat" => {
+                let mut command = Command::new("cmd");
+                command.arg("/C").arg(script);
+                Ok(command)
+            }
+            "sh" => {
+                let bash = find_git_bash().ok_or_else(|| {
+                    "Windows 上运行 .sh worktree setup 需要 Git for Windows 的 bash.exe；\
+                     请改用 .orbit/worktree-setup.ps1 或 .cmd，或安装 Git for Windows。"
+                        .to_string()
+                })?;
+                let mut command = Command::new(bash);
+                command.arg(script);
+                Ok(command)
+            }
+            _ => Ok(Command::new(script)),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        Command::new(script)
+        Ok(Command::new(script))
     }
+}
+
+/// Locate Git for Windows' POSIX shell. The installer puts it under
+/// `Program Files\Git`, but per-user installs and Scoop/WinGet use different
+/// roots, so both the documented locations and `PATH` are checked.
+#[cfg(windows)]
+fn find_git_bash() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for variable in [
+        "ProgramFiles",
+        "ProgramW6432",
+        "ProgramFiles(x86)",
+        "LOCALAPPDATA",
+    ] {
+        let Some(root) = std::env::var_os(variable) else {
+            continue;
+        };
+        let root = PathBuf::from(root);
+        candidates.push(root.join("Git/bin/bash.exe"));
+        candidates.push(root.join("Git/usr/bin/bash.exe"));
+        candidates.push(root.join("Programs/Git/bin/bash.exe"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            candidates.push(directory.join("bash.exe"));
+        }
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
 /// Run `script` for the worktree at `worktree_path`, rooted at `repo_root`.
@@ -88,7 +152,18 @@ fn script_command(script: &Path) -> Command {
 /// `GIT_TERMINAL_PROMPT=0` keeps a script's Git commands from blocking the
 /// background executor on a credential prompt.
 pub fn run(script: &Path, repo_root: &Path, worktree_path: &Path) -> SetupOutcome {
-    let mut command = script_command(script);
+    let mut command = match script_command(script) {
+        Ok(command) => command,
+        Err(error) => {
+            return SetupOutcome {
+                script: script.to_path_buf(),
+                success: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: error,
+            };
+        }
+    };
     command.current_dir(worktree_path);
     command.env("ORBIT_ROOT_PATH", repo_root);
     command.env("ORBIT_WORKTREE_PATH", worktree_path);
@@ -115,13 +190,16 @@ pub fn run(script: &Path, repo_root: &Path, worktree_path: &Path) -> SetupOutcom
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// Self-cleaning temporary directory.
+    #[cfg(unix)]
     struct TempDir {
         path: PathBuf,
     }
 
+    #[cfg(unix)]
     impl TempDir {
         fn new() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -135,6 +213,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
@@ -229,5 +308,29 @@ mod tests {
             stderr: "err\n".into(),
         };
         assert_eq!(outcome.output(), "out\n\nerr");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_extension_picks_the_interpreter() {
+        let ps1 = script_command(Path::new("setup.ps1")).expect("ps1 command");
+        assert!(ps1
+            .get_program()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("powershell.exe"));
+        let cmd = script_command(Path::new("setup.cmd")).expect("cmd command");
+        assert!(cmd
+            .get_program()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("cmd"));
+        // Git Bash may not be installed on every runner; both outcomes are
+        // valid, but a successful one must actually be bash.
+        if let Ok(sh) = script_command(Path::new("setup.sh")) {
+            assert!(sh
+                .get_program()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("bash"));
+        }
     }
 }

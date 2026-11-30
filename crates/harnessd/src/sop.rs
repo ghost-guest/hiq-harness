@@ -174,9 +174,7 @@ fn status_label(status: NodeStatus) -> &'static str {
 
 /// 确定性节点的执行结果。只保留尾部：SOP 的日志是给人看的进度，不是归档。
 pub(crate) fn run_script(workspace: &Path, command: &str) -> Result<String> {
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let output = shell_command(command)
         .current_dir(workspace)
         .output()
         .with_context(|| format!("启动脚本 `{command}`"))?;
@@ -190,6 +188,24 @@ pub(crate) fn run_script(workspace: &Path, command: &str) -> Result<String> {
         );
     }
     Ok(tail(&text, 400))
+}
+
+/// Build the platform shell. Windows has no `sh` in a stock install; the
+/// scripts in a workflow are written by the user, so `cmd /C` is the least
+/// surprising interpreter there. POSIX keeps `sh -c`.
+fn shell_command(command: &str) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut child = std::process::Command::new("cmd");
+        child.arg("/C").arg(command);
+        child
+    }
+    #[cfg(not(windows))]
+    {
+        let mut child = std::process::Command::new("sh");
+        child.arg("-c").arg(command);
+        child
+    }
 }
 
 fn tail(text: &str, limit: usize) -> String {

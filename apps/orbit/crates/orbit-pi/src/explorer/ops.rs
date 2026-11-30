@@ -62,7 +62,15 @@ pub fn validate_name(raw: &str) -> Result<String, OpError> {
     {
         return Err(OpError::key("explorer.err_name_invalid"));
     }
-    if name.len() > 255 {
+    if cfg!(windows) && crate::platform::windows_component_is_invalid(name) {
+        return Err(OpError::key("explorer.err_name_invalid"));
+    }
+    let units = if cfg!(windows) {
+        name.encode_utf16().count()
+    } else {
+        name.len()
+    };
+    if units > 255 {
         return Err(OpError::key("explorer.err_name_too_long"));
     }
     Ok(name.to_owned())
@@ -107,10 +115,43 @@ pub fn rename(target: &Path, name: &str) -> Result<PathBuf, OpError> {
         return Ok(destination);
     }
     if destination.exists() {
+        // Windows resolves names case-insensitively, so `README.md` and
+        // `readme.md` report `exists()` for each other and a direct rename is
+        // a no-op. Move through a private temporary name to change only case.
+        #[cfg(windows)]
+        {
+            if !same_file(target, &destination) {
+                return Err(OpError::key("explorer.err_exists"));
+            }
+            let temporary = parent.join(format!(
+                ".hiq-rename-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_nanos())
+                    .unwrap_or_default()
+            ));
+            fs::rename(target, &temporary).map_err(OpError::io)?;
+            if let Err(error) = fs::rename(&temporary, &destination) {
+                let _ = fs::rename(&temporary, target);
+                return Err(OpError::io(error));
+            }
+            return Ok(destination);
+        }
+        #[cfg(not(windows))]
         return Err(OpError::key("explorer.err_exists"));
     }
     fs::rename(target, &destination).map_err(OpError::io)?;
     Ok(destination)
+}
+
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
+        return false;
+    };
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -136,6 +177,22 @@ mod tests {
         assert!(validate_name("a\nb").is_err());
         assert_eq!(validate_name("  main.rs  ").unwrap(), "main.rs");
         assert_eq!(validate_name("main.rs").unwrap(), "main.rs");
+    }
+
+    #[test]
+    fn windows_name_rules_reject_device_names_and_trailing_dots() {
+        for name in ["CON", "con.png", "a:b", "foo.", "foo ", "LPT1.txt"] {
+            assert!(
+                crate::platform::windows_component_is_invalid(name),
+                "{name:?} must be rejected on Windows"
+            );
+        }
+        for name in ["main.rs", "CONSOLE", "report.final.txt"] {
+            assert!(
+                !crate::platform::windows_component_is_invalid(name),
+                "{name:?} must be accepted on Windows"
+            );
+        }
     }
 
     #[test]

@@ -38,10 +38,30 @@ pub fn sessions_root() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let home = home_dir().unwrap_or_else(std::env::temp_dir);
     home.join(".orbit-pi").join("sessions")
+}
+
+/// The current user's home directory on every host.
+///
+/// `HOME` is the POSIX convention. Windows sets `USERPROFILE` for interactive
+/// users and, on domain/legacy setups, only `HOMEDRIVE` + `HOMEPATH`; both are
+/// checked before falling back to the caller's default.
+pub fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+        (Some(drive), Some(path)) if !drive.is_empty() && !path.is_empty() => {
+            let mut home = PathBuf::from(drive);
+            home.push(path);
+            Some(home)
+        }
+        _ => None,
+    }
 }
 
 /// Orbit canonicalizes a session's cwd when it scans the store (so `/tmp` and
@@ -50,7 +70,18 @@ pub fn sessions_root() -> PathBuf {
 /// the UI has to do the work again.
 pub fn workspace_slug(workspace: &Path) -> String {
     let workspace = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    workspace.to_string_lossy().replace('/', "-")
+    let raw = workspace.to_string_lossy();
+    // Same on-disk rule as pi / the Orbit bridge: a Windows drive colon and
+    // both separators become `-`, so `D:\work` is one legal directory name.
+    let raw = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| raw.into_owned());
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let slug = raw
+        .trim_matches(|ch| ch == '/' || ch == '\\')
+        .replace(['/', '\\', ':'], "-");
+    format!("--{slug}--")
 }
 
 pub fn create_session(workspace: &Path, thread_id: Option<&str>) -> std::io::Result<SessionFile> {
@@ -240,6 +271,18 @@ mod tests {
         assert!(session
             .path
             .starts_with(root.join(workspace_slug(&workspace))));
+    }
+
+    /// A Windows drive colon and both separators must collapse into one legal
+    /// directory component, matching pi's on-disk convention.
+    #[test]
+    fn workspace_slug_is_one_legal_component_on_every_platform() {
+        let slug = |path: &str| workspace_slug(Path::new(path));
+        assert_eq!(slug("/Users/me/proj"), "--Users-me-proj--");
+        assert_eq!(slug("/Users/me/proj/"), "--Users-me-proj--");
+        assert_eq!(slug(r"D:\work\hiq-data"), "--D--work-hiq-data--");
+        assert_eq!(slug(r"\\?\D:\work\hiq-data"), "--D--work-hiq-data--");
+        assert_eq!(slug(r"\\server\share\proj"), "--server-share-proj--");
     }
 
     #[test]

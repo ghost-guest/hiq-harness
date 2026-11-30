@@ -848,14 +848,81 @@ pub fn reveal_in_file_manager(path: &Path) {
 /// Whether [`trash_path`] moves a file to the OS trash (recoverable) or
 /// deletes it outright. The Explorer's delete confirmation is worded from
 /// this, so it never promises a recovery the platform cannot deliver.
-pub const TRASH_IS_RECOVERABLE: bool = cfg!(target_os = "macos");
+pub const TRASH_IS_RECOVERABLE: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+));
+
+/// Whether a single filename component is illegal on Windows.
+///
+/// This is kept platform-independent so the rule can be unit-tested on macOS
+/// and enforced only on Windows. It mirrors the reserved-device-name rule in
+/// `worktree::validate_name`; Explorer and bug-report screenshots share it so
+/// `CON`, `foo.`, and `a:b` cannot reach `CreateFileW`.
+pub(crate) fn windows_component_is_invalid(name: &str) -> bool {
+    if name.is_empty()
+        || name.chars().any(char::is_control)
+        || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    RESERVED.contains(&stem.as_str())
+}
+
+/// Turn an arbitrary user-supplied leaf name into one Windows accepts.
+///
+/// Used for screenshot filenames, where rejecting the save is worse than
+/// normalising it. The caller has already restricted the alphabet; this only
+/// handles the Windows-only trailing-dot/space and device-name rules.
+pub(crate) fn sanitize_windows_component(name: &str) -> String {
+    let mut cleaned = name
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or(&cleaned)
+        .to_ascii_uppercase();
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.contains(&stem.as_str()) {
+        cleaned.insert(0, '_');
+    }
+    cleaned
+}
 
 /// Delete `path`, preferring the OS trash so a mistake is recoverable.
 ///
 /// macOS uses `NSFileManager`'s `trashItemAtURL:` — the same move Finder's
 /// **Move to Trash** performs, including collision-renaming and restore.
-/// Windows/Linux are best-effort and fall through to a permanent delete; the
-/// caller checks [`TRASH_IS_RECOVERABLE`] before promising otherwise.
+/// Windows uses `IFileOperation` (the Recycle Bin) and Linux the FreeDesktop
+/// trash spec through the `trash` crate. A failed trash move is returned as an
+/// error instead of silently falling back to a permanent delete: the caller
+/// already promised a recoverable delete based on [`TRASH_IS_RECOVERABLE`].
 #[cfg(target_os = "macos")]
 pub fn trash_path(path: &Path) -> std::io::Result<()> {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
@@ -868,11 +935,7 @@ pub fn trash_path(path: &Path) -> std::io::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn trash_path(path: &Path) -> std::io::Result<()> {
-    if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
+    trash::delete(path).map_err(|error| std::io::Error::other(error.to_string()))
 }
 
 /// Open `path` in the OS default application (the user's editor for a

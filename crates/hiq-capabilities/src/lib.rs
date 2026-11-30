@@ -17,6 +17,21 @@ pub mod trust;
 
 use std::path::PathBuf;
 
+/// Suppress the console Windows attaches to a console child started by a
+/// GUI-subsystem process. No-op elsewhere. Every sidecar that launches a
+/// console program from the desktop process tree must call this before spawn.
+pub fn hide_console(command: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+    }
+}
+
 /// The platform user home. Windows processes launched from Explorer do not
 /// get `HOME`; `USERPROFILE` (or `HOMEDRIVE` + `HOMEPATH`) is the equivalent.
 pub fn user_home() -> Option<PathBuf> {

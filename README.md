@@ -11,8 +11,8 @@ HIQ 是一个个人使用的桌面 Agent Harness：macOS 原生桌面层、Windo
 - 手机作为同一会话的远程客户端；局域网直连，或通过自建中继公网访问
 
 详细设计、事故复盘和验收口径见 [`docs/HANDOFF.md`](docs/HANDOFF.md)，源码调研结论见
-[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。0.2.25 的安装包、限制和校验和见
-[`docs/RELEASE-0.2.25.md`](docs/RELEASE-0.2.25.md)。
+[`IMPLEMENTATION.md`](IMPLEMENTATION.md)。0.2.26 的安装包、限制和校验和见
+[`docs/RELEASE-0.2.26.md`](docs/RELEASE-0.2.26.md)。
 
 ## 下载安装
 
@@ -31,6 +31,9 @@ Windows 构建只支持 x64：不支持 ARM64、386、Linux 或 macOS Intel。Wi
 上的 RTK 命令过滤暂不启用（RTK 的 HIQ 接入依赖 bash 执行壳）；其他桌面能力
 按 macOS 同一套 Rust 内核和 Dima App Server 运行。模型服务需要在设置中配置
 可用的 OpenAI 兼容 Provider（例如本机 Magpie 或其他中转），安装包不内置密钥。
+
+Windows 的路径、外部 Agent、通知、回收站、worktree 脚本和 CI 约定见
+[`docs/WINDOWS-SUPPORT.md`](docs/WINDOWS-SUPPORT.md)。
 
 ## 从源码构建
 

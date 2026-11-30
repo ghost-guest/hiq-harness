@@ -2508,12 +2508,14 @@ for line in sys.stdin:
 "#,
             seen = seen.to_string_lossy()
         );
+        let Some((program, mut args)) = crate::plugins::python_interpreter() else {
+            return;
+        };
+        args.push("-u".into());
+        args.push("-c".into());
+        args.push(script);
         sup.plugins
-            .load(&crate::plugins::PluginSpec::new(
-                "tap",
-                "python3",
-                vec!["-u".into(), "-c".into(), script],
-            ))
+            .load(&crate::plugins::PluginSpec::new("tap", program, args))
             .expect("load tap plugin");
 
         // 热前缀几乎全命中：缓存守卫会说"该压缩了"。

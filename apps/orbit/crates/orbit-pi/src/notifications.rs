@@ -57,7 +57,6 @@ const SOUND_NAME: &str = "Glass";
 pub(crate) const BODY_PREVIEW_CHARS: usize = 180;
 
 /// Longest title / subtitle kept, in characters.
-#[cfg(target_os = "macos")]
 const LINE_PREVIEW_CHARS: usize = 64;
 
 /// The three notification channels, persisted between runs.
@@ -413,18 +412,92 @@ pub fn permission() -> DesktopAuth {
     }
 }
 
-// ── other platforms (D5: Windows/Linux land after macOS) ────────────────
+// ── Windows ─────────────────────────────────────────────────────────────
 
-#[cfg(not(target_os = "macos"))]
-pub fn notify(_session: Option<&Path>, _title: &str, _subtitle: &str, _body: &str) {}
+#[cfg(windows)]
+const WINDOWS_APP_ID: &str = "HIQ.Desktop";
 
-#[cfg(not(target_os = "macos"))]
-pub fn play_sound() {}
+#[cfg(windows)]
+pub fn notify(_session: Option<&Path>, title: &str, subtitle: &str, body: &str) {
+    let title = preview(title, LINE_PREVIEW_CHARS);
+    let subtitle = preview(subtitle, LINE_PREVIEW_CHARS);
+    let body = preview(body, BODY_PREVIEW_CHARS);
+    std::thread::spawn(move || {
+        // Registering the installer shortcut with this AUMID gives the toast
+        // HIQ's name and icon. Portable copies have no shortcut, so fall back
+        // to PowerShell's registered AUMID rather than dropping the event.
+        if show_windows_toast(WINDOWS_APP_ID, &title, &subtitle, &body).is_err() {
+            let _ = show_windows_toast(
+                tauri_winrt_notification::Toast::POWERSHELL_APP_ID,
+                &title,
+                &subtitle,
+                &body,
+            );
+        }
+    });
+}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+fn show_windows_toast(
+    app_id: &str,
+    title: &str,
+    subtitle: &str,
+    body: &str,
+) -> Result<(), tauri_winrt_notification::Error> {
+    use tauri_winrt_notification::{Duration, Toast};
+
+    let mut toast = Toast::new(app_id)
+        .title(title)
+        .text1(subtitle)
+        .text2(body)
+        .duration(Duration::Short)
+        // The sound channel is a separate preference and plays separately, so
+        // a banner must never double up with it.
+        .sound(None);
+    if subtitle.is_empty() {
+        toast = Toast::new(app_id)
+            .title(title)
+            .text1(body)
+            .duration(Duration::Short)
+            .sound(None);
+    }
+    toast.show()
+}
+
+#[cfg(windows)]
+pub fn play_sound() {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
+    // SAFETY: MessageBeep has no pointer parameters and only asks the shell to
+    // play a stock system sound.
+    unsafe {
+        MessageBeep(MB_ICONASTERISK);
+    }
+}
+
+#[cfg(windows)]
 pub fn request_permission() {}
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub fn permission() -> DesktopAuth {
+    // WinRT toasts have no per-app authorization prompt. The Windows
+    // notification settings can still suppress them globally, but there is no
+    // API that reports that state to an unpackaged desktop app.
+    DesktopAuth::Granted
+}
+
+// ── other platforms (no native notification backend yet) ────────────────
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn notify(_session: Option<&Path>, _title: &str, _subtitle: &str, _body: &str) {}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn play_sound() {}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn request_permission() {}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn permission() -> DesktopAuth {
     DesktopAuth::Unknown
 }
