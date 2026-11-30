@@ -22,8 +22,8 @@ Windows 产物使用同一份 0.2.26 源码构建。
 | 文件 | SHA256 |
 |---|---|
 | `HIQ-0.2.26-aarch64.dmg` | `ea4fb6f4a31c1197e1466aa75a6616409b6dc2c4c890b185c36397dfc2c97d3f` |
-| `HIQ-0.2.26-x86_64-Setup.exe` | 见 Release 页面附带的 `.sha256` |
-| `HIQ-0.2.26-x86_64-pc-windows-msvc.zip` | 见 Release 页面附带的 `.sha256` |
+| `HIQ-0.2.26-x86_64-Setup.exe` | `d4a9e67fd31162fee58365257912ec75f0d54ae8331df139026800d34210aabc` |
+| `HIQ-0.2.26-x86_64-pc-windows-msvc.zip` | `b422d62fa5dff1af3bbd8bfbb8efc5c52309f534860b9598579ba8c7c69a1ee2` |
 
 每个产物旁都有对应的 `.sha256` 文件。下载后先核对：
 
@@ -62,7 +62,8 @@ Get-FileHash -Algorithm SHA256 .\HIQ-0.2.26-x86_64-Setup.exe
   本机 IP 不再调用 macOS 的 `ipconfig getifaddr`。
 - **CI**：新增 `windows-ci.yml`，Windows 发布工作流以它作为构建前置门禁。
 
-详细平台约定见 [`WINDOWS-SUPPORT.md`](WINDOWS-SUPPORT.md)。
+详细平台约定见
+[`WINDOWS-SUPPORT.md`](https://github.com/ghost-guest/hiq-harness/blob/main/docs/WINDOWS-SUPPORT.md)。
 
 ## 验证范围
 
@@ -87,7 +88,8 @@ Get-FileHash -Algorithm SHA256 .\HIQ-0.2.26-x86_64-Setup.exe
   codesign 完整性通过，SHA256 复核通过。
 - Windows compatibility CI：kernel、orbit-rpc、orbit-pi 桌面测试和
   Beacon Go 测试全部通过。
-- Windows 产物 SHA256 见 GitHub Release 页面。
+- Windows 安装包与免安装包由 0.2.26 tag 的 Windows release 工作流构建；
+  内嵌 SHA256 复核通过，免安装 ZIP 解压测试无错误。
 
 ## 已知限制
 

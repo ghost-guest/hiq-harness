@@ -51,7 +51,11 @@
 - macOS：`dist/HIQ-0.2.26-aarch64.dmg`，SHA256
   `ea4fb6f4a31c1197e1466aa75a6616409b6dc2c4c890b185c36397dfc2c97d3f`。
 - Windows CI：kernel、orbit-rpc、orbit-pi 桌面测试和 Beacon Go 测试
-  全部通过；安装包由 0.2.26 tag 的 Windows release 工作流生成。
+  全部通过。
+- Windows 安装包：`HIQ-0.2.26-x86_64-Setup.exe`，SHA256
+  `d4a9e67fd31162fee58365257912ec75f0d54ae8331df139026800d34210aabc`。
+- Windows 免安装包：`HIQ-0.2.26-x86_64-pc-windows-msvc.zip`，SHA256
+  `b422d62fa5dff1af3bbd8bfbb8efc5c52309f534860b9598579ba8c7c69a1ee2`。
 
 ---
 
