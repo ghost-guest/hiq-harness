@@ -30,6 +30,10 @@ fn new_task_app(cx: &mut gpui::TestAppContext) -> Entity<OrbitApp> {
             assert!(app.transcript.is_empty(), "the page starts empty");
         });
     });
+    // OrbitApp::new starts a real branch refresh. Let it finish before a test
+    // injects its own BranchStatus, otherwise the late refresh overwrites the
+    // fixture and the header intermittently loses its branch chip.
+    cx.run_until_parked();
     app
 }
 

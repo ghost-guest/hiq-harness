@@ -117,14 +117,19 @@ fn the_remote_chip_looks_like_the_local_selector(cx: &mut gpui::TestAppContext) 
             }
             app
         });
-        app.update(cx, |app, _| {
+        app
+    });
+    // The startup refresh must finish before the fixture branch is installed;
+    // otherwise its late result can replace the branch under test.
+    cx.run_until_parked();
+    cx.update(|cx| {
+        local.update(cx, |app, _| {
             app.remote = None;
             app.branch = Some(BranchStatus {
                 name: "main".into(),
                 ahead_behind: None,
             });
         });
-        app
     });
     let mut local_cx = draw(cx, &local);
     let local_chip = local_cx.debug_bounds("branch-chip").expect("local chip");
