@@ -13,7 +13,17 @@ fn pdf_fonts() -> markdown2pdf::fonts::FontConfig {
         .with_code_font_source(FontSource::bytes(include_bytes!(
             "../../assets/fonts/bundled/noto-sans-mono/NotoSansMono-Regular.ttf"
         )))
-        .with_fallback_fonts(["Arial Unicode MS", "Noto Sans CJK SC", "Noto Sans CJK JP"])
+        // Arial / Segoe UI cover Greek and Cyrillic on Windows and macOS.
+        // Without them the bundled Noto subset's Latin-only coverage turns
+        // those scripts into `?` in an exported PDF.
+        .with_fallback_fonts([
+            "Arial",
+            "Segoe UI",
+            "Tahoma",
+            "Arial Unicode MS",
+            "Noto Sans CJK SC",
+            "Noto Sans CJK JP",
+        ])
 }
 
 /// Render a snapshot, confining Markdown image references to private attachment files.

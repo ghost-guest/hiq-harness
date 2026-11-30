@@ -565,7 +565,10 @@ fn a_cloned_repository_registers_and_appears_in_the_sidebar(cx: &mut gpui::TestA
     // canonical path, so resolve the fixture root up front: the destination
     // does not exist yet, and a path that cannot be canonicalized is kept
     // verbatim — the two sides would disagree before and after the clone.
-    let root = fs::canonicalize(fixture.repo()).expect("fixture root");
+    // `fs::canonicalize` yields a `\\?\` verbatim path on Windows, which Git
+    // for Windows does not accept as a repository argument. The app's own
+    // canonicalizer strips that prefix; use the same path here.
+    let root = crate::sessions::canonical_workspace_path(&fixture.repo());
     let source = root.join("source.git");
     assert!(std::process::Command::new("git")
         .args(["init", "--bare"])

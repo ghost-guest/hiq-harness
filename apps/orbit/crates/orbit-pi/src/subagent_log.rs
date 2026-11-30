@@ -139,24 +139,35 @@ mod tests {
 
     #[test]
     fn only_a_plain_jsonl_inside_the_log_dir_is_trusted() {
-        let home = Path::new("/Users/me");
-        let dir = log_dir(home);
+        // A real absolute path: on Windows `/Users/me` is rooted but not
+        // absolute, which would reject every input before the filename rules
+        // this test is about.
+        let home = std::env::temp_dir().join(format!(
+            "hiq-subagent-trust-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        let dir = log_dir(&home);
         let good = dir.join("abc123-c1.jsonl");
         assert_eq!(
-            trusted_log_path(good.to_str().unwrap(), home),
+            trusted_log_path(good.to_str().unwrap(), &home),
             Some(good.clone())
         );
+        let under = |rest: &str| home.join(rest).to_string_lossy().into_owned();
         for raw in [
-            "relative/abc-c1.jsonl",
-            "/etc/passwd",
-            "/Users/me/.orbit-pi/subagent-logs/../access.json",
-            "/Users/me/.orbit-pi/subagent-logs/nested/a-c1.jsonl",
-            "/Users/me/.orbit-pi/subagent-logs/a-c1.json",
-            "/Users/me/.orbit-pi/subagent-logs/.jsonl",
-            "/Users/me/.orbit-pi/subagent-logs/a b.jsonl",
-            "/Users/other/.orbit-pi/subagent-logs/a-c1.jsonl",
+            "relative/abc-c1.jsonl".to_string(),
+            "/etc/passwd".to_string(),
+            under(".orbit-pi/subagent-logs/../access.json"),
+            under(".orbit-pi/subagent-logs/nested/a-c1.jsonl"),
+            under(".orbit-pi/subagent-logs/a-c1.json"),
+            under(".orbit-pi/subagent-logs/.jsonl"),
+            under(".orbit-pi/subagent-logs/a b.jsonl"),
+            under("other/.orbit-pi/subagent-logs/a-c1.jsonl"),
         ] {
-            assert_eq!(trusted_log_path(raw, home), None, "{raw}");
+            assert_eq!(trusted_log_path(&raw, &home), None, "{raw}");
         }
     }
 

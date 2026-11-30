@@ -1053,7 +1053,9 @@ mod tests {
                     elapsed.as_secs_f64() * 1000.
                 );
             }
-            image.save(format!("/tmp/bit-{step}.png")).unwrap();
+            image
+                .save(std::env::temp_dir().join(format!("bit-{step}.png")))
+                .unwrap();
             previous = Some(image);
         }
     }

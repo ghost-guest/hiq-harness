@@ -403,6 +403,11 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         git_ok(&root, &["init", "--quiet", "--initial-branch=main"]);
+        // The fixtures below write LF and compare it byte-for-byte. A Windows
+        // Git install defaults `core.autocrlf` to true, which would check the
+        // same file back out as CRLF and turn a content test into an EOL test.
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        git_ok(&root, &["config", "core.eol", "lf"]);
         git_ok(&root, &["config", "user.name", "Orbit Test"]);
         git_ok(&root, &["config", "user.email", "orbit@example.com"]);
         fs::write(root.join("a.txt"), "base\n").unwrap();

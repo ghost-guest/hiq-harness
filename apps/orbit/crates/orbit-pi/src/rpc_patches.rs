@@ -379,9 +379,7 @@ fn profile_path_valid(path: &str) -> bool {
     let path = Path::new(path);
     if !path.is_absolute()
         || path.file_name().and_then(|name| name.to_str()) != Some("auth.json")
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        || has_relative_component(path)
     {
         return false;
     }
@@ -404,6 +402,20 @@ fn profile_path_valid(path: &str) -> bool {
         }
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
+}
+
+/// Reject `.` and `..` even when the path wears a Windows verbatim prefix.
+/// `Path::components()` normally reports `ParentDir`, but `\\?\` paths are
+/// handed to the OS without lexical normalisation and some Windows builds
+/// keep `..` as a plain name there. The textual pass is the guard that cannot
+/// be normalised away.
+fn has_relative_component(path: &Path) -> bool {
+    path.components()
+        .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        || path
+            .to_string_lossy()
+            .split(['/', '\\'])
+            .any(|part| part == "." || part == "..")
 }
 
 /// Whether auto-apply is enabled (env override, then the persisted file).
