@@ -50,8 +50,10 @@ fn build_plugin(test: &str) -> Option<PathBuf> {
     }
     let dir = repo_root().join("plugins/guard-safety");
     assert!(dir.exists(), "missing {}", dir.display());
-    let mut bin = std::env::temp_dir();
-    bin.push(format!("guard-safety-{}", std::process::id()));
+    // 每个测试都会在结尾删除自己构建的二进制。只用 PID 命名会让三个并行
+    // 测试共用同一个路径，先结束的测试删掉它之后，其余进程就会在 spawn
+    // 插件前拿到 ENOENT。
+    let bin = std::env::temp_dir().join(format!("guard-safety-{}-{}", test, std::process::id()));
     let build = Command::new("go")
         .current_dir(&dir)
         .args(["build", "-o"])
@@ -75,7 +77,7 @@ fn decide(host: &mut PluginHost, command: &str) -> serde_json::Value {
 
 #[test]
 fn the_safety_guard_denies_the_four_dangerous_shapes() {
-    let Some(bin) = build_plugin("go_plugin_guard") else {
+    let Some(bin) = build_plugin("the_safety_guard_denies_the_four_dangerous_shapes") else {
         return;
     };
     let mut host = PluginHost::new();
@@ -141,7 +143,7 @@ fn the_safety_guard_denies_the_four_dangerous_shapes() {
 /// 拒绝理由要能走到内核日志里——否则用户只看到"被拦"，不知道为什么。
 #[test]
 fn a_denial_reason_reaches_the_kernel_log() {
-    let Some(bin) = build_plugin("go_plugin_guard") else {
+    let Some(bin) = build_plugin("a_denial_reason_reaches_the_kernel_log") else {
         return;
     };
     use harnessd::engine::MockEngine;
@@ -153,8 +155,10 @@ fn a_denial_reason_reaches_the_kernel_log() {
         "thread/start" => json!({ "thread": { "id": "thr_mock" } }),
         _ => json!({}),
     });
-    let mut log_path = std::env::temp_dir();
-    log_path.push(format!("guard-safety-{}.ndjson", std::process::id()));
+    let log_path = std::env::temp_dir().join(format!(
+        "guard-safety-log-a-denial-reason-{}.ndjson",
+        std::process::id(),
+    ));
     let log = Log::open(&log_path).expect("open log");
     let mut sup = Supervisor::new(engine, log, 128_000);
     sup.plugins
@@ -198,11 +202,13 @@ fn a_denial_reason_reaches_the_kernel_log() {
 /// 这条测的是"内核把配置送进去了"这件事，而不是插件自己怎么读。
 #[test]
 fn a_plugin_can_be_configured_without_rebuilding_it() {
-    let Some(bin) = build_plugin("go_plugin_guard") else {
+    let Some(bin) = build_plugin("a_plugin_can_be_configured_without_rebuilding_it") else {
         return;
     };
-    let mut cfg_path = std::env::temp_dir();
-    cfg_path.push(format!("guard-safety-cfg-{}.json", std::process::id()));
+    let cfg_path = std::env::temp_dir().join(format!(
+        "guard-safety-cfg-configured-{}.json",
+        std::process::id(),
+    ));
     std::fs::write(
         &cfg_path,
         r#"{"disabled":["force-push"],"protected_env":["secrets.yaml"]}"#,
