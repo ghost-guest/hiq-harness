@@ -21,7 +21,7 @@ Windows 产物使用同一份 0.2.26 源码构建。
 
 | 文件 | SHA256 |
 |---|---|
-| `HIQ-0.2.26-aarch64.dmg` | `09d1a68717ea8f3758e10a55f077c8671a5a2c24432fc32137b1d181ef12a4d6` |
+| `HIQ-0.2.26-aarch64.dmg` | `ea4fb6f4a31c1197e1466aa75a6616409b6dc2c4c890b185c36397dfc2c97d3f` |
 | `HIQ-0.2.26-x86_64-Setup.exe` | 见 Release 页面附带的 `.sha256` |
 | `HIQ-0.2.26-x86_64-pc-windows-msvc.zip` | 见 Release 页面附带的 `.sha256` |
 
@@ -85,7 +85,9 @@ Get-FileHash -Algorithm SHA256 .\HIQ-0.2.26-x86_64-Setup.exe
   `codesign --verify --deep --strict` 通过。
 - DMG 挂载验证：版本 0.2.26、`Applications` 链接存在、完整资源存在、
   codesign 完整性通过，SHA256 复核通过。
-- Windows CI 结果与产物 SHA256 见 GitHub Release 页面。
+- Windows compatibility CI：kernel、orbit-rpc、orbit-pi 桌面测试和
+  Beacon Go 测试全部通过。
+- Windows 产物 SHA256 见 GitHub Release 页面。
 
 ## 已知限制
 

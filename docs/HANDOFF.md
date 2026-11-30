@@ -49,8 +49,9 @@
 发布产物：
 
 - macOS：`dist/HIQ-0.2.26-aarch64.dmg`，SHA256
-  `09d1a68717ea8f3758e10a55f077c8671a5a2c24432fc32137b1d181ef12a4d6`。
-- Windows CI / 安装包：待 0.2.26 Release 工作流完成后回填。
+  `ea4fb6f4a31c1197e1466aa75a6616409b6dc2c4c890b185c36397dfc2c97d3f`。
+- Windows CI：kernel、orbit-rpc、orbit-pi 桌面测试和 Beacon Go 测试
+  全部通过；安装包由 0.2.26 tag 的 Windows release 工作流生成。
 
 ---
 
