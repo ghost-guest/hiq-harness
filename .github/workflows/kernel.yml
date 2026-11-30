@@ -1,6 +1,7 @@
 name: kernel
 
 on:
+  workflow_dispatch:
   push:
     paths: ["crates/harnessd/**", "sdk/**", "plugins/**", "bench/**", "scripts/**", "vendor/**"]
   pull_request:
