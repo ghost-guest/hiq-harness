@@ -22,4 +22,4 @@ jobs:
       - name: go plugin sdk
         run: cd sdk/go && go test ./...
       - name: bench checks are executable
-        run: python3 bench/run.py --selftest
+        run: cargo run -q -p xtask -- bench --selftest
