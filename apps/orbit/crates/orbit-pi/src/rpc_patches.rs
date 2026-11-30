@@ -812,14 +812,16 @@ mod tests {
         assert!(!profile_routes_valid(&routes(
             dir.join("missing").join("auth.json").to_str().unwrap()
         )));
-        assert!(!profile_routes_valid(&routes(
-            profile
-                .join("..")
-                .join("profile")
-                .join("auth.json")
-                .to_str()
-                .unwrap()
-        )));
+        // Build the traversal as a raw string: `PathBuf::join` removes `..`
+        // itself on Windows verbatim paths, which would test the wrong thing.
+        let traversal = format!(
+            "{}{}..{}profile{}auth.json",
+            profile.display(),
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        );
+        assert!(!profile_routes_valid(&routes(&traversal)));
         assert!(!profile_routes_valid(&format!(
             "{{\"__proto__\":{}}}",
             serde_json::to_string(&auth).unwrap()
